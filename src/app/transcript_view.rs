@@ -1,8 +1,8 @@
 //! Central panel: the conversation. Your messages on the right; under each, Pi's steps folded into one summary line
 //! (open while it works), then its answer. Only the entries on screen are laid out, so a long session costs no more
-//! than a short one. No icons: state reads from color and weight, sections open on a click of their text.
+//! than a short one. Sections open on a click of their line, a chevron before it, as in pier-interface.
 
-use super::diff_view;
+use super::{diff_view, icons, style};
 use eframe::egui::{self, RichText};
 use pier::session::transcript::{Entry, Kind, Run, is_step, runs, step_verb, tool_summary};
 use pier::workspace::Tab;
@@ -10,6 +10,8 @@ use std::time::Instant;
 
 /// Width of the reading column, shared with the message card.
 pub const COLUMN: f32 = 860.0;
+/// Space above the conversation's first line.
+const TOP: f32 = 16.0;
 
 /// Height of each entry as last drawn at `width`; entries not drawn yet are estimated.
 #[derive(Clone, Default)]
@@ -22,7 +24,9 @@ struct Heights {
 fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
     let lines: usize = e.text.lines().map(|l| l.chars().count().div_ceil(chars_per_line).max(1)).sum::<usize>().max(1);
     match e.kind {
-        Kind::Thinking | Kind::Tool | Kind::ToolResult | Kind::Checkpoint => row,
+        Kind::Thinking | Kind::Tool | Kind::ToolResult => row,
+        // Shown under its message, not as a line of its own.
+        Kind::Checkpoint => 0.0,
         Kind::User => row * lines as f32 + 28.0,
         _ => row * lines as f32,
     }
@@ -41,7 +45,8 @@ enum Place {
 
 /// `fold`: a finished run starts folded (setting); a click opens or folds it either way.
 fn places(ui: &egui::Ui, tab_id: u64, entries: &[Entry], runs: &[Run], live: bool, fold: bool) -> Vec<Place> {
-    let mut places = vec![Place::Shown; entries.len()];
+    // A restore point is offered under the message it was taken before.
+    let mut places: Vec<Place> = entries.iter().map(|e| if e.kind == Kind::Checkpoint { Place::Hidden } else { Place::Shown }).collect();
     for (r, run) in runs.iter().enumerate() {
         // The run Pi works on stays open; a finished one folds unless it was opened.
         let working = live && r == runs.len() - 1;
@@ -65,7 +70,7 @@ pub(super) fn confirm_id(tab_id: u64) -> egui::Id {
 }
 
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
-    egui::CentralPanel::default().show(ui, |ui| {
+    egui::CentralPanel::default().frame(style::clear(egui::Margin::symmetric(24, 0))).show(ui, |ui| {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
         let confirm_id = confirm_id(tab.id);
         let checkpoints = tab.checkpoints_by_message();
@@ -111,7 +116,8 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                     ui.add_space(pad);
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width().min(COLUMN));
-                        let mut y = 0.0;
+                        // Room under the tabs before the first line.
+                        let mut y = TOP;
                         let mut i = 0;
                         while i < entries.len() && y + heights.rows[i] < viewport.min.y {
                             y += heights.rows[i];
@@ -176,7 +182,10 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
 fn working(ui: &mut egui::Ui, since: Option<Instant>) {
     let secs = since.map_or(0, |t| t.elapsed().as_secs());
     ui.add_space(4.0);
-    ui.label(RichText::new(format!("Working · {}:{:02}", secs / 60, secs % 60)).weak());
+    ui.horizontal(|ui| {
+        ui.add(style::image(icons::LOADER_CIRCLE, 14.0).tint(style::theme(ui).dim));
+        ui.label(RichText::new(format!("Working · {}:{:02}", secs / 60, secs % 60)).weak());
+    });
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
 }
 
@@ -199,11 +208,16 @@ fn summary_line(ui: &mut egui::Ui, tab_id: u64, run: &Run, open: bool) {
     let v = ui.visuals();
     job.append(&quiet, 0.0, egui::TextFormat::simple(font.clone(), v.weak_text_color()));
     job.append(&loud, 0.0, egui::TextFormat::simple(font, v.error_fg_color));
+    ui.add_space(6.0);
     let clicked = ui
-        .add(egui::Label::new(job).sense(egui::Sense::click()))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if open { "Hide the steps" } else { "Show the steps" })
-        .clicked();
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let chevron = if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
+            let icon = ui.add(style::image(chevron, 14.0).tint(style::theme(ui).dim).sense(egui::Sense::click()));
+            let text = ui.add(egui::Label::new(job).sense(egui::Sense::click()));
+            icon.clicked() || text.clicked()
+        })
+        .inner;
     if clicked {
         ui.data_mut(|d| d.insert_temp(run_id(tab_id, run.user), !open));
     }
@@ -212,17 +226,30 @@ fn summary_line(ui: &mut egui::Ui, tab_id: u64, run: &Run, open: bool) {
 /// A section that opens and closes when its header text is clicked; the open state lives in egui's memory.
 fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, body: impl FnOnce(&mut egui::Ui)) {
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let clicked =
-        ui.add(egui::Label::new(header).truncate().sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    let clicked = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let chevron = if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
+            let icon = ui.add(style::image(chevron, 12.0).tint(style::theme(ui).dim).sense(egui::Sense::click()));
+            let text =
+                ui.add(egui::Label::new(header).truncate().sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+            icon.clicked() || text.clicked()
+        })
+        .inner;
     if clicked {
         open = !open;
         ui.data_mut(|d| d.insert_temp(id, open));
     }
     if open {
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
+        // The open section's body, behind a thin line under its chevron.
+        let top = ui.cursor().top();
+        let r = ui.horizontal(|ui| {
+            ui.add_space(20.0);
             ui.vertical(body);
         });
+        let t = style::theme(ui);
+        let x = r.response.rect.left() + 6.0;
+        ui.painter().vline(x, top..=r.response.rect.bottom(), egui::Stroke::new(1.0, t.line));
     }
 }
 
@@ -240,39 +267,61 @@ struct Actions<'a> {
 }
 
 fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
-    let can_restore = act.can_restore;
     let v = ui.visuals().clone();
     match e.kind {
         Kind::User => {
             ui.add_space(14.0);
-            // Your words on the right, in a tinted bubble no wider than most of the column.
+            let checkpoint = act.checkpoints.get(e.text.trim()).map(|c| c.to_string());
+            // Your words on the right, in a tinted bubble as wide as they are, at most most of the column.
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 let max = ui.available_width() * 0.78;
-                let t = super::style::Theme::of(v.dark_mode);
-                let radius = v.widgets.noninteractive.corner_radius.nw.saturating_add(2);
-                let bubble = egui::Frame::new().fill(t.bubble).corner_radius(radius).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.set_max_width(max);
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(&e.text));
-                });
-                // Under the bubble, shown while the pointer is over it; the row's space is always kept, so nothing
-                // moves when it appears.
-                let shown = act.can_edit && ui.rect_contains_pointer(bubble.response.rect.expand2(egui::vec2(0.0, 22.0)));
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let link = |text: &str| egui::Button::new(RichText::new(text).small().weak()).frame(false);
-                        let hint = "A new conversation goes on from just before this message, with its text back in the editor. This one stays in History.";
-                        if ui.add_visible(shown, link("Edit")).on_hover_text(hint).clicked() {
-                            act.edit = Some((i, false));
-                        }
-                        let restorable = act.can_restore && act.checkpoints.contains_key(e.text.trim());
-                        if restorable
-                            && ui.add_visible(shown, link("Edit with files as they were")).on_hover_text(hint).clicked()
-                        {
-                            act.edit = Some((i, true));
-                        }
+                let t = style::theme(ui);
+                let body = egui::TextStyle::Body.resolve(ui.style());
+                let width = ui.painter().layout(e.text.clone(), body, t.fg, max).size().x.ceil();
+                let bubble = egui::Frame::new().fill(t.bubble).corner_radius(style::radius(ui)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(width);
+                        ui.add(egui::Label::new(&e.text).wrap());
                     });
                 });
+                // To the bubble's left, level with its first line, while the pointer is over the message's row.
+                let rect = bubble.response.rect;
+                let mut actions = vec![(icons::GIT_BRANCH, "Fork from here", None)];
+                if let Some(id) = &checkpoint
+                    && act.can_restore
+                {
+                    actions.push((icons::HISTORY, "Fork with files as they were", None));
+                    actions.push((icons::UNDO_2, "Restore files…", Some(id.clone())));
+                }
+                let row = egui::Rect::from_min_max(egui::pos2(rect.left() - 30.0 * actions.len() as f32 - 8.0, rect.top()), rect.max);
+                if act.can_edit && ui.rect_contains_pointer(row) {
+                    let fork = "A new conversation goes on from just before this message, with its text back in the editor. This one stays in History.";
+                    for (k, (icon, name, restore)) in actions.into_iter().enumerate() {
+                        let spot = egui::Rect::from_center_size(egui::pos2(rect.left() - 20.0 - 30.0 * k as f32, rect.top() + 20.0), egui::vec2(28.0, 28.0));
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(spot));
+                        let hint = match (&restore, k) {
+                            (Some(_), _) => format!("{name}
+The folder's files as they were before this message."),
+                            (None, 0) => format!("{name}
+{fork}"),
+                            (None, _) => format!("{name}
+{fork} The folder's files go back too."),
+                        };
+                        if style::icon_button(&mut child, icon, &hint, false).clicked() {
+                            match restore {
+                                Some(id) => act.confirming = Some(id),
+                                None => act.edit = Some((i, k == 1)),
+                            }
+                        }
+                    }
+                }
             });
+            if let Some(id) = checkpoint
+                && act.confirming.as_ref() == Some(&id)
+            {
+                confirm_restore(ui, &id, act);
+            }
         }
         Kind::Assistant => {
             ui.add_space(2.0);
@@ -313,32 +362,91 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
             }
         }
         Kind::Notice => {
-            ui.label(RichText::new(&e.text).small().weak());
-        }
-        Kind::Error => {
-            ui.colored_label(v.error_fg_color, &e.text);
-        }
-        Kind::Checkpoint => {
-            let Some(id) = &e.checkpoint else { return };
+            let text = style::plain(&e.text);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&e.text).small().weak());
-                let button = ui.add_enabled(can_restore, egui::Button::new(RichText::new("Restore files…").small()).frame(false));
-                if button.on_disabled_hover_text("Available once the run has ended").clicked() {
-                    act.confirming = Some(id.clone());
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let t = style::theme(ui);
+                ui.add(style::image(icons::INFO, 12.0).tint(t.dim));
+                ui.add(egui::Label::new(RichText::new(text).small().weak()).wrap());
+            });
+        }
+        Kind::Error => error(ui, i, &e.text),
+        // Offered under the message it was taken before (Restore files…).
+        Kind::Checkpoint => {}
+    }
+}
+
+/// The question a Restore files… click asks, under the message.
+fn confirm_restore(ui: &mut egui::Ui, id: &str, act: &mut Actions) {
+    let t = style::theme(ui);
+    egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(style::radius(ui)).inner_margin(12).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.label("Put the folder's files back as they were before this message? Files created since are deleted. You can undo.");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(act.can_restore, style::primary(ui, "Restore")).clicked() {
+                    act.restore = Some(id.to_owned());
+                    act.confirming = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    act.confirming = None;
                 }
             });
-            if act.confirming.as_ref() == Some(id) {
-                ui.horizontal(|ui| {
-                    ui.label("Put the folder's files back as they were here? Files created since are deleted. You can undo.");
-                    if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
-                        act.restore = Some(id.clone());
-                        act.confirming = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        act.confirming = None;
-                    }
+        },
+    );
+}
+
+/// What a provider's error says, out of its JSON: `401: {"message": "API key expired.", ...}` gives
+/// ("API key expired.", Some("401")); other text stays whole.
+fn error_parts(text: &str) -> (String, Option<String>) {
+    let Some(start) = text.find('{') else { return (text.trim().to_owned(), None) };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text[start..]) else { return (text.trim().to_owned(), None) };
+    let message = json["message"].as_str().or_else(|| json["error"]["message"].as_str()).or_else(|| json["error"].as_str());
+    let code = text[..start].trim().trim_end_matches(':').trim();
+    let code = code.chars().all(|c| c.is_ascii_digit()).then(|| code.to_owned()).filter(|c| !c.is_empty());
+    match message {
+        Some(m) => (m.trim().to_owned(), code),
+        None => (text.trim().to_owned(), None),
+    }
+}
+
+/// An error as a card: its icon, what it says in a sentence, the provider's code, the raw text behind Details.
+fn error(ui: &mut egui::Ui, i: usize, text: &str) {
+    let t = style::theme(ui);
+    let (message, code) = error_parts(text);
+    ui.add_space(4.0);
+    egui::Frame::new().fill(t.tint(t.red, 0.10)).corner_radius(style::radius(ui)).inner_margin(egui::Margin::symmetric(14, 10)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add(style::image(icons::CIRCLE_ALERT, 16.0).tint(t.red));
+                ui.add(egui::Label::new(RichText::new(&message).color(t.fg)).wrap());
+                if let Some(code) = &code {
+                    ui.label(RichText::new(format!("Error {code}")).small().color(t.red));
+                }
+            });
+            if message != text.trim() {
+                fold(ui, ui.make_persistent_id((i, "error")), RichText::new("Details").small().weak(), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).small().monospace().weak()).wrap());
                 });
             }
-        }
+        },
+    );
+    ui.add_space(4.0);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_provider_error_says_its_message() {
+        let raw = r#"401: {"message":"API key expired.","code":401,"metadata":{"headers":{}}}"#;
+        assert_eq!(super::error_parts(raw), ("API key expired.".into(), Some("401".into())));
+        let nested = r#"{"error":{"message":"Rate limited"}}"#;
+        assert_eq!(super::error_parts(nested), ("Rate limited".into(), None));
+        assert_eq!(super::error_parts("The Pi process exited."), ("The Pi process exited.".into(), None));
     }
 }

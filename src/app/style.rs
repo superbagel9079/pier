@@ -1,16 +1,16 @@
-//! Pier's look: a few theme colors, tints instead of frames, one corner radius, the Windows fonts. Every screen draws
-//! with egui's own widgets; this file only sets how they look, for the light and the dark theme.
+//! Pier's look, as pier-interface draws it: a soft gradient behind everything, a thin rail of icons, cards with a
+//! hairline, tints instead of frames, one corner radius, Segoe UI and Cascadia Mono, Lucide icons. Every screen draws
+//! with egui's own widgets plus the few helpers here (icons, switch, dropdown, search field).
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Shadow, Stroke, TextStyle};
-use pier::settings::{self, Look, Settings};
+use super::icons;
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Shadow, Stroke, TextStyle};
+use pier::settings::{self, Gradient, Look, Settings};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// The theme's colors and how boxes are drawn; everything else is mixed from them.
 pub struct Theme {
     pub bg: Color32,
-    /// The side panels.
-    pub side: Color32,
     /// Cards: the composer, settings groups, the right column's sections.
     pub card: Color32,
     /// Your messages.
@@ -29,8 +29,6 @@ pub struct Theme {
     pub yellow: Color32,
     /// Cards get a hairline border.
     pub borders: bool,
-    /// Buttons show only text until hovered (instead of a tint).
-    pub flat_buttons: bool,
     /// Links and file names.
     pub link: Color32,
     /// An ordinary button's tint at rest: the colour laid over the background and how much (`None`: flat).
@@ -39,154 +37,312 @@ pub struct Theme {
 
 /// The style the window draws with; set from the settings, read by every `Theme::of`.
 static LOOK: AtomicU8 = AtomicU8::new(0);
+/// The accent chosen in the settings, as 0xFFRRGGBB; 0: the theme's own.
+static ACCENT: AtomicU32 = AtomicU32::new(0);
+
+/// Every look and its name, in `Look`'s order: `LOOK` holds an index into it.
+pub const LOOKS: [(Look, &str); 12] = [
+    (Look::Pier, "Pier"),
+    (Look::Graphite, "Graphite"),
+    (Look::Paper, "Paper"),
+    (Look::Midnight, "Midnight"),
+    (Look::Nord, "Nord"),
+    (Look::Catppuccin, "Catppuccin"),
+    (Look::Gruvbox, "Gruvbox"),
+    (Look::TokyoNight, "Tokyo Night"),
+    (Look::RosePine, "Rosé Pine"),
+    (Look::Everforest, "Everforest"),
+    (Look::Solarized, "Solarized"),
+    (Look::Github, "GitHub"),
+];
 
 fn look() -> Look {
-    match LOOK.load(Ordering::Relaxed) {
-        1 => Look::Graphite,
-        2 => Look::Paper,
-        3 => Look::Midnight,
-        _ => Look::Pier,
-    }
+    LOOKS.get(usize::from(LOOK.load(Ordering::Relaxed))).map_or(Look::Pier, |l| l.0)
 }
 
 impl Theme {
     pub fn of(dark: bool) -> Self {
+        let mut t = Self::of_look(look(), dark);
+        let accent = ACCENT.load(Ordering::Relaxed);
+        if accent != 0 {
+            let c = Color32::from_rgb((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+            (t.accent, t.link, t.button) = (c, c, Some((c, 0.16)));
+            t.primary = t.tint(c, 0.38);
+        }
+        t
+    }
+
+    /// A look's colors, without the accent chosen in the settings (the theme gallery shows each look's own).
+    pub fn of_look(look: Look, dark: bool) -> Self {
         let rgb = Color32::from_rgb;
         let (green, red, yellow) = if dark {
-            (rgb(110, 180, 110), rgb(235, 100, 95), rgb(214, 160, 50))
+            (rgb(110, 190, 120), rgb(240, 110, 100), rgb(224, 170, 60))
         } else {
             (rgb(40, 120, 40), rgb(200, 50, 45), rgb(170, 110, 0))
         };
-        let base = |bg, side, card, bubble, fg, dim, line, accent, primary, primary_fg, borders, flat_buttons| Self {
-            bg,
-            side,
-            card,
-            bubble,
-            fg,
-            dim,
-            line,
-            accent,
-            primary,
-            primary_fg,
-            green,
-            red,
-            yellow,
-            borders,
-            flat_buttons,
-            link: accent,
-            button: if flat_buttons { None } else { Some((fg, 0.07)) },
-        };
-        // pier-interface's themes (themes.js, Pier dark / Pier light) and its visual system: the accent is the text
-        // colour, cards are a 6% tint, buttons a 16% tint, the main one 38%.
-        let pier = |bg, side, fg, dim, line, link| {
-            let mut t = base(bg, side, bg, side, fg, dim, line, fg, bg, fg, false, false);
-            t.card = t.tint(fg, 0.06);
-            t.primary = t.tint(fg, 0.38);
-            t.link = link;
-            t.button = Some((fg, 0.16));
+        // bg, field (cards, your messages), fg, dim, line, accent, link.
+        let make = |bg: Color32, field, fg, dim, line, accent: Color32, link| {
+            let mut t = Self {
+                bg,
+                card: field,
+                bubble: field,
+                fg,
+                dim,
+                line,
+                accent,
+                primary: bg,
+                primary_fg: fg,
+                green,
+                red,
+                yellow,
+                borders: true,
+                link,
+                button: None,
+            };
+            // pier-interface's buttons: every one an accent tint (16%), the main one of a place a stronger one (38%).
+            t.button = Some((accent, 0.16));
+            t.primary = t.tint(accent, 0.38);
             t
         };
-        match (look(), dark) {
-            (Look::Pier, true) => {
-                pier(rgb(20, 20, 20), rgb(16, 16, 16), rgb(236, 236, 236), rgb(154, 154, 154), rgb(42, 42, 42), rgb(140, 196, 255))
-            }
-            (Look::Pier, false) => {
-                pier(rgb(251, 251, 250), rgb(243, 243, 241), rgb(28, 28, 28), rgb(100, 100, 100), rgb(226, 226, 223), rgb(11, 92, 173))
-            }
-            // Close to pier-interface: greys only, the accent for links; flat buttons; hairlines around cards.
-            (Look::Graphite, true) => base(
-                rgb(31, 31, 31),
-                rgb(24, 24, 24),
+        match (look, dark) {
+            // pier-interface's Pier dark and Pier light (themes.js): the accent is the text colour.
+            (Look::Pier, true) => make(
+                rgb(20, 20, 20),
                 rgb(27, 27, 27),
-                rgb(17, 17, 17),
+                rgb(236, 236, 236),
+                rgb(154, 154, 154),
+                rgb(42, 42, 42),
+                rgb(236, 236, 236),
+                rgb(140, 196, 255),
+            ),
+            (Look::Pier, false) => make(
+                rgb(251, 251, 250),
+                rgb(255, 255, 255),
+                rgb(28, 28, 28),
+                rgb(100, 100, 100),
+                rgb(226, 226, 223),
+                rgb(28, 28, 28),
+                rgb(11, 92, 173),
+            ),
+            // Neutral greys, a blue accent.
+            (Look::Graphite, true) => make(
+                rgb(31, 31, 31),
+                rgb(37, 37, 37),
                 rgb(230, 230, 230),
                 rgb(150, 150, 150),
-                rgb(50, 50, 50),
+                rgb(52, 52, 52),
                 rgb(110, 160, 245),
-                rgb(88, 88, 88),
-                rgb(245, 245, 245),
-                true,
-                true,
+                rgb(110, 160, 245),
             ),
-            (Look::Graphite, false) => base(
+            (Look::Graphite, false) => make(
                 rgb(250, 250, 250),
-                rgb(241, 241, 241),
                 rgb(255, 255, 255),
-                rgb(236, 236, 236),
                 rgb(28, 28, 28),
                 rgb(110, 110, 110),
                 rgb(222, 222, 222),
                 rgb(40, 100, 210),
-                rgb(45, 45, 45),
-                rgb(250, 250, 250),
-                true,
-                true,
+                rgb(40, 100, 210),
             ),
-            // Warm paper and ink: cream, soft tinted cards without borders, a terracotta accent.
-            (Look::Paper, true) => base(
+            // Warm paper and ink, a terracotta accent.
+            (Look::Paper, true) => make(
                 rgb(29, 27, 25),
-                rgb(23, 22, 20),
                 rgb(37, 35, 32),
-                rgb(44, 41, 37),
                 rgb(236, 232, 224),
                 rgb(150, 143, 132),
                 rgb(52, 49, 45),
                 rgb(226, 130, 90),
-                rgb(196, 98, 58),
-                rgb(255, 248, 240),
-                false,
-                false,
+                rgb(226, 150, 110),
             ),
-            (Look::Paper, false) => base(
+            (Look::Paper, false) => make(
                 rgb(251, 249, 245),
-                rgb(243, 240, 233),
-                rgb(244, 240, 232),
-                rgb(236, 230, 219),
+                rgb(255, 253, 249),
                 rgb(43, 40, 36),
                 rgb(128, 121, 110),
                 rgb(229, 223, 212),
                 rgb(184, 84, 44),
-                rgb(184, 84, 44),
-                rgb(255, 250, 244),
-                false,
-                false,
+                rgb(170, 80, 40),
             ),
-            // Blue-black like a night editor; one violet accent for what matters.
-            (Look::Midnight, true) => base(
+            // Blue-black like a night editor, one violet accent.
+            (Look::Midnight, true) => make(
                 rgb(15, 16, 20),
-                rgb(11, 12, 15),
                 rgb(21, 23, 28),
-                rgb(30, 32, 44),
                 rgb(226, 228, 236),
                 rgb(132, 137, 152),
                 rgb(36, 39, 47),
                 rgb(150, 135, 250),
-                rgb(112, 96, 230),
-                rgb(250, 248, 255),
-                true,
-                true,
+                rgb(160, 150, 255),
             ),
-            (Look::Midnight, false) => base(
+            (Look::Midnight, false) => make(
                 rgb(247, 248, 252),
-                rgb(237, 239, 246),
                 rgb(255, 255, 255),
-                rgb(232, 229, 252),
                 rgb(26, 28, 38),
                 rgb(108, 113, 130),
                 rgb(223, 226, 236),
                 rgb(100, 82, 230),
                 rgb(100, 82, 230),
+            ),
+            // The editors' palettes, each with its light or dark sibling (Nord light: its Snow Storm).
+            (Look::Nord, true) => make(
+                rgb(46, 52, 64),
+                rgb(59, 66, 82),
+                rgb(236, 239, 244),
+                rgb(154, 163, 181),
+                rgb(67, 76, 94),
+                rgb(136, 192, 208),
+                rgb(136, 192, 208),
+            ),
+            (Look::Nord, false) => make(
+                rgb(236, 239, 244),
+                rgb(229, 233, 240),
+                rgb(46, 52, 64),
+                rgb(76, 86, 106),
+                rgb(216, 222, 233),
+                rgb(94, 129, 172),
+                rgb(94, 129, 172),
+            ),
+            (Look::Catppuccin, true) => make(
+                rgb(30, 30, 46),
+                rgb(49, 50, 68),
+                rgb(205, 214, 244),
+                rgb(147, 153, 178),
+                rgb(69, 71, 90),
+                rgb(203, 166, 247),
+                rgb(137, 180, 250),
+            ),
+            (Look::Catppuccin, false) => make(
+                rgb(239, 241, 245),
+                rgb(230, 233, 239),
+                rgb(76, 79, 105),
+                rgb(108, 111, 133),
+                rgb(204, 208, 218),
+                rgb(136, 57, 239),
+                rgb(30, 102, 245),
+            ),
+            (Look::Gruvbox, true) => make(
+                rgb(40, 40, 40),
+                rgb(60, 56, 54),
+                rgb(235, 219, 178),
+                rgb(168, 153, 132),
+                rgb(80, 73, 69),
+                rgb(250, 189, 47),
+                rgb(131, 165, 152),
+            ),
+            (Look::Gruvbox, false) => make(
+                rgb(251, 241, 199),
+                rgb(242, 229, 188),
+                rgb(60, 56, 54),
+                rgb(124, 111, 100),
+                rgb(213, 196, 161),
+                rgb(181, 118, 20),
+                rgb(7, 102, 120),
+            ),
+            (Look::TokyoNight, true) => make(
+                rgb(26, 27, 38),
+                rgb(36, 40, 59),
+                rgb(192, 202, 245),
+                rgb(120, 124, 153),
+                rgb(47, 51, 77),
+                rgb(122, 162, 247),
+                rgb(125, 207, 255),
+            ),
+            (Look::TokyoNight, false) => make(
+                rgb(225, 226, 231),
+                rgb(208, 213, 227),
+                rgb(55, 96, 191),
+                rgb(97, 114, 176),
+                rgb(196, 200, 218),
+                rgb(46, 125, 233),
+                rgb(0, 113, 151),
+            ),
+            (Look::RosePine, true) => make(
+                rgb(25, 23, 36),
+                rgb(38, 35, 58),
+                rgb(224, 222, 244),
+                rgb(144, 140, 170),
+                rgb(64, 61, 82),
+                rgb(235, 188, 186),
+                rgb(156, 207, 216),
+            ),
+            (Look::RosePine, false) => make(
+                rgb(250, 244, 237),
+                rgb(255, 250, 243),
+                rgb(87, 82, 121),
+                rgb(121, 117, 147),
+                rgb(223, 218, 217),
+                rgb(215, 130, 126),
+                rgb(40, 105, 131),
+            ),
+            (Look::Everforest, true) => make(
+                rgb(45, 53, 59),
+                rgb(52, 63, 68),
+                rgb(211, 198, 170),
+                rgb(157, 169, 160),
+                rgb(71, 82, 88),
+                rgb(167, 192, 128),
+                rgb(127, 187, 179),
+            ),
+            (Look::Everforest, false) => make(
+                rgb(253, 246, 227),
+                rgb(244, 240, 217),
+                rgb(92, 106, 114),
+                rgb(130, 145, 129),
+                rgb(230, 226, 204),
+                rgb(141, 161, 1),
+                rgb(53, 167, 124),
+            ),
+            (Look::Solarized, true) => make(
+                rgb(0, 43, 54),
+                rgb(7, 54, 66),
+                rgb(238, 232, 213),
+                rgb(147, 161, 161),
+                rgb(10, 66, 80),
+                rgb(38, 139, 210),
+                rgb(42, 161, 152),
+            ),
+            (Look::Solarized, false) => make(
+                rgb(253, 246, 227),
+                rgb(238, 232, 213),
+                rgb(88, 110, 117),
+                rgb(101, 123, 131),
+                rgb(228, 221, 200),
+                rgb(38, 139, 210),
+                rgb(38, 139, 210),
+            ),
+            (Look::Github, true) => make(
+                rgb(13, 17, 23),
+                rgb(22, 27, 34),
+                rgb(230, 237, 243),
+                rgb(145, 152, 161),
+                rgb(48, 54, 61),
+                rgb(68, 147, 248),
+                rgb(68, 147, 248),
+            ),
+            (Look::Github, false) => make(
                 rgb(255, 255, 255),
-                true,
-                true,
+                rgb(246, 248, 250),
+                rgb(31, 35, 40),
+                rgb(89, 99, 110),
+                rgb(208, 215, 222),
+                rgb(9, 105, 218),
+                rgb(9, 105, 218),
             ),
         }
     }
     /// `color` laid over the background at `amount` (0 to 1), as an opaque color: the light tints of the design.
     pub fn tint(&self, color: Color32, amount: f32) -> Color32 {
-        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
-        Color32::from_rgb(mix(self.bg.r(), color.r()), mix(self.bg.g(), color.g()), mix(self.bg.b(), color.b()))
+        mix(self.bg, color, amount)
     }
+}
+
+/// `b` laid over `a` at `amount`.
+fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * amount).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// The theme of the window being drawn.
+pub fn theme(ui: &egui::Ui) -> Theme {
+    Theme::of(ui.visuals().dark_mode)
 }
 
 /// One radius for every box (buttons, fields, cards, menus), from the Corners setting.
@@ -195,49 +351,43 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     let corner = CornerRadius::same(radius);
     v.panel_fill = t.bg;
-    v.window_fill = t.side;
-    v.window_stroke = Stroke::NONE;
-    v.window_corner_radius = CornerRadius::same(radius + 2);
+    v.window_fill = t.card;
+    v.window_stroke = Stroke::new(1.0, t.line);
+    v.window_corner_radius = corner;
     v.menu_corner_radius = corner;
-    v.window_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 40 }) };
-    v.popup_shadow = Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 30 }) };
+    v.window_shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 40 }) };
+    v.popup_shadow = Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 100 } else { 30 }) };
     v.faint_bg_color = t.card;
     v.extreme_bg_color = t.tint(t.fg, 0.06);
     v.text_edit_bg_color = Some(t.card);
-    v.code_bg_color = t.tint(t.fg, 0.07);
+    v.code_bg_color = t.tint(t.fg, 0.08);
     v.hyperlink_color = t.link;
     v.error_fg_color = t.red;
     v.warn_fg_color = t.yellow;
     v.weak_text_color = Some(t.dim);
-    // What is selected (a conversation, a choice): a quiet tint, the text stays readable.
-    let (fill, text) = match look() {
-        Look::Pier => (t.tint(t.fg, 0.14), t.fg),
-        Look::Graphite => (t.tint(t.fg, 0.11), t.fg),
-        Look::Paper => (t.tint(t.accent, 0.16), t.accent),
-        Look::Midnight => (t.tint(t.accent, 0.22), t.fg),
-    };
-    v.selection.bg_fill = fill;
-    v.selection.stroke = Stroke::new(1.0, text);
+    // What is chosen (a conversation, a menu's current choice): a quiet tint, the text stays as it is (M2).
+    v.selection.bg_fill = t.tint(t.accent, 0.22);
+    v.selection.stroke = Stroke::new(1.0, t.fg);
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = false;
     v.striped = false;
+    v.button_frame = true;
 
-    // Separators use the non-interactive stroke: a hairline. Controls have no border, only a tint.
+    // Separators use the non-interactive stroke: a hairline. Controls have no border, only a tint (B1).
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = t.bg;
     w.noninteractive.weak_bg_fill = t.bg;
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.line);
     w.noninteractive.fg_stroke = Stroke::new(1.0, t.fg);
-    // Buttons are neutral: flat (text only until hovered) or a light tint, never the accent.
-    let rest = if t.flat_buttons { Color32::TRANSPARENT } else { t.tint(t.fg, 0.07) };
+    let (tint, rest) = t.button.unwrap_or((t.fg, 0.0));
     let states = [
-        (&mut w.inactive, None, 0.08),
-        (&mut w.hovered, Some(0.10), 0.12),
-        (&mut w.active, Some(0.15), 0.16),
-        (&mut w.open, Some(0.10), 0.12),
+        (&mut w.inactive, rest, 0.08),
+        (&mut w.hovered, rest + 0.10, 0.12),
+        (&mut w.active, rest + 0.16, 0.16),
+        (&mut w.open, rest + 0.10, 0.12),
     ];
     for (state, button, neutral) in states {
-        state.weak_bg_fill = button.map_or(rest, |a| t.tint(t.fg, a));
+        state.weak_bg_fill = t.tint(tint, button);
         state.bg_fill = t.tint(t.fg, neutral);
         state.bg_stroke = Stroke::NONE;
         state.fg_stroke = Stroke::new(1.0, t.fg);
@@ -249,23 +399,56 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     v
 }
 
-/// The family for bold text (Markdown's **strong**); it always exists, falling back to the regular fonts.
+/// The family for semibold text (titles, Markdown's **strong**); it always exists, falling back to the regular fonts.
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
-/// Segoe UI (and its bold) and Cascadia Mono when Windows has them (it does from Windows 11); egui's fonts stay as
-/// fallbacks.
-fn fonts() -> FontDefinitions {
+/// The interface fonts Pier offers: name, file, its semibold's file (in Windows' Fonts folder).
+const UI_FONTS: [(&str, &str, &str); 6] = [
+    ("Segoe UI", "segoeui.ttf", "seguisb.ttf"),
+    ("Arial", "arial.ttf", "arialbd.ttf"),
+    ("Calibri", "calibri.ttf", "calibrib.ttf"),
+    ("Verdana", "verdana.ttf", "verdanab.ttf"),
+    ("Tahoma", "tahoma.ttf", "tahomabd.ttf"),
+    ("Trebuchet MS", "trebuc.ttf", "trebucbd.ttf"),
+];
+/// The code fonts Pier offers: name, file.
+const CODE_FONTS: [(&str, &str); 5] = [
+    ("Cascadia Mono", "CascadiaMono.ttf"),
+    ("Cascadia Code", "CascadiaCode.ttf"),
+    ("Consolas", "consola.ttf"),
+    ("Lucida Console", "lucon.ttf"),
+    ("Courier New", "cour.ttf"),
+];
+
+fn fonts_folder() -> std::path::PathBuf {
+    std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_default().join("Fonts")
+}
+
+/// The fonts of each list this PC has (interface, code); looked up once.
+pub fn installed_fonts() -> &'static (Vec<&'static str>, Vec<&'static str>) {
+    static FOUND: std::sync::OnceLock<(Vec<&str>, Vec<&str>)> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        let has = |file: &str| fonts_folder().join(file).is_file();
+        (UI_FONTS.iter().filter(|f| has(f.1)).map(|f| f.0).collect(), CODE_FONTS.iter().filter(|f| has(f.1)).map(|f| f.0).collect())
+    })
+}
+
+/// The interface and code fonts the settings name, when Windows has them (Segoe UI and Cascadia Mono otherwise);
+/// egui's fonts stay as fallbacks.
+pub fn fonts(s: &Settings) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let windows = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_default().join("Fonts");
+    let windows = fonts_folder();
     let proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     fonts.families.insert(bold(), proportional);
+    let ui = UI_FONTS.iter().find(|f| f.0 == s.ui_font).unwrap_or(&UI_FONTS[0]);
+    let code = CODE_FONTS.iter().find(|f| f.0 == s.code_font).unwrap_or(&CODE_FONTS[0]);
     for (name, file, family) in [
-        ("segoe", "segoeui.ttf", FontFamily::Proportional),
-        ("segoe", "segoeui.ttf", bold()),
-        ("segoe-bold", "segoeuib.ttf", bold()),
-        ("cascadia", "CascadiaMono.ttf", FontFamily::Monospace),
+        ("ui", ui.1, FontFamily::Proportional),
+        ("ui", ui.1, bold()),
+        ("ui-semibold", ui.2, bold()),
+        ("code", code.1, FontFamily::Monospace),
     ] {
         if !fonts.font_data.contains_key(name)
             && let Ok(bytes) = std::fs::read(windows.join(file))
@@ -281,12 +464,13 @@ fn fonts() -> FontDefinitions {
 
 /// Sets Pier's look on `ctx`, for both themes, and what the settings choose: theme, text size, corners.
 pub fn apply(ctx: &egui::Context, settings: &Settings) {
-    ctx.set_fonts(fonts());
+    egui_extras::install_image_loaders(ctx);
+    ctx.set_fonts(fonts(settings));
     apply_settings(ctx, settings);
     ctx.all_styles_mut(|s| {
         use egui::FontId;
         s.text_styles = [
-            (TextStyle::Heading, FontId::proportional(20.0)),
+            (TextStyle::Heading, FontId::new(20.0, bold())),
             (TextStyle::Body, FontId::proportional(14.0)),
             (TextStyle::Button, FontId::proportional(14.0)),
             (TextStyle::Small, FontId::proportional(12.0)),
@@ -294,29 +478,348 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
         ]
         .into();
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(10.0, 4.0);
-        s.spacing.interact_size.y = 24.0;
-        s.spacing.window_margin = egui::Margin::same(12);
-        s.spacing.menu_margin = egui::Margin::same(6);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 28.0;
+        s.spacing.window_margin = egui::Margin::same(16);
+        s.spacing.menu_margin = egui::Margin::same(4);
+        s.spacing.menu_spacing = 2.0;
     });
+}
+
+/// A place for the backdrop on the window's background layer, taken first so that it lies under every panel;
+/// `paint_background` fills it once the panels are laid out.
+pub fn backdrop(ui: &egui::Ui) -> egui::layers::ShapeIdx {
+    ui.ctx().layer_painter(egui::LayerId::background()).add(egui::Shape::Noop)
+}
+
+/// The window's backdrop: the background colour, and the gradient (pier-interface's) over `lit`, the whole window or
+/// only the conversation when it does not go around; the grain over it.
+pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings, lit: egui::Rect) {
+    let t = theme(ui);
+    let window = ui.ctx().content_rect();
+    let mut shapes = vec![egui::Shape::rect_filled(window, 0, t.bg), gradient_mesh(&t, s, lit, 48, 0.0).into()];
+    if s.grain {
+        shapes.push(grain(ui.ctx(), lit));
+    }
+    ui.ctx().layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
+}
+
+/// The gradient's two colours: the theme's (its accent and its links' colour), or the two of the settings.
+fn gradient_colors(t: &Theme, s: &Settings) -> (Color32, Color32) {
+    let theirs = if t.link == t.accent { (t.accent, t.fg) } else { (t.accent, t.link) };
+    s.gradient_colors.map_or(theirs, |[a, b]| (Color32::from_rgb(a[0], a[1], a[2]), Color32::from_rgb(b[0], b[1], b[2])))
+}
+
+/// `style`'s light at `(u, v)` (0 to 1 across and down the window): how much (0 to 1), and which of its two colours
+/// (0: the first, 1: the second).
+fn gradient_light(style: Gradient, u: f32, v: f32) -> (f32, f32) {
+    let blob = |x: f32, y: f32, rx: f32, ry: f32| (-(((u - x) / rx).powi(2) + ((v - y) / ry).powi(2))).exp();
+    let band = |d: f32, width: f32| (-(d / width).powi(2)).exp();
+    match style {
+        Gradient::Off => (0.0, 0.0),
+        // Light at the top right and, a little less, at the bottom left; the other corners dark.
+        Gradient::Aurora => (u * (1.0 - v) + 0.85 * (1.0 - u) * v, v),
+        Gradient::Mesh => {
+            let (a, b, c) = (blob(0.15, 0.2, 0.4, 0.45), blob(0.85, 0.3, 0.35, 0.4), blob(0.45, 0.95, 0.45, 0.35));
+            ((a + b + c).min(1.0), (b + 0.5 * c) / (a + b + c + 1e-3))
+        }
+        Gradient::Linear => (1.0 - (u + v) / 2.0, u),
+        Gradient::Glow => (blob(0.5, -0.05, 0.35, 0.3), u),
+        Gradient::Dusk => (band(1.0 - v, 0.35), u),
+        Gradient::Horizon => (band(u, 0.2).max(band(1.0 - u, 0.2)), v),
+        Gradient::Halo => (blob(0.5, 0.42, 0.22, 0.16), u),
+        Gradient::Corners => {
+            let corner = |x, y| blob(x, y, 0.3, 0.35);
+            (corner(0.0, 0.0).max(corner(1.0, 0.0)).max(corner(0.0, 1.0)).max(corner(1.0, 1.0)), u)
+        }
+        Gradient::Dawn => (band(v, 0.4) * (0.6 + 0.4 * band(u - 0.5, 0.45)), u),
+        Gradient::Prism => ((band(u - v, 0.22) + 0.6 * band(u - v - 0.55, 0.12) + 0.6 * band(u - v + 0.55, 0.12)).min(1.0), v),
+        Gradient::Tide => {
+            let wave = 0.86 + 0.05 * (u * std::f32::consts::TAU * 1.2).sin();
+            ((band(v - wave, 0.08) + 0.35 * band(1.0 - v, 0.12)).min(1.0), u)
+        }
+    }
+}
+
+/// The gradient over `rect` as a mesh of `n` × `n` cells, at least as strong as `least` (the gallery's small tiles
+/// must show their style however faint the window's is).
+pub fn gradient_mesh(t: &Theme, s: &Settings, rect: egui::Rect, n: usize, least: f32) -> egui::Mesh {
+    let (first, second) = gradient_colors(t, s);
+    // A dark background takes light; a light one would turn grey with as much, so it takes a quarter.
+    let dark = u16::from(t.bg.r()) + u16::from(t.bg.g()) + u16::from(t.bg.b()) <= 3 * 128;
+    let strength = (f32::from(s.gradient_intensity) / 100.0 * if dark { 1.0 } else { 0.25 }).max(least);
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=n {
+        for i in 0..=n {
+            let (u, v) = (i as f32 / n as f32, j as f32 / n as f32);
+            let (amount, which) = gradient_light(s.gradient, u, v);
+            let color = mix(t.bg, mix(first, second, which), (amount * strength).min(1.0));
+            mesh.colored_vertex(rect.lerp_inside(egui::vec2(u, v)), color);
+        }
+    }
+    let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+    for j in 0..n {
+        for i in 0..n {
+            mesh.add_triangle(at(i, j), at(i + 1, j), at(i + 1, j + 1));
+            mesh.add_triangle(at(i, j), at(i + 1, j + 1), at(i, j + 1));
+        }
+    }
+    mesh
+}
+
+/// A fine noise over `rect`, as on paper: a small tile of light and dark specks, repeated.
+fn grain(ctx: &egui::Context, rect: egui::Rect) -> egui::Shape {
+    const SIZE: usize = 128;
+    let id = egui::Id::NULL.with("grain");
+    let texture = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let mut seed = 0x2545_F491_u32;
+        let pixels = (0..SIZE * SIZE)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let alpha = (seed >> 24) as u8 / 18;
+                if seed & 1 == 0 { Color32::from_black_alpha(alpha) } else { Color32::from_white_alpha(alpha) }
+            })
+            .collect();
+        let image = egui::ColorImage::new([SIZE, SIZE], pixels);
+        let texture = ctx.load_texture("grain", image, egui::TextureOptions::NEAREST_REPEAT);
+        ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+        texture
+    });
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    let uv = egui::Rect::from_min_size(egui::Pos2::ZERO, rect.size() / SIZE as f32);
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    mesh.into()
+}
+
+/// A hairline down the right of `rect` (a column: the rail, the settings menu).
+pub fn hairline_right(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, theme(ui).line));
+}
+
+/// A panel's frame: nothing drawn, the gradient shows through.
+pub fn clear(margin: impl Into<egui::Margin>) -> egui::Frame {
+    egui::Frame::NONE.inner_margin(margin)
 }
 
 /// A card: the composer, a settings group, a section of the right column.
 pub fn card(ui: &egui::Ui) -> egui::Frame {
-    let t = Theme::of(ui.visuals().dark_mode);
-    let radius = ui.visuals().widgets.noninteractive.corner_radius.nw.saturating_add(2);
+    let t = theme(ui);
     let stroke = if t.borders { Stroke::new(1.0, t.line) } else { Stroke::NONE };
-    egui::Frame::new().fill(t.card).stroke(stroke).corner_radius(radius).inner_margin(12)
+    egui::Frame::new().fill(t.card).stroke(stroke).corner_radius(radius(ui)).inner_margin(16)
 }
 
-/// The main button of a place: Send, Start, Allow.
+/// The Corners setting's radius.
+pub fn radius(ui: &egui::Ui) -> u8 {
+    ui.visuals().widgets.noninteractive.corner_radius.nw
+}
+
+/// The main button of a place: Start, Allow.
 pub fn primary(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let t = Theme::of(ui.visuals().dark_mode);
-    egui::Button::new(egui::RichText::new(text).color(t.primary_fg)).fill(t.primary)
+    let t = theme(ui);
+    egui::Button::new(RichText::new(text).color(t.primary_fg)).fill(t.primary)
 }
 
-/// A yes / no switch (pier-interface's): a 36x20 outlined track with a knob; on, the outline and knob take the accent
-/// and the track its tint. `name` is what screen readers say.
+/// A title in semibold.
+pub fn strong(text: impl Into<String>) -> RichText {
+    RichText::new(text).family(bold())
+}
+
+/// An icon, sized; tint it with `.tint(color)`.
+pub fn image(icon: icons::Icon, size: f32) -> egui::Image<'static> {
+    egui::Image::from_bytes(icon.0, icon.1).fit_to_exact_size(egui::vec2(size, size))
+}
+
+/// Paints an icon centered in `rect`.
+pub fn paint_icon(ui: &egui::Ui, icon: icons::Icon, rect: egui::Rect, size: f32, color: Color32) {
+    image(icon, size).tint(color).paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(size, size)));
+}
+
+/// A square icon button (28 px, a 16 px icon), quiet until hovered; `on` keeps it lit (a chosen view).
+pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, hint: &str, on: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
+    if ui.is_rect_visible(rect) {
+        let t = theme(ui);
+        if response.hovered() && enabled {
+            ui.painter().rect_filled(rect, radius(ui), t.tint(t.fg, 0.08));
+        }
+        let color = if !enabled {
+            t.tint(t.dim, 0.5)
+        } else if on || response.hovered() {
+            t.fg
+        } else {
+            t.dim
+        };
+        paint_icon(ui, icon, rect, 16.0, color);
+    }
+    response.on_hover_text(hint)
+}
+
+/// A count drawn on an icon's corner (the waiting approvals on the rail).
+pub fn badge(ui: &egui::Ui, rect: egui::Rect, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let t = theme(ui);
+    let text = if count > 9 { "9+".to_owned() } else { count.to_string() };
+    let galley = ui.painter().layout_no_wrap(text, egui::FontId::new(10.0, bold()), t.bg);
+    let size = egui::vec2((galley.size().x + 6.0).max(14.0), 14.0);
+    let spot = egui::Rect::from_min_size(egui::pos2(rect.right() - size.x + 2.0, rect.top() + 1.0), size);
+    ui.painter().rect_filled(spot, 2, t.fg);
+    ui.painter().galley(spot.center() - galley.size() / 2.0, galley, t.bg);
+}
+
+/// A project's mark: a small colored square with its first letter, the color picked from its name.
+pub fn mark(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    const COLORS: [(u8, u8, u8); 6] = [(124, 92, 255), (64, 140, 230), (40, 160, 120), (220, 130, 50), (210, 80, 120), (120, 120, 140)];
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    let hash = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
+    let (r, g, b) = COLORS[hash % COLORS.len()];
+    ui.painter().rect_filled(rect, radius(ui).min(3), Color32::from_rgb(r, g, b));
+    let letter = name.trim_start_matches(['~', '/', '\\', '.']).chars().next().unwrap_or('?').to_uppercase().to_string();
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::new(10.0, bold()), Color32::WHITE);
+    response
+}
+
+/// Quiet controls for a row of small pickers (the composer's model, thinking, mode): text only until hovered.
+pub fn quiet(ui: &mut egui::Ui) {
+    let v = ui.visuals_mut();
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.fg_stroke.color = v.weak_text_color();
+    ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+}
+
+/// A picker's label with its chevron: what menus and dropdowns show.
+pub fn picked(text: impl Into<egui::WidgetText>, ui: &egui::Ui) -> (egui::WidgetText, egui::Image<'static>) {
+    (text.into(), image(icons::CARET_DOWN, 10.0).tint(theme(ui).dim))
+}
+
+/// A dropdown (L1): a tinted box with the current choice and a chevron, its menu marks the current one (M2).
+pub fn dropdown<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> egui::Response {
+    let current = options.iter().find(|(v, _)| v == value).map_or("", |(_, l)| *l);
+    let t = theme(ui);
+    let button = egui::Button::new((current, egui::Atom::grow(), image(icons::CHEVRON_DOWN, 14.0).tint(t.dim)))
+        .min_size(egui::vec2(184.0, 32.0))
+        .fill(t.tint(t.accent, 0.10));
+    let mut pick = None;
+    let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        // As wide as the button: the menu's available width is the screen's.
+        let width = 184.0 - 8.0;
+        ui.set_width(width);
+        for (v, label) in options {
+            if ui.add(egui::Button::selectable(v == value, *label).min_size(egui::vec2(width, 28.0))).clicked() {
+                pick = Some(*v);
+                ui.close();
+            }
+        }
+    });
+    if let Some(v) = pick {
+        *value = v;
+    }
+    response
+}
+
+/// A slider as pier-interface's: a thin line, the part up to the value lit, a round knob; arrows move it by one.
+pub fn slider(ui: &mut egui::Ui, value: &mut u8, range: std::ops::RangeInclusive<u8>, name: &str) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(184.0, 28.0), egui::Sense::click_and_drag());
+    let (low, high) = (f32::from(*range.start()), f32::from(*range.end()));
+    let track = rect.shrink2(egui::vec2(8.0, 0.0));
+    let before = *value;
+    if let Some(pointer) = response.interact_pointer_pos() {
+        let at = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0);
+        *value = (low + at * (high - low)).round() as u8;
+    }
+    if response.has_focus() {
+        let step = ui.input(|i| i32::from(i.key_pressed(egui::Key::ArrowRight)) - i32::from(i.key_pressed(egui::Key::ArrowLeft)));
+        *value = (i32::from(*value) + step).clamp(i32::from(*range.start()), i32::from(*range.end())) as u8;
+    }
+    if *value != before {
+        response.mark_changed();
+    }
+    let shown = f64::from(*value);
+    response.widget_info(|| egui::WidgetInfo::slider(true, shown, name));
+    let t = theme(ui);
+    let x = track.left() + (f32::from(*value) - low) / (high - low) * track.width();
+    let y = rect.center().y;
+    let painter = ui.painter();
+    painter.line_segment([egui::pos2(track.left(), y), egui::pos2(track.right(), y)], Stroke::new(2.0, t.tint(t.fg, 0.18)));
+    painter.line_segment([egui::pos2(track.left(), y), egui::pos2(x, y)], Stroke::new(2.0, t.tint(t.fg, 0.55)));
+    let knob = if response.hovered() || response.dragged() || response.has_focus() { 8.0 } else { 7.0 };
+    painter.circle_filled(egui::pos2(x, y), knob, t.fg);
+    response
+}
+
+/// A search field (R1): a tint with a magnifier, and `/` drawn as its key when `key` is true.
+pub fn search(ui: &mut egui::Ui, text: &mut String, hint: &str, id: egui::Id, key: bool) -> egui::Response {
+    let t = theme(ui);
+    let width = ui.available_width();
+    let frame = egui::Frame::new().fill(t.tint(t.accent, 0.08)).corner_radius(radius(ui)).inner_margin(egui::Margin::symmetric(8, 2));
+    frame
+        .show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(image(icons::SEARCH, 14.0).tint(t.dim));
+                let room = ui.available_width() - if key { 22.0 } else { 0.0 };
+                let edit = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id(id)
+                        .hint_text(hint)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(room)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .margin(egui::Margin::symmetric(0, 5)),
+                );
+                if key {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    ui.painter().rect_stroke(rect, 2, Stroke::new(1.0, t.tint(t.fg, 0.25)), egui::StrokeKind::Inside);
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "/", egui::FontId::proportional(11.0), t.dim);
+                }
+                edit
+            })
+            .inner
+        })
+        .inner
+}
+
+/// pier-interface's segmented choice (Square / Slight / Round): the options side by side on a light tint, the chosen
+/// one on a stronger one.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> egui::Response {
+    let t = theme(ui);
+    // The tint goes behind once the options' size is known; a Frame here would stretch to the whole row.
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+        ui.add_space(1.0);
+        let mut order: Vec<_> = options.iter().collect();
+        // A right-to-left row (a setting's control) lays out the last first.
+        if ui.layout().prefer_right_to_left() {
+            order.reverse();
+        }
+        for &&(v, label) in &order {
+            let on = *value == v;
+            let text = RichText::new(label).color(if on { t.fg } else { t.dim });
+            // As strong as a main button: a light tint was lost on some themes' fields.
+            let fill = if on { t.primary } else { Color32::TRANSPARENT };
+            let r = ui.add(egui::Button::new(text).fill(fill).min_size(egui::vec2(0.0, 26.0)));
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+            if r.clicked() {
+                *value = v;
+            }
+        }
+        ui.add_space(1.0);
+    });
+    let rect = row.response.rect.expand2(egui::vec2(0.0, 3.0));
+    ui.painter().set(behind, egui::Shape::rect_filled(rect, radius(ui), t.tint(t.accent, 0.08)));
+    row.response
+}
+
+/// A yes / no switch (S5): an outlined track with a knob; on, the outline and knob take the accent and the track its
+/// tint. `name` is what screen readers say.
 pub fn switch(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), egui::Sense::click());
     if response.clicked() {
@@ -326,26 +829,40 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
     let value = *on;
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), value, name));
     if ui.is_rect_visible(rect) {
-        let t = Theme::of(ui.visuals().dark_mode);
+        let t = theme(ui);
         let how_on = ui.ctx().animate_bool_responsive(response.id, value);
         let hover = if response.hovered() { 0.1 } else { 0.0 };
-        let edge = if value { t.accent } else { t.tint(t.fg, 0.30 + hover) };
-        let fill = if value { t.tint(t.accent, 0.16 + hover) } else { Color32::TRANSPARENT };
-        let radius = (f32::from(ui.visuals().widgets.noninteractive.corner_radius.nw) * 1.25).min(10.0);
-        ui.painter().rect(rect, radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let edge = if value { t.accent } else { t.tint(t.fg, 0.35 + hover) };
+        let fill = if value { t.tint(t.accent, 0.20 + hover) } else { Color32::TRANSPARENT };
+        let r = (f32::from(radius(ui)) * 1.25).min(10.0);
+        ui.painter().rect(rect, r, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         let knob = egui::Rect::from_center_size(
             egui::pos2(egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), how_on), rect.center().y),
             egui::vec2(12.0, 12.0),
         );
-        let knob_color = if value { t.accent } else { t.tint(t.fg, 0.45) };
-        ui.painter().rect_filled(knob, (radius - 4.0).max(0.0), knob_color);
+        let knob_color = if value { t.accent } else { t.tint(t.fg, 0.5) };
+        ui.painter().rect_filled(knob, (r - 4.0).max(0.0), knob_color);
     }
     response
+}
+
+/// A hairline across the available width.
+pub fn hairline(ui: &mut egui::Ui) {
+    let t = theme(ui);
+    let rect = ui.available_rect_before_wrap();
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, t.line));
+}
+
+/// A hairline along the bottom of `rect` (a bar at the top: the head, the tabs).
+pub fn hairline_under(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme(ui).line));
 }
 
 /// What the settings change in the look; cheap, called again on each change.
 pub fn apply_settings(ctx: &egui::Context, s: &Settings) {
     LOOK.store(s.look as u8, Ordering::Relaxed);
+    let accent = s.accent.map_or(0, |[r, g, b]| 0xFF00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b));
+    ACCENT.store(accent, Ordering::Relaxed);
     let radius = s.corners.radius();
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true, radius));
     ctx.set_visuals_of(egui::Theme::Light, visuals(false, radius));
@@ -357,9 +874,57 @@ pub fn apply_settings(ctx: &egui::Context, s: &Settings) {
     ctx.set_zoom_factor(f32::from(s.text_size.clamp(50, 300)) / 100.0);
 }
 
+/// A state as a chip (Failed, Blocked): the word on a tint of its colour, as tall as the word.
+/// `text` on one line; past `width` it fades out (over any background) instead of ending in "…". Paint it clipped to
+/// nothing: the glyphs past `width` are transparent.
+pub fn faded(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let mut galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    if galley.size().x <= width {
+        return galley;
+    }
+    let fade = 28.0_f32.min(width / 2.0);
+    let start = width - fade;
+    for placed in &mut Arc::make_mut(&mut galley).rows {
+        let x0 = placed.pos.x;
+        for v in &mut Arc::make_mut(&mut placed.row).visuals.mesh.vertices {
+            let f = (1.0 - (x0 + v.pos.x - start) / fade).clamp(0.0, 1.0);
+            v.color = v.color.gamma_multiply(f);
+        }
+    }
+    galley
+}
+
+pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let t = theme(ui);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), TextStyle::Small.resolve(ui.style()), color);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, radius(ui).min(4), t.tint(color, 0.16));
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    response
+}
+
+/// Text an extension wrote (a notice, a status) as Pier shows it: without colour emoji, as Pier's icons are
+/// monochrome, and with plain separators instead of em dashes.
+pub fn plain(text: &str) -> String {
+    let pictograph = |c: char| matches!(u32::from(c), 0x1F000..=0x1FAFF | 0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE00..=0xFE0F | 0x200D | 0x20E3);
+    let kept: String = text.chars().filter(|c| !pictograph(*c)).collect();
+    let kept = kept.replace(" — ", ", ").replace('—', "-");
+    kept.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_title_fades_out() {
+        egui::__run_test_ui(|ui| {
+            let g = faded(ui, &"a long title ".repeat(10), egui::FontId::proportional(14.0), Color32::WHITE, 60.0);
+            let alphas: Vec<u8> = g.rows[0].row.visuals.mesh.vertices.iter().map(|v| v.color.a()).collect();
+            assert_eq!(alphas[0], 255);
+            assert_eq!(alphas.last(), Some(&0));
+        });
+    }
 
     #[test]
     fn tints_mix_over_the_background() {
@@ -368,5 +933,14 @@ mod tests {
         assert_eq!(t.tint(t.accent, 1.0), t.accent);
         let half = t.tint(Color32::WHITE, 0.5);
         assert!(half.r() > t.bg.r() && half.r() < 255);
+    }
+
+    #[test]
+    fn plain_drops_emoji_and_em_dashes() {
+        assert_eq!(super::plain("\u{2702}\u{fe0f} OFF (Agentic auto)"), "OFF (Agentic auto)");
+        assert_eq!(super::plain("pruner loaded — pruning OFF | model: default"), "pruner loaded, pruning OFF | model: default");
+        assert_eq!(super::plain("[\u{23f0} —]"), "[ -]");
+        assert_eq!(super::plain("\u{1f4b5} $0.0000"), "$0.0000");
+        assert_eq!(super::plain("two\nlines"), "two\nlines");
     }
 }

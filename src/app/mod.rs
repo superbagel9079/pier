@@ -4,9 +4,11 @@
 mod approvals;
 mod composer;
 mod diff_view;
+mod icons;
 mod info;
 mod markdown;
 mod new_page;
+mod palette;
 #[cfg(test)]
 mod preview;
 mod queue_view;
@@ -15,6 +17,7 @@ mod sidebar;
 mod status_bar;
 pub mod style;
 mod transcript_view;
+mod window;
 
 use eframe::egui;
 use pier::awake::KeepAwake;
@@ -161,36 +164,36 @@ impl PierApp {
         }
     }
 
-    /// One click opens a new tab launched with the preset.
+    /// The Presets submenu (of the conversations' options menu).
     fn presets_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Presets", |ui| self.presets_items(ui));
+    }
+
+    /// The presets, one click opens a new conversation launched with one; then Edit presets….
+    fn presets_items(&mut self, ui: &mut egui::Ui) {
         let mut pick = None;
-        let r = ui.menu_button("Presets", |ui| {
-            match &self.presets {
-                Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
-                Ok(list) if list.is_empty() => {
-                    ui.weak("No presets yet. Edit presets… creates an example file.");
-                }
-                Ok(list) => {
-                    for (i, p) in list.iter().enumerate() {
-                        if ui.button(&p.name).on_hover_text(p.args().join(" ")).clicked() {
-                            pick = Some(i);
-                            ui.close();
-                        }
+        match &self.presets {
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            Ok(list) if list.is_empty() => {
+                ui.weak("No presets yet. Edit presets… creates an example file.");
+            }
+            Ok(list) => {
+                for (i, p) in list.iter().enumerate() {
+                    if ui.button(&p.name).on_hover_text(p.args().join(" ")).clicked() {
+                        pick = Some(i);
+                        ui.close();
                     }
                 }
             }
-            ui.separator();
-            if ui.button("Edit presets…").clicked() {
-                if let Err(e) = presets::ensure_file().and_then(|p| open_in_editor(&p)) {
-                    self.presets = Err(format!("cannot open presets.json: {e}"));
-                }
-                ui.close();
+        }
+        ui.separator();
+        if ui.button("Edit presets…").clicked() {
+            if let Err(e) = presets::ensure_file().and_then(|p| open_in_editor(&p)) {
+                self.presets = Err(format!("cannot open presets.json: {e}"));
             }
-        });
-        if r.response.clicked() {
-            self.presets = presets::load(&presets::path());
+            ui.close();
         }
         if let Some(i) = pick
             && let Ok(list) = &self.presets
@@ -200,6 +203,7 @@ impl PierApp {
                 Some(dir) => self.ws.open(&dir, Launch::Preset(&preset), waker(ui.ctx())),
                 None => self.open_here(Launch::Preset(&preset), ui.ctx()),
             }
+            self.new_page = None;
         }
     }
 }
@@ -228,6 +232,7 @@ impl eframe::App for PierApp {
         if !self.background_set {
             self.background_set = true;
             window_background(frame, ui.visuals().panel_fill);
+            window::frame(frame, ui.visuals().dark_mode);
         }
         self.draw(ui);
         // After the panels, so a click's answer leaves in the same frame.
@@ -236,30 +241,43 @@ impl eframe::App for PierApp {
 }
 
 impl PierApp {
-    /// The three columns: conversations, the active conversation, what waits for the user.
+    /// pier-interface's window: the rail of icons, the conversations by folder, the conversation (or the New
+    /// conversation page) under its head and tabs, and what waits for the user on the right. Settings take the whole
+    /// window, as there.
     fn draw(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width();
-        let narrow = width < sidebar::MIN_WINDOW;
-        let info_shown = width >= info::MIN_WINDOW && !self.ws.tabs.is_empty();
-        if !self.ws.tabs.is_empty() && (!narrow || self.sidebar_open) {
-            self.sidebar(ui);
-        }
-        if info_shown {
-            info::show(&mut self.ws, ui);
-        }
+        let backdrop = style::backdrop(ui);
+        let window = ui.ctx().content_rect();
+        window::drag_area(ui);
+        self.palette(ui);
         if self.settings_open {
             self.settings_page(ui);
-        } else if self.new_page.is_some() || self.ws.tabs.is_empty() {
+            style::paint_background(ui, backdrop, &self.settings, window);
+            window::controls(ui);
+            return;
+        }
+        let width = ui.available_width();
+        let narrow = width < sidebar::MIN_WINDOW;
+        // Wide: shown unless hidden from the rail; narrow: only when asked for.
+        let sidebar_shown = narrow == self.sidebar_open;
+        self.rail(ui, sidebar_shown);
+        if sidebar_shown {
+            self.sidebar(ui);
+        }
+        let info_shown = width >= info::MIN_WINDOW && !info::hidden(ui);
+        if info_shown {
+            info::show(&mut self.ws, ui, self.new_page.is_some());
+        }
+        self.head(ui, info_shown);
+        // What the panels left: the conversation, lit alone when the gradient does not go around the window.
+        let lit = if self.settings.gradient_around { window } else { ui.available_rect_before_wrap() };
+        style::paint_background(ui, backdrop, &self.settings, lit);
+        if self.new_page.is_some() || self.ws.tabs.is_empty() {
             self.new_page(ui);
         } else if let Some(tab) = self.ws.active_tab() {
-            if status_bar::show(tab, ui, !info_shown, narrow) {
-                self.sidebar_open = !self.sidebar_open;
-            }
-            let Some(tab) = self.ws.active_tab() else { return };
             queue_view::show(tab, ui);
-            status_bar::footer(tab, ui);
             composer::show(tab, ui, self.settings.send_with_ctrl_enter);
             transcript_view::show(tab, ui, self.settings.fold_runs);
         }
+        window::controls(ui);
     }
 }

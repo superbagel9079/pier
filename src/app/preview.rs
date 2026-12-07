@@ -4,6 +4,7 @@
 use super::PierApp;
 use eframe::egui;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use pier::pi::process::parse_line;
 use pier::workspace::{Tab, Workspace};
 
@@ -52,8 +53,52 @@ fn sample_tab(live: bool) -> Tab {
     tab
 }
 
+/// The conversation of a run that failed at once: an extension's notice and statuses (with emoji and em dashes), a
+/// short message, the provider's error as raw JSON.
+fn failed_tab() -> Tab {
+    let mut tab = Tab::offline("C:/work/test");
+    for line in [
+        r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"pier-supervision","statusText":"Supervised"}"#,
+        "{\"type\":\"extension_ui_request\",\"id\":\"p\",\"method\":\"setStatus\",\"statusKey\":\"pruner\",\"statusText\":\"\u{2702}\u{fe0f} OFF (Agentic auto)\"}",
+        "{\"type\":\"extension_ui_request\",\"id\":\"t\",\"method\":\"setStatus\",\"statusKey\":\"timer\",\"statusText\":\"[\u{23f0} \u{2014}]\"}",
+        "{\"type\":\"extension_ui_request\",\"id\":\"c\",\"method\":\"setStatus\",\"statusKey\":\"cost\",\"statusText\":\"\u{1f4b5} $0.0000\"}",
+        "{\"type\":\"extension_ui_request\",\"id\":\"n\",\"method\":\"notify\",\"message\":\"pruner loaded \u{2014} pruning OFF | model: default\"}",
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_start","message":{"role":"user","content":"test"}}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"401: {\"message\":\"API key expired.\",\"code\":401,\"metadata\":{\"headers\":{\"WWW-Authenticate\":\"Bearer error=\\\"invalid_token\\\", error_description=\\\"API key expired\\\"\"}}}"}}"#,
+        r#"{"type":"agent_settled"}"#,
+    ] {
+        let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
+        tab.t.apply_event(&event);
+    }
+    tab
+}
+
+#[test]
+fn a_right_click_on_a_tab_renames_its_conversation() {
+    let mut h = harness(egui::vec2(1200.0, 820.0), true, |_| {}, |app| app.ws.tabs = vec![failed_tab()]);
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "test").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Rename").click();
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(2);
+    // An offline tab has no Pi to take the name: its refusal shows the name was sent.
+    assert!(h.query_by_label_contains("no Pi process").is_some());
+}
+
 /// Draws the window as `setup` leaves it, at `size`, in the dark or light theme, into `target/ui-preview/<name>.png`.
 fn shoot(name: &str, size: egui::Vec2, dark: bool, setup: impl FnOnce(&mut PierApp)) {
+    shoot_on(name, size, dark, |_| {}, setup);
+}
+
+/// As `shoot`, `first` run on the context before the first frame (a settings page, the search open).
+fn shoot_on(name: &str, size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context), setup: impl FnOnce(&mut PierApp)) {
+    save(&mut harness(size, dark, first, setup), name);
+}
+
+/// Pier in an off-screen window, its first frames drawn.
+fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a, setup: impl FnOnce(&mut PierApp)) -> Harness<'a> {
     let recent = std::env::temp_dir().join("pier-preview-recent.json");
     // Not PierApp::new: that also prunes the real checkpoints.
     let mut app = PierApp {
@@ -74,16 +119,30 @@ fn shoot(name: &str, size: egui::Vec2, dark: bool, setup: impl FnOnce(&mut PierA
     let settings = app.settings.clone();
     let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
+            first(ui.ctx());
             super::style::apply(ui.ctx(), &settings);
         }
         ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
         app.draw(ui);
     });
     harness.run_steps(4);
+    harness
+}
+
+fn save(harness: &mut Harness<'_>, name: &str) {
     let image = harness.render().expect("rendered off screen");
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui-preview");
     std::fs::create_dir_all(&dir).unwrap();
     image.save(dir.join(format!("{name}.png"))).expect("saved");
+}
+
+/// Settings shown on the page `key`.
+fn page(key: &'static str) -> impl Fn(&egui::Context) {
+    move |ctx| {
+        ctx.data_mut(|d| {
+            d.insert_temp(super::settings_page::page_id(), key);
+        })
+    }
 }
 
 /// Three tabs, the sample one active.
@@ -103,6 +162,14 @@ fn looks() {
         (Look::Graphite, "graphite", Corners::Slight),
         (Look::Paper, "paper", Corners::Round),
         (Look::Midnight, "midnight", Corners::Round),
+        (Look::Nord, "nord", Corners::Slight),
+        (Look::Catppuccin, "catppuccin", Corners::Round),
+        (Look::Gruvbox, "gruvbox", Corners::Slight),
+        (Look::TokyoNight, "tokyo-night", Corners::Round),
+        (Look::RosePine, "rose-pine", Corners::Round),
+        (Look::Everforest, "everforest", Corners::Slight),
+        (Look::Solarized, "solarized", Corners::Square),
+        (Look::Github, "github", Corners::Slight),
     ] {
         for (dark, theme) in [(true, "dark"), (false, "light")] {
             shoot(&format!("look-{name}-{theme}"), egui::vec2(1280.0, 800.0), dark, |app| {
@@ -119,6 +186,11 @@ fn looks() {
 fn preview() {
     shoot("conversation-dark", egui::vec2(1200.0, 820.0), true, tabs(true));
     shoot("conversation-done", egui::vec2(1200.0, 820.0), true, tabs(false));
+    // pier-interface's captures' size, to set the two side by side.
+    shoot("compare-conversation", egui::vec2(1456.0, 916.0), true, tabs(false));
+    shoot("compare-new", egui::vec2(1456.0, 916.0), true, |app| app.ws.recent = vec!["C:/work/blog".into()]);
+    shoot_on("compare-settings", egui::vec2(1456.0, 916.0), true, page("conversations"), |app| app.settings_open = true);
+    shoot_on("compare-palette", egui::vec2(1456.0, 916.0), true, super::palette::open, tabs(false));
     shoot("conversation-light", egui::vec2(1200.0, 820.0), false, tabs(true));
     shoot("conversation-narrow", egui::vec2(640.0, 820.0), true, tabs(true));
     shoot("new-first-launch", egui::vec2(1200.0, 820.0), true, |app| app.ws.recent = vec!["C:/work/blog".into()]);
@@ -134,4 +206,64 @@ fn preview() {
         tabs(true)(app);
         app.settings_open = true;
     });
+    shoot_on("settings-appearance", egui::vec2(1200.0, 1500.0), true, page("appearance"), |app| app.settings_open = true);
+    shoot_on("settings-appearance-light", egui::vec2(1200.0, 1500.0), false, page("appearance"), |app| {
+        app.settings_open = true;
+        app.settings.look = pier::settings::Look::Nord;
+        app.settings.accent = Some([240, 111, 168]);
+        app.settings.gradient = pier::settings::Gradient::Mesh;
+        app.settings.gradient_colors = Some([[155, 123, 255], [76, 141, 255]]);
+    });
+    shoot_on("settings-appearance-tokyo", egui::vec2(1200.0, 1100.0), true, page("appearance"), |app| {
+        app.settings_open = true;
+        app.settings.look = pier::settings::Look::TokyoNight;
+    });
+    shoot("conversation-solarized", egui::vec2(1200.0, 820.0), true, |app| {
+        tabs(false)(app);
+        app.settings.look = pier::settings::Look::Solarized;
+    });
+    shoot("conversation-failed", egui::vec2(1200.0, 820.0), true, |app| {
+        app.ws.tabs = vec![failed_tab()];
+        app.settings.look = pier::settings::Look::TokyoNight;
+        app.settings.gradient = pier::settings::Gradient::Linear;
+    });
+    // Long titles fade out in the list and the tabs; the extensions' statuses on the right.
+    shoot("long-titles", egui::vec2(1200.0, 820.0), true, |app| {
+        let mut long = sample_tab(false);
+        let line = r#"{"type":"session_info_changed","name":"Rewrite the release notes from the changelog and the merged pull requests"}"#;
+        long.t.apply_event(&parse_line(line.as_bytes()).expect("a line").expect("an event"));
+        app.ws.tabs = vec![failed_tab(), long];
+        app.ws.active = 0;
+        app.settings.look = pier::settings::Look::TokyoNight;
+    });
+    shoot("gradient-not-around", egui::vec2(1200.0, 820.0), true, |app| {
+        tabs(false)(app);
+        app.settings.gradient = pier::settings::Gradient::Glow;
+        app.settings.gradient_intensity = 40;
+        app.settings.gradient_around = false;
+        app.settings.grain = true;
+    });
+    // A dropdown open: its menu as wide as its button.
+    let mut open = harness(egui::vec2(1200.0, 700.0), true, page("approvals"), |app| app.settings_open = true);
+    open.get_by_label("1 min").click();
+    open.run_steps(3);
+    save(&mut open, "dropdown-open");
+    // Right-click on a conversation: Rename, its field in the menu.
+    let mut menu = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(false));
+    let title = "Write the release notes for 2.0, from the changelog. Keep them short.";
+    menu.get_all_by_role_and_label(egui::accesskit::Role::Tab, title).last().expect("the tab").click_secondary();
+    menu.run_steps(2);
+    save(&mut menu, "rename-menu");
+    menu.get_by_label("Rename").click();
+    menu.run_steps(3);
+    save(&mut menu, "rename-field");
+    // The pointer over your message: Fork from here under it.
+    let mut fork = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(false));
+    // The bubble is drawn last, after the list and the tabs that show the same words.
+    fork.get_all_by_label_contains("Keep them short.").last().expect("the message").hover();
+    fork.run_steps(3);
+    save(&mut fork, "fork-under-message");
+    for name in ["conversations", "notifications", "approvals", "restore", "advanced"] {
+        shoot_on(&format!("settings-{name}"), egui::vec2(1200.0, 700.0), true, page(name), |app| app.settings_open = true);
+    }
 }

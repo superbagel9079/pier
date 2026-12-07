@@ -19,11 +19,16 @@ pub fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
     // Disabled for a moment after a new approval appears, so a click meant for the previous one cannot land here.
     let armed = tab.t.can_answer(Instant::now());
     let mut answer = None;
-    let t = super::style::Theme::of(ui.visuals().dark_mode);
+    let t = super::style::theme(ui);
     ui.add_space(10.0);
-    super::style::card(ui).fill(t.tint(t.yellow, 0.08)).stroke(egui::Stroke::new(1.0, t.tint(t.yellow, 0.35))).show(ui, |ui| {
+    // As pier-interface's notices: a card with a yellow edge and a dot before its title.
+    super::style::card(ui).stroke(egui::Stroke::new(1.0, t.tint(t.yellow, 0.55))).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.strong(&a.title);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("●").small().color(t.yellow));
+            ui.label(super::style::strong(&a.title));
+        });
         for why in &a.risks {
             ui.colored_label(ui.visuals().error_fg_color, format!("Risky: {why}"));
         }
@@ -46,6 +51,7 @@ pub fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
             }
             diff_view::show(ui, ("approval_diff", &a.id), diff, 300.0);
         }
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             if !armed {
                 ui.ctx().request_repaint_after(ARM_DELAY);

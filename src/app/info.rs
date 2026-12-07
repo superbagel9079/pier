@@ -1,58 +1,175 @@
-//! Right column: what waits for the user across tabs, then the active conversation's files, restore points and context.
+//! Right side, as pier-interface's: two views behind icons (Details: what waits for the user, the files this
+//! conversation changed, its context; Restore: the restore points), each section a card.
 
-use super::{open_in_editor, style};
+use super::{icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
-use pier::session::transcript::{Kind, tool_summary};
+use pier::session::transcript::{Kind, SUPERVISION_KEY, tool_summary};
 use pier::workspace::{Tab, Workspace};
+use std::time::Instant;
 
-/// Below this window width the column is not shown; the top bar keeps the context gauge.
+/// Below this window width the column is not shown; the head keeps the context gauge.
 pub const MIN_WINDOW: f32 = 1100.0;
 
-pub fn show(ws: &mut Workspace, ui: &mut egui::Ui) {
-    let side = style::Theme::of(ui.visuals().dark_mode).side;
-    let frame = egui::Frame::new().fill(side).inner_margin(egui::Margin::symmetric(12, 10));
-    egui::Panel::right("info").resizable(false).exact_size(260.0).frame(frame).show(ui, |ui| {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            waiting(ws, ui);
-            if let Some(tab) = ws.active_tab() {
-                files(tab, ui);
-                restore_points(tab, ui);
-                context(tab, ui);
+fn hidden_id() -> egui::Id {
+    egui::Id::NULL.with("info_hidden")
+}
+fn view_id() -> egui::Id {
+    egui::Id::NULL.with("info_view")
+}
+
+/// The user hid the column (the head's panel button).
+pub fn hidden(ui: &egui::Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(hidden_id())).unwrap_or(false)
+}
+pub fn toggle(ui: &egui::Ui) {
+    let now = hidden(ui);
+    ui.data_mut(|d| d.insert_temp(hidden_id(), !now));
+}
+/// Back on Details, shown (the rail's Waiting for you).
+pub fn show_again(ui: &egui::Ui) {
+    ui.data_mut(|d| {
+        d.insert_temp(hidden_id(), false);
+        d.insert_temp(view_id(), false);
+    });
+}
+
+/// `new_page`: the New conversation page is shown, so no conversation is active.
+pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool) {
+    egui::Panel::right("info").resizable(false).exact_size(360.0).frame(style::clear(0)).show(ui, |ui| {
+        let restore = ui.data(|d| d.get_temp::<bool>(view_id())).unwrap_or(false);
+        // The views' icons, under each an underline for the chosen one; a hairline under them all, level with the head's.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let row = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.available_width(), 40.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (icon, hint, is_restore) in [(icons::INFO, "Details", false), (icons::HISTORY, "Restore points", true)] {
+                let r = style::icon_button(ui, icon, hint, restore == is_restore);
+                if restore == is_restore {
+                    let t = style::theme(ui);
+                    let line = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 4.0, row.bottom() - 2.0), egui::vec2(20.0, 2.0));
+                    ui.painter().rect_filled(line, 0, t.fg);
+                }
+                if r.clicked() {
+                    ui.data_mut(|d| d.insert_temp(view_id(), is_restore));
+                }
             }
+        });
+        ui.advance_cursor_after_rect(row);
+        style::hairline(ui);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
+                let tab = if new_page { None } else { ws.active_tab().map(|t| t.id) };
+                if restore {
+                    match tab.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
+                        Some(tab) => restore_points(tab, ui),
+                        None => empty(ui),
+                    }
+                    return;
+                }
+                waiting(ws, ui);
+                let pending = ws.any_approval_pending();
+                match tab.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
+                    Some(tab) => {
+                        files(tab, ui);
+                        context(tab, ui);
+                        extensions(tab, ui);
+                    }
+                    None if !pending => empty(ui),
+                    None => {}
+                }
+            });
         });
     });
 }
 
-/// A section title; sections after the first sit under a hairline.
-fn heading(ui: &mut egui::Ui, text: &str) {
-    if text != "Waiting for you" {
-        ui.add_space(8.0);
-        ui.separator();
-    }
-    ui.add_space(6.0);
-    ui.label(RichText::new(text).family(style::bold()));
-    ui.add_space(2.0);
+/// Nothing to show yet: what will be here.
+fn empty(ui: &mut egui::Ui) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        let t = style::theme(ui);
+        ui.add(style::image(icons::MESSAGE_SQUARE, 20.0).tint(t.dim));
+        ui.add_space(4.0);
+        ui.label(style::strong("Open a conversation"));
+        ui.label(RichText::new("What Pi waits for, the files it changed and its context show here.").small().weak());
+    });
 }
 
-/// Every tab with a pending approval; a click goes to it.
+/// A card with its title and, at its right, a dim note.
+fn section(ui: &mut egui::Ui, title: &str, note: &str, body: impl FnOnce(&mut egui::Ui)) {
+    style::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.horizontal(|ui| {
+            ui.label(style::strong(title));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(note).small().weak()));
+        });
+        body(ui);
+    });
+}
+
+/// A small square answer button (✕ or ✓), tinted.
+fn answer_button(ui: &mut egui::Ui, icon: icons::Icon, color: egui::Color32, hint: &str, enabled: bool) -> bool {
+    let t = style::theme(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let fill = t.tint(color, if r.hovered() && enabled { 0.30 } else { 0.16 });
+    ui.painter().rect_filled(rect, style::radius(ui), fill);
+    style::paint_icon(ui, icon, rect, 14.0, if enabled { color } else { t.dim });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
+    enabled && r.on_hover_text(hint).clicked()
+}
+
+/// Every pending approval, the oldest of each conversation: a click on its text goes there; ✕ denies, ✓ allows.
 fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
-    heading(ui, "Waiting for you");
-    let mut go = None;
-    for (i, tab) in ws.tabs.iter().enumerate() {
-        let Some(a) = tab.t.approvals().front() else { continue };
-        let text = RichText::new(format!("{}\n{}", tab.title(), a.title)).color(ui.visuals().warn_fg_color);
-        let row = ui
-            .add(egui::Button::new(text).frame_when_inactive(false).wrap().right_text("").min_size(egui::vec2(ui.available_width(), 0.0)));
-        if row.clicked() {
-            go = Some(i);
-        }
+    let count = ws.waiting_approvals();
+    if count == 0 {
+        return;
     }
-    match go {
-        Some(i) => ws.active = i,
-        None if !ws.any_approval_pending() => {
-            ui.weak("Nothing.");
+    let mut go = None;
+    let mut answer = None;
+    section(ui, "Waiting for you", &count.to_string(), |ui| {
+        let t = style::theme(ui);
+        for (i, tab) in ws.tabs.iter().enumerate() {
+            let Some(a) = tab.t.approvals().front() else { continue };
+            let armed = tab.t.can_answer(Instant::now());
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if answer_button(ui, icons::CHECK, t.fg, "Allow", armed) {
+                        answer = Some((i, a.id.clone(), true));
+                    }
+                    if answer_button(ui, icons::X, t.red, "Deny", armed) {
+                        answer = Some((i, a.id.clone(), false));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 20.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, t.fg);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let title = ui.add(egui::Label::new(&a.title).wrap().sense(egui::Sense::click()));
+                            let left = a
+                                .deadline
+                                .map(|d| format!(" · {} s", d.saturating_duration_since(Instant::now()).as_secs()))
+                                .unwrap_or_default();
+                            ui.label(RichText::new(format!("{}{left}", tab.title())).small().weak());
+                            if title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Go to the conversation").clicked() {
+                                go = Some(i);
+                            }
+                        });
+                    });
+                });
+            });
         }
-        None => {}
+    });
+    if let Some(i) = go {
+        ws.active = i;
+    }
+    if let Some((i, id, allow)) = answer
+        && let Some(tab) = ws.tabs.get_mut(i)
+    {
+        tab.approve(&id, allow);
     }
 }
 
@@ -69,18 +186,38 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
             None => touched.push((target, 1)),
         }
     }
-    heading(ui, "Files touched");
-    if touched.is_empty() {
-        ui.weak("None yet.");
-    }
-    for (path, n) in touched {
-        let text = if n > 1 { format!("{path}  ×{n}") } else { path.clone() };
-        let row = ui.add(egui::Button::new(RichText::new(text).monospace()).frame_when_inactive(false).truncate());
-        if row.on_hover_text(format!("Open {path}")).clicked()
-            && let Err(e) = open_in_editor(&tab.folder.join(&path))
-        {
-            tab.t.error(format!("Cannot open {path}: {e}"));
+    let mut open = None;
+    let mut to_restore = false;
+    section(ui, "Changes", "this session", |ui| {
+        let t = style::theme(ui);
+        if touched.is_empty() {
+            ui.weak("No file changed yet.");
         }
+        for (path, n) in &touched {
+            ui.horizontal(|ui| {
+                let chip = egui::Button::new(RichText::new(path).small().color(t.link)).fill(t.tint(t.link, 0.10)).small();
+                if ui.add(chip).on_hover_text(format!("Open {path}")).clicked() {
+                    open = Some(path.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(if *n > 1 { format!("{n} edits") } else { "edited".to_owned() }).small().weak());
+                });
+            });
+        }
+        let has_points = tab.t.entries().iter().any(|e| e.checkpoint.is_some());
+        if has_points {
+            let link = egui::Button::image_and_text(style::image(icons::HISTORY, 14.0).tint(t.dim), RichText::new("Restore points").weak())
+                .frame(false);
+            to_restore = ui.add(link).clicked();
+        }
+    });
+    if let Some(path) = open
+        && let Err(e) = open_in_editor(&tab.folder.join(&path))
+    {
+        tab.t.error(format!("Cannot open {path}: {e}"));
+    }
+    if to_restore {
+        ui.data_mut(|d| d.insert_temp(view_id(), true));
     }
 }
 
@@ -88,33 +225,40 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
 fn restore_points(tab: &mut Tab, ui: &mut egui::Ui) {
     let points: Vec<(String, String)> =
         tab.t.entries().iter().filter_map(|e| Some((e.checkpoint.clone()?, e.before.clone().unwrap_or_else(|| e.text.clone())))).collect();
-    if points.is_empty() {
-        return;
-    }
-    heading(ui, "Restore points");
     let confirm_id = super::transcript_view::confirm_id(tab.id);
     let mut confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
     let can_restore = tab.can_restore();
     let mut restore = None;
-    for (id, before) in points.iter().rev() {
-        let first = before.lines().next().unwrap_or_default();
-        let row = ui.add_enabled(can_restore, egui::Button::new(format!("Before \"{first}\"")).frame_when_inactive(false).truncate());
-        if row.on_hover_text(before).on_disabled_hover_text("Available once the run has ended").clicked() {
-            confirming = Some(id.clone());
+    section(ui, "Restore points", &points.len().to_string(), |ui| {
+        if points.is_empty() {
+            ui.weak("Pier saves the folder's files before each of your messages.");
+            return;
         }
-        if confirming.as_ref() == Some(id) {
-            ui.weak("Put the files back as they were? Files created since are deleted. You can undo.");
-            ui.horizontal(|ui| {
-                if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
-                    restore = Some(id.clone());
-                    confirming = None;
-                }
-                if ui.button("Cancel").clicked() {
-                    confirming = None;
-                }
-            });
+        let t = style::theme(ui);
+        for (id, before) in points.iter().rev() {
+            let first = before.lines().next().unwrap_or_default();
+            let row = egui::Button::image_and_text(style::image(icons::UNDO_2, 14.0).tint(t.dim), format!("Before \"{first}\""))
+                .frame_when_inactive(false)
+                .truncate()
+                .min_size(egui::vec2(ui.available_width(), 28.0));
+            let row = ui.add_enabled(can_restore, row);
+            if row.on_hover_text(before).on_disabled_hover_text("Available once the run has ended").clicked() {
+                confirming = Some(id.clone());
+            }
+            if confirming.as_ref() == Some(id) {
+                ui.label(RichText::new("Put the files back as they were? Files created since are deleted. You can undo.").small().weak());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(can_restore, style::primary(ui, "Restore")).clicked() {
+                        restore = Some(id.clone());
+                        confirming = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        confirming = None;
+                    }
+                });
+            }
         }
-    }
+    });
     ui.data_mut(|d| match &confirming {
         Some(c) => {
             d.insert_temp(confirm_id, c.clone());
@@ -126,17 +270,94 @@ fn restore_points(tab: &mut Tab, ui: &mut egui::Ui) {
     }
 }
 
-/// How full the model's window is, and what the session cost.
+/// "24.0k" for 24000.
+fn thousands(n: u64) -> String {
+    if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() }
+}
+
+/// How full the model's window is, what the session cost, which model and mode.
 fn context(tab: &Tab, ui: &mut egui::Ui) {
     let Some(stats) = tab.t.stats() else { return };
-    heading(ui, "Context");
-    if let Some(c) = &stats.context_usage {
-        let p = c.percent.unwrap_or(0.0);
-        let color = super::status_bar::context_color(c.percent, ui.visuals());
-        let tokens = c.tokens.map_or_else(|| "?".to_owned(), |t| t.to_string());
-        ui.add(egui::ProgressBar::new((p / 100.0) as f32).desired_height(6.0).fill(color));
-        ui.label(RichText::new(format!("{p:.0}%  ·  {tokens} of {} tokens", c.context_window)).small());
-    }
     let cost = if stats.cost >= 0.01 { format!("${:.2}", stats.cost) } else { format!("${:.4}", stats.cost) };
-    ui.label(RichText::new(format!("{cost} this session")).small().weak());
+    let percent = stats.context_usage.as_ref().and_then(|c| c.percent);
+    let note = match percent {
+        Some(p) => format!("{p:.0}% · {cost}"),
+        None => cost,
+    };
+    section(ui, "Context", &note, |ui| {
+        let t = style::theme(ui);
+        ui.spacing_mut().interact_size.y = 18.0;
+        let pair = |ui: &mut egui::Ui, key: &str, value: String| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(key).small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(value).small()));
+            });
+        };
+        if let Some(c) = &stats.context_usage {
+            let p = c.percent.unwrap_or(0.0);
+            let color = match super::status_bar::context_color(c.percent, ui.visuals()) {
+                c if c == ui.visuals().hyperlink_color => t.fg,
+                c => c,
+            };
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 2, t.tint(t.fg, 0.12));
+            let mut done = rect;
+            done.set_width(rect.width() * (p / 100.0).clamp(0.0, 1.0) as f32);
+            ui.painter().rect_filled(done, 2, color);
+            let tokens = c.tokens.map_or_else(|| "?".to_owned(), thousands);
+            pair(ui, "Used", format!("{tokens} of {} tokens", thousands(c.context_window)));
+        }
+        if let Some(m) = tab.t.model() {
+            pair(ui, "Model", m.name.clone().unwrap_or_else(|| m.id.clone()));
+        }
+        if let Some(level) = tab.t.thinking() {
+            pair(ui, "Thinking", level.to_owned());
+        }
+        if let Some(mode) = tab.mode() {
+            pair(ui, "Mode", mode.to_owned());
+        }
+    });
+}
+
+/// What the user's own Pi extensions report (a pruner, a timer...) and Pi's last error output: theirs, not Pier's, so here
+/// rather than under the conversation.
+fn extensions(tab: &Tab, ui: &mut egui::Ui) {
+    // In Pier's words: no emoji, and none that says nothing (a timer's "[ -]").
+    let statuses: Vec<(&String, String)> = tab
+        .t
+        .status()
+        .iter()
+        .filter(|(k, _)| *k != SUPERVISION_KEY)
+        .map(|(k, v)| (k, style::plain(v)))
+        .filter(|(_, v)| v.chars().any(char::is_alphanumeric))
+        .collect();
+    let stderr = tab.t.stderr();
+    if statuses.is_empty() && stderr.is_empty() {
+        return;
+    }
+    section(ui, "Extensions", "", |ui| {
+        ui.spacing_mut().interact_size.y = 18.0;
+        for (key, value) in statuses {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(key).small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(value).small()).truncate());
+                });
+            });
+        }
+        if let Some(last) = stderr.back() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pi's output").small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(last).small()).truncate()).on_hover_ui(|ui| {
+                        // Built on hover only: joining 200 lines every frame was wasted work.
+                        ui.label(stderr.iter().map(String::as_str).collect::<Vec<_>>().join(
+                            "
+",
+                        ));
+                    });
+                });
+            });
+        }
+    });
 }

@@ -1,4 +1,4 @@
-//! Pi's answers as Markdown, in Pier's own style: no icons, code on a light tint, links as colored text (not
+//! Pi's answers as Markdown, in Pier's own style: inline code in the link colour, blocks of code on a card, links as colored text (not
 //! clickable: a model's answer cannot send anyone to a web page with one click). Parsing is pure and tested; drawing
 //! only lays the pieces out.
 
@@ -136,21 +136,25 @@ fn job(ui: &egui::Ui, spans: &[Span], size: f32, base: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
     for s in spans {
         let font = if s.code {
-            FontId::monospace(size * 0.92)
+            // pier-interface's file names and code words: the text's own font, a size smaller.
+            FontId::proportional(size * 0.86)
         } else if s.strong {
             FontId::new(size, super::style::bold())
         } else {
             FontId::proportional(size)
         };
-        let color = if s.link {
+        let color = if s.link || s.code {
             v.hyperlink_color
         } else if s.strong {
             v.strong_text_color()
         } else {
             base
         };
-        let background = if s.code { v.code_bg_color } else { Color32::TRANSPARENT };
-        job.append(&s.text, 0.0, TextFormat { font_id: font, color, italics: s.em, background, ..Default::default() });
+        // Inline code as pier-interface shows it: the link colour on its own faint tint.
+        let background = if s.code { v.hyperlink_color.gamma_multiply(0.10) } else { Color32::TRANSPARENT };
+        // Spaces inside the tint, so it does not touch the letters.
+        let text = if s.code { format!("\u{2009}{}\u{2009}", s.text) } else { s.text.clone() };
+        job.append(&text, 0.0, TextFormat { font_id: font, color, italics: s.em, background, ..Default::default() });
     }
     job.wrap.max_width = ui.available_width();
     job
@@ -190,7 +194,9 @@ pub fn show(ui: &mut egui::Ui, text: &str) {
                 });
             }
             Block::Code(code) => {
-                egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                let t = super::style::theme(ui);
+                let frame = egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(super::style::radius(ui));
+                frame.inner_margin(12.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(code).monospace());
                 });

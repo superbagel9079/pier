@@ -1,131 +1,322 @@
-//! The Settings page, in the middle column: one row per setting (what it does on the left, the control on the right).
-//! Every change is saved at once.
+//! Settings, as pier-interface's: the whole window, a menu of pages on the left (Back to Pier, a search, the pages
+//! by group), the page on the right: its title, one line on what it is for, its rows on a card (what a setting does
+//! on the left, its control on the right). Every change is saved at once.
 
-use super::{PierApp, open_in_editor, style};
+use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
-use pier::settings::{self, AUTO_DENY, Corners, Look, RESTORE_DAYS, Renderer, TEXT_SIZES, Theme};
+use pier::settings::{self, AUTO_DENY, Corners, Gradient, Look, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
 
-const WIDTH: f32 = 680.0;
+/// The pages: key, title, icon, group, what it is for.
+const PAGES: [(&str, &str, icons::Icon, &str, &str); 6] = [
+    ("appearance", "Appearance", icons::PALETTE, "Pier", "Theme, accent, gradient, fonts and the window."),
+    ("conversations", "Conversations", icons::MESSAGE_SQUARE, "Pier", "What the conversation view shows and does."),
+    ("notifications", "Notifications", icons::BELL, "Pier", "When Pier calls you back."),
+    ("approvals", "Approvals", icons::SHIELD, "Pi", "What Pi may do without asking, and how long a request waits for you."),
+    ("restore", "Restore points", icons::HISTORY, "Pi", "The folder's files, saved before each of your messages."),
+    ("advanced", "Advanced", icons::CPU, "More", "How Pier draws its window."),
+];
+/// The page column's width at most.
+const WIDTH: f32 = 720.0;
+
+/// One setting: where it is, what it says, its control.
+struct Row<'a> {
+    page: &'static str,
+    /// The heading it goes under on its page ("" for none).
+    section: &'static str,
+    /// Drawn across the page, not on a card (the galleries).
+    wide: bool,
+    title: &'static str,
+    help: &'static str,
+    control: Box<dyn FnMut(&mut egui::Ui) + 'a>,
+}
+
+/// The pages, for the search: key, title, icon.
+pub(super) fn pages() -> impl Iterator<Item = (&'static str, &'static str, icons::Icon)> {
+    PAGES.iter().map(|p| (p.0, p.1, p.2))
+}
+
+pub(super) fn page_id() -> egui::Id {
+    egui::Id::NULL.with("settings_page")
+}
+fn query_id() -> egui::Id {
+    egui::Id::NULL.with("settings_query")
+}
+fn search_id() -> egui::Id {
+    egui::Id::NULL.with("settings_search")
+}
 
 impl PierApp {
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
         let before = self.settings.clone();
         let mut close = false;
-        egui::CentralPanel::default().show(ui, |ui| {
+        let mut page: &'static str = ui.data(|d| d.get_temp(page_id())).unwrap_or(PAGES[0].0);
+        let mut query: String = ui.data(|d| d.get_temp(query_id())).unwrap_or_default();
+
+        let nav = style::clear(egui::Margin::symmetric(12, 14));
+        let nav =
+            egui::Panel::left("settings_nav").resizable(false).exact_size(220.0).frame(nav).show_separator_line(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let t = style::theme(ui);
+                let back = egui::Button::image_and_text(
+                    style::image(icons::ARROW_LEFT, 14.0).tint(t.dim),
+                    RichText::new("Back to Pier").color(t.dim),
+                )
+                .frame_when_inactive(false);
+                close = ui.add(back).on_hover_text("Escape").clicked();
+                ui.add_space(8.0);
+                style::search(ui, &mut query, "Search settings", search_id(), true);
+                // "/" goes to the search, as in pier-interface.
+                if !ui.memory(|m| m.focused().is_some()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
+                    ui.memory_mut(|m| m.request_focus(search_id()));
+                }
+                let mut group = "";
+                for (key, title, icon, in_group, _) in PAGES {
+                    if in_group != group {
+                        group = in_group;
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(group).small().weak());
+                        ui.add_space(4.0);
+                    }
+                    let on = page == key && query.is_empty();
+                    let item = egui::Button::selectable(on, (style::image(icon, 16.0).tint(if on { t.fg } else { t.dim }), title))
+                        .min_size(egui::vec2(ui.available_width(), 32.0));
+                    if ui.add(item).clicked() {
+                        page = key;
+                        query.clear();
+                    }
+                }
+            });
+
+        style::hairline_right(ui, nav.response.rect);
+        let error_shown = self.settings_error.clone();
+        let PierApp { settings: s, settings_error: error, .. } = self;
+        let mut rows = rows(s, error);
+        egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 32, right: 32, top: 26, bottom: 0 })).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let pad = ((ui.available_width() - WIDTH) / 2.0).max(0.0);
-                ui.horizontal_top(|ui| {
-                    ui.add_space(pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width().min(WIDTH));
-                        ui.add_space(16.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Settings").size(24.0).family(style::bold()));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                close = ui.button("Back").on_hover_text("Escape").clicked();
-                            });
-                        });
-                        if let Some(e) = &self.settings_error {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
+                ui.set_max_width(WIDTH.min(ui.available_width()));
+                if let Some(e) = &error_shown {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                let wanted = query.trim().to_lowercase();
+                if wanted.is_empty() {
+                    let (_, title, _, _, lede) = PAGES.iter().find(|p| p.0 == page).copied().unwrap_or(PAGES[0]);
+                    ui.label(RichText::new(title).heading());
+                    ui.label(RichText::new(lede).weak());
+                    ui.add_space(16.0);
+                    groups(ui, rows.iter_mut().filter(|r| r.page == page));
+                } else {
+                    ui.label(RichText::new("Search").heading());
+                    let matches = |r: &Row| r.title.to_lowercase().contains(&wanted) || r.help.to_lowercase().contains(&wanted);
+                    let found = rows.iter().filter(|r| matches(r)).count();
+                    ui.label(
+                        RichText::new(format!("{found} setting{} for \"{}\"", if found == 1 { "" } else { "s" }, query.trim())).weak(),
+                    );
+                    for (key, title, ..) in PAGES {
+                        if !rows.iter().any(|r| r.page == key && matches(r)) {
+                            continue;
                         }
-                        self.rows(ui);
-                        ui.add_space(24.0);
-                    });
-                });
+                        ui.add_space(16.0);
+                        ui.label(RichText::new(title).small().weak());
+                        ui.add_space(4.0);
+                        groups(ui, rows.iter_mut().filter(|r| r.page == key && matches(r)));
+                    }
+                }
+                ui.add_space(32.0);
             });
         });
-        close |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+        drop(rows);
+
+        close |= ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.memory(|m| m.focused() == Some(search_id()));
+        ui.data_mut(|d| {
+            d.insert_temp(page_id(), page);
+            d.insert_temp(query_id(), query);
+        });
         if close {
             self.settings_open = false;
         }
         if self.settings != before {
+            if (&self.settings.ui_font, &self.settings.code_font) != (&before.ui_font, &before.code_font) {
+                ui.ctx().set_fonts(style::fonts(&self.settings));
+            }
             self.settings_error = settings::save(&settings::path(), &self.settings).err();
             self.settings.publish();
             style::apply_settings(ui.ctx(), &self.settings);
             self.background_set = false; // the window's own background follows the theme
         }
     }
+}
 
-    fn rows(&mut self, ui: &mut egui::Ui) {
-        let s = &mut self.settings;
-        section(ui, "General", |ui| {
-            row(ui, "Style", "Colors, and how buttons and cards are drawn.", |ui| {
-                choice(
-                    ui,
-                    &mut s.look,
-                    &[(Look::Pier, "Pier"), (Look::Graphite, "Graphite"), (Look::Paper, "Paper"), (Look::Midnight, "Midnight")],
-                );
-            });
-            line(ui);
-            row(ui, "Theme", "Follow Windows, or always dark or light.", |ui| {
-                choice(ui, &mut s.theme, &[(Theme::System, "System"), (Theme::Dark, "Dark"), (Theme::Light, "Light")]);
-            });
-            line(ui);
-            row(ui, "Text size", "Everything in the window, menus included.", |ui| {
-                let sizes: Vec<(u16, String)> = TEXT_SIZES.iter().map(|&p| (p, format!("{p}%"))).collect();
-                let sizes: Vec<(u16, &str)> = sizes.iter().map(|(p, l)| (*p, l.as_str())).collect();
-                choice(ui, &mut s.text_size, &sizes);
-            });
-            line(ui);
-            row(ui, "Corners", "Buttons, menus, fields.", |ui| {
-                choice(ui, &mut s.corners, &[(Corners::Square, "Square"), (Corners::Slight, "Slight"), (Corners::Round, "Round")]);
-            });
-        });
-        section(ui, "Conversations", |ui| {
-            switch(
-                ui,
-                "Fold finished runs",
-                "A finished run's steps fold into one line: \"Read 2 files, ran 1 command\".",
-                &mut s.fold_runs,
-            );
-            line(ui);
-            row(ui, "Send with", "The other key makes a new line.", |ui| {
-                choice(ui, &mut s.send_with_ctrl_enter, &[(false, "Enter"), (true, "Ctrl+Enter")]);
-            });
-        });
-        section(ui, "Notifications", |ui| {
-            switch(ui, "Flash the taskbar when Pi finishes", "Unless you are looking at that conversation.", &mut s.flash_when_done);
-            line(ui);
-            switch(ui, "Flash the taskbar when an approval waits", "A tool call waits for Allow or Deny.", &mut s.flash_when_approval);
-            line(ui);
-            switch(ui, "Keep the PC awake while Pi works", "Windows does not go to sleep in the middle of a run.", &mut s.keep_awake);
-        });
-        section(ui, "Approvals and files", |ui| {
-            row(ui, "Deny unanswered approvals after", "For conversations started from now on. Never: Pi waits for you.", |ui| {
-                let labels: Vec<(u64, String)> = AUTO_DENY.iter().map(|&s| (s, delay(s))).collect();
-                let labels: Vec<(u64, &str)> = labels.iter().map(|(s, l)| (*s, l.as_str())).collect();
-                choice(ui, &mut s.auto_deny_secs, &labels);
-            });
-            line(ui);
-            row(ui, "Keep restore points for", "Older ones are deleted when Pier starts.", |ui| {
-                let labels: Vec<(u64, String)> = RESTORE_DAYS.iter().map(|&d| (d, format!("{d} days"))).collect();
-                let labels: Vec<(u64, &str)> = labels.iter().map(|(d, l)| (*d, l.as_str())).collect();
-                choice(ui, &mut s.restore_points_days, &labels);
-            });
-            line(ui);
-            row(ui, "Allowed commands", "Commands that run without asking (except in Plan).", |ui| {
-                if ui.button("Edit…").clicked()
-                    && let Err(e) =
-                        pier::allowlist::ensure_file(&pier::allowlist::path()).and_then(|p| open_in_editor(&p).map_err(|e| e.to_string()))
-                {
-                    self.settings_error = Some(format!("Cannot open the allowlist: {e}"));
+/// A page's rows by section: its heading, then the galleries across the page and the other rows on cards.
+fn groups<'r, 'a: 'r>(ui: &mut egui::Ui, rows: impl Iterator<Item = &'r mut Row<'a>>) {
+    let mut rows: Vec<&mut Row<'a>> = rows.collect();
+    let mut start = 0;
+    while start < rows.len() {
+        let section = rows[start].section;
+        let end = start + rows[start..].iter().take_while(|r| r.section == section).count();
+        if !section.is_empty() {
+            if start > 0 {
+                ui.add_space(24.0);
+            }
+            ui.label(RichText::new(section).small().weak());
+            ui.add_space(6.0);
+        }
+        let mut i = start;
+        while i < end {
+            if rows[i].wide {
+                let row = &mut rows[i];
+                (row.control)(ui);
+                if !row.help.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(row.help).small().weak());
                 }
-            });
-            line(ui);
-            row(ui, "Presets", "A name plus Pi options, offered in the Presets menu.", |ui| {
-                if ui.button("Edit…").clicked()
-                    && let Err(e) = pier::presets::ensure_file().and_then(|p| open_in_editor(&p))
-                {
-                    self.settings_error = Some(format!("Cannot open presets.json: {e}"));
+                ui.add_space(10.0);
+                i += 1;
+            } else {
+                let next = i + rows[i..end].iter().take_while(|r| !r.wide).count();
+                card(ui, rows[i..next].iter_mut().map(|r| &mut **r));
+                i = next;
+            }
+        }
+        start = end;
+    }
+}
+
+/// The looks as cards, as pier-interface's gallery: each one's colours (background, field, text, accent) in the
+/// theme shown now, its name under them.
+fn theme_gallery(ui: &mut egui::Ui, look: &mut Look) {
+    let t = style::theme(ui);
+    let dark = ui.visuals().dark_mode;
+    let gap = 8.0;
+    let width = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
+    ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+    for chunk in style::LOOKS.chunks(4) {
+        ui.horizontal(|ui| {
+            for &(choice, name) in chunk {
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 78.0), egui::Sense::click());
+                let on = *look == choice;
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
+                if response.clicked() {
+                    *look = choice;
                 }
-            });
-        });
-        section(ui, "Advanced", |ui| {
-            row(ui, "Renderer", "Applies at the next start. OpenGL uses less memory but froze one PC on resize.", |ui| {
-                choice(ui, &mut s.renderer, &[(Renderer::Wgpu, "DirectX 12"), (Renderer::OpenGl, "OpenGL")]);
-            });
+                let fill = if on {
+                    t.tint(t.fg, 0.16)
+                } else if response.hovered() {
+                    t.tint(t.fg, 0.10)
+                } else {
+                    t.card
+                };
+                let stroke = if on { egui::Stroke::new(2.0, t.accent) } else { egui::Stroke::new(1.0, t.line) };
+                ui.painter().rect(rect, style::radius(ui), fill, stroke, egui::StrokeKind::Inside);
+                let p = style::Theme::of_look(choice, dark);
+                // Pier's accent is its text colour: its links' blue says more.
+                let accent = if p.accent == p.fg { p.link } else { p.accent };
+                let strip = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(width - 16.0, 36.0));
+                let mut x = strip.left();
+                for (color, share) in [(p.bg, 0.4), (p.card, 0.2), (p.fg, 0.2), (accent, 0.2)] {
+                    let part = egui::Rect::from_min_size(egui::pos2(x, strip.top()), egui::vec2(strip.width() * share, strip.height()));
+                    ui.painter().rect_filled(part, 0, color);
+                    x = part.right();
+                }
+                let label = egui::pos2(rect.left() + 9.0, rect.bottom() - 16.0);
+                ui.painter().text(label, egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), t.fg);
+            }
         });
     }
+}
+
+/// The gradient styles as tiles, each drawn as it would be behind the window.
+fn gradient_gallery(ui: &mut egui::Ui, settings: &Settings, chosen: &mut Gradient) {
+    const STYLES: [(Gradient, &str); 12] = [
+        (Gradient::Off, "Off"),
+        (Gradient::Aurora, "Aurora"),
+        (Gradient::Mesh, "Mesh"),
+        (Gradient::Linear, "Linear"),
+        (Gradient::Glow, "Glow"),
+        (Gradient::Dusk, "Dusk"),
+        (Gradient::Horizon, "Horizon"),
+        (Gradient::Halo, "Halo"),
+        (Gradient::Corners, "Corners"),
+        (Gradient::Dawn, "Dawn"),
+        (Gradient::Prism, "Prism"),
+        (Gradient::Tide, "Tide"),
+    ];
+    let t = style::theme(ui);
+    let gap = 4.0;
+    let width = ((ui.available_width() - 5.0 * gap) / 6.0).floor();
+    ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+    for chunk in STYLES.chunks(6) {
+        ui.horizontal(|ui| {
+            for &(style, name) in chunk {
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 64.0), egui::Sense::click());
+                let on = *chosen == style;
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
+                if response.clicked() {
+                    *chosen = style;
+                }
+                let shown = Settings { gradient: style, ..settings.clone() };
+                // Small tiles: light enough for the style to read, however faint the window's.
+                ui.painter().add(style::gradient_mesh(&t, &shown, rect, 16, 0.35));
+                if on || response.hovered() {
+                    let stroke = egui::Stroke::new(1.0, if on { t.fg } else { t.tint(t.fg, 0.4) });
+                    ui.painter().rect_stroke(rect, 0, stroke, egui::StrokeKind::Inside);
+                }
+                let label = egui::pos2(rect.left() + 8.0, rect.bottom() - 14.0);
+                ui.painter().text(label, egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), t.fg);
+            }
+        });
+    }
+}
+
+/// A row of colours to pick from, then any colour.
+fn swatches(ui: &mut egui::Ui, color: &mut [u8; 3]) {
+    // Right to left: the "any colour" button first, at the far right.
+    ui.color_edit_button_srgb(color).on_hover_text("Any colour");
+    for c in ACCENTS.iter().rev() {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, true, color == c, format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+        });
+        if response.clicked() {
+            *color = *c;
+        }
+        let t = style::theme(ui);
+        ui.painter().circle_filled(rect.center(), 8.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
+        if color == c || response.hovered() {
+            ui.painter().circle_stroke(rect.center(), 10.0, egui::Stroke::new(1.5, if color == c { t.fg } else { t.dim }));
+        }
+    }
+}
+
+/// The accents offered first: blue, violet, pink, red, orange, green.
+const ACCENTS: [[u8; 3]; 6] = [[76, 141, 255], [155, 123, 255], [240, 111, 168], [242, 104, 92], [242, 154, 74], [92, 194, 138]];
+
+/// The rows of a page (or of a search) on one card, a hairline between them.
+fn card<'r, 'a: 'r>(ui: &mut egui::Ui, rows: impl Iterator<Item = &'r mut Row<'a>>) {
+    style::card(ui).inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (i, row) in rows.enumerate() {
+            if i > 0 {
+                // Across the whole card, as in pier-interface, not only between its margins.
+                let y = ui.cursor().top();
+                let t = style::theme(ui);
+                ui.painter().hline(ui.max_rect().x_range().expand(16.0), y, egui::Stroke::new(1.0, t.line));
+            }
+            ui.horizontal(|ui| {
+                ui.set_min_height(60.0);
+                let room = (ui.available_width() - 220.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_width(room);
+                    ui.add_space(12.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(style::strong(row.title));
+                    ui.add(egui::Label::new(RichText::new(row.help).small().weak()).wrap());
+                    ui.add_space(12.0);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| (row.control)(ui));
+            });
+        }
+    });
 }
 
 fn delay(secs: u64) -> String {
@@ -136,46 +327,268 @@ fn delay(secs: u64) -> String {
     }
 }
 
-/// A titled group of rows on a faint card.
-fn section(ui: &mut egui::Ui, title: &str, rows: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(20.0);
-    ui.label(RichText::new(title).small().weak());
-    ui.add_space(2.0);
-    style::card(ui).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        rows(ui);
-    });
+/// A dropdown whose labels are made from the values.
+fn dropdown_of<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, values: &[T], label: impl Fn(T) -> String) {
+    let labels: Vec<(T, String)> = values.iter().map(|&v| (v, label(v))).collect();
+    let options: Vec<(T, &str)> = labels.iter().map(|(v, l)| (*v, l.as_str())).collect();
+    style::dropdown(ui, value, &options);
 }
 
-fn line(ui: &mut egui::Ui) {
-    ui.separator();
+/// Every setting, page by page.
+fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> {
+    let snapshot = s.clone();
+    let row = |page, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row { page, section: "", wide: false, title, help, control };
+    let under = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
+        page: "appearance",
+        section,
+        wide: false,
+        title,
+        help,
+        control,
+    };
+    let wide = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
+        page: "appearance",
+        section,
+        wide: true,
+        title,
+        help,
+        control,
+    };
+    let Settings {
+        look,
+        theme,
+        text_size,
+        corners,
+        fold_runs,
+        send_with_ctrl_enter,
+        flash_when_done,
+        flash_when_approval,
+        keep_awake,
+        auto_deny_secs,
+        restore_points_days,
+        renderer,
+        accent,
+        gradient,
+        gradient_intensity,
+        gradient_colors,
+        grain,
+        gradient_around,
+        ui_font,
+        code_font,
+    } = s;
+    let custom_accent = accent.is_some();
+    let accent = std::rc::Rc::new(std::cell::RefCell::new(accent));
+    let (a1, a2) = (accent.clone(), accent);
+    let (ui_fonts, code_fonts) = style::installed_fonts();
+    let error = std::cell::RefCell::new(error);
+    let error = std::rc::Rc::new(error);
+    let (e1, e2) = (error.clone(), error);
+    let mut rows = vec![
+        wide("Theme", "Theme", "Each in its dark or light version, as chosen below.", Box::new(move |ui| theme_gallery(ui, look))),
+        under(
+            "Theme",
+            "Dark or light",
+            "Follow Windows, or always one of them.",
+            Box::new(move |ui| {
+                style::segmented(ui, theme, &[(Theme::System, "Same as Windows"), (Theme::Dark, "Dark"), (Theme::Light, "Light")]);
+            }),
+        ),
+        under(
+            "Accent colour",
+            "Accent colour",
+            "Links, file names, what is selected. The theme's own, or one of yours for every theme.",
+            Box::new(move |ui| {
+                let mut accent = a1.borrow_mut();
+                let mut custom = accent.is_some();
+                style::segmented(ui, &mut custom, &[(false, "Theme"), (true, "Custom")]);
+                if custom != accent.is_some() {
+                    **accent = custom.then_some(ACCENTS[0]);
+                }
+            }),
+        ),
+    ];
+    if custom_accent {
+        rows.push(under(
+            "Accent colour",
+            "Your colour",
+            "One of these, or any colour.",
+            Box::new(move |ui| {
+                if let Some(color) = a2.borrow_mut().as_mut() {
+                    swatches(ui, color);
+                }
+            }),
+        ));
+    }
+    rows.extend([
+        wide(
+            "Gradient",
+            "Gradient",
+            "Behind the conversation, and around the window if you like.",
+            Box::new(move |ui| gradient_gallery(ui, &snapshot, gradient)),
+        ),
+        under(
+            "Gradient",
+            "Intensity",
+            "From a hint of colour to vivid.",
+            Box::new(move |ui| {
+                style::slider(ui, gradient_intensity, 5..=60, "Intensity");
+            }),
+        ),
+        under(
+            "Gradient",
+            "Colours",
+            "The theme's (its accent and its links' colour), or two of yours.",
+            Box::new(move |ui| {
+                if let Some([first, second]) = gradient_colors.as_mut() {
+                    ui.color_edit_button_srgb(second).on_hover_text("Second colour");
+                    ui.color_edit_button_srgb(first).on_hover_text("First colour");
+                }
+                let mut custom = gradient_colors.is_some();
+                style::segmented(ui, &mut custom, &[(false, "Theme"), (true, "Custom")]);
+                if custom != gradient_colors.is_some() {
+                    *gradient_colors = custom.then_some([ACCENTS[1], ACCENTS[0]]);
+                }
+            }),
+        ),
+        under(
+            "Gradient",
+            "Grain",
+            "A fine texture over it, as on paper.",
+            Box::new(move |ui| {
+                style::switch(ui, grain, "Grain");
+            }),
+        ),
+        under(
+            "Gradient",
+            "Around the window",
+            "The rail, the conversations, Details and the bars at the top: one gradient across the window.",
+            Box::new(move |ui| {
+                style::switch(ui, gradient_around, "Around the window");
+            }),
+        ),
+        under(
+            "Fonts",
+            "Pier's font",
+            "Panels, menus, the conversation, the settings.",
+            Box::new(move |ui| font_choice(ui, ui_font, ui_fonts)),
+        ),
+        under("Fonts", "Code font", "Files, commands, the terminal.", Box::new(move |ui| font_choice(ui, code_font, code_fonts))),
+        under(
+            "Window",
+            "Text size",
+            "Everything in the window, menus included.",
+            Box::new(move |ui| {
+                dropdown_of(ui, text_size, &TEXT_SIZES, |p| format!("{p}%"));
+            }),
+        ),
+        under(
+            "Window",
+            "Corners",
+            "Buttons, menus, cards and fields.",
+            Box::new(move |ui| {
+                style::segmented(ui, corners, &[(Corners::Square, "Square"), (Corners::Slight, "Slight"), (Corners::Round, "Round")]);
+            }),
+        ),
+        row(
+            "conversations",
+            "When Pi finishes",
+            "Its steps fold into one line: \"Read 2 files, ran 1 command\".",
+            Box::new(move |ui| {
+                style::segmented(ui, fold_runs, &[(true, "Fold them"), (false, "Leave them open")]);
+            }),
+        ),
+        row(
+            "conversations",
+            "Send with",
+            "The other key makes a new line.",
+            Box::new(move |ui| {
+                style::segmented(ui, send_with_ctrl_enter, &[(false, "Enter"), (true, "Ctrl+Enter")]);
+            }),
+        ),
+        row(
+            "notifications",
+            "When Pi finishes",
+            "Flash the taskbar, unless you are looking at that conversation.",
+            Box::new(move |ui| {
+                style::switch(ui, flash_when_done, "Flash the taskbar when Pi finishes");
+            }),
+        ),
+        row(
+            "notifications",
+            "When an approval waits",
+            "Flash the taskbar: a tool call waits for Allow or Deny.",
+            Box::new(move |ui| {
+                style::switch(ui, flash_when_approval, "Flash the taskbar when an approval waits");
+            }),
+        ),
+        row(
+            "notifications",
+            "Keep the PC awake while Pi works",
+            "Windows does not go to sleep in the middle of a run.",
+            Box::new(move |ui| {
+                style::switch(ui, keep_awake, "Keep the PC awake while Pi works");
+            }),
+        ),
+        row(
+            "approvals",
+            "Deny unanswered requests after",
+            "For conversations started from now on. Never: Pi waits for you.",
+            Box::new(move |ui| {
+                dropdown_of(ui, auto_deny_secs, &AUTO_DENY, delay);
+            }),
+        ),
+        row(
+            "approvals",
+            "Allowed commands",
+            "Commands that run without asking (except in Plan).",
+            Box::new(move |ui| {
+                if ui.button("Edit…").clicked()
+                    && let Err(e) =
+                        pier::allowlist::ensure_file(&pier::allowlist::path()).and_then(|p| open_in_editor(&p).map_err(|e| e.to_string()))
+                {
+                    **e1.borrow_mut() = Some(format!("Cannot open the allowlist: {e}"));
+                }
+            }),
+        ),
+        row(
+            "approvals",
+            "Presets",
+            "A name plus Pi options: model, thinking, tools, folder.",
+            Box::new(move |ui| {
+                if ui.button("Edit…").clicked()
+                    && let Err(e) = pier::presets::ensure_file().and_then(|p| open_in_editor(&p))
+                {
+                    **e2.borrow_mut() = Some(format!("Cannot open presets.json: {e}"));
+                }
+            }),
+        ),
+        row(
+            "restore",
+            "Keep restore points for",
+            "Older ones are deleted when Pier starts.",
+            Box::new(move |ui| {
+                dropdown_of(ui, restore_points_days, &RESTORE_DAYS, |d| format!("{d} days"));
+            }),
+        ),
+        row(
+            "advanced",
+            "Renderer",
+            "Applies at the next start. OpenGL uses less memory but froze one PC on resize.",
+            Box::new(move |ui| {
+                style::segmented(ui, renderer, &[(Renderer::Wgpu, "DirectX 12"), (Renderer::OpenGl, "OpenGL")]);
+            }),
+        ),
+    ]);
+    rows
 }
 
-/// What the setting is (title and one line of help) on the left, its control on the right.
-fn row(ui: &mut egui::Ui, title: &str, help: &str, control: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.add_space(4.0);
-            ui.label(title);
-            ui.label(RichText::new(help).small().weak());
-            ui.add_space(4.0);
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
-}
-
-/// A setting that is on or off: a checkbox named after the row, so screen readers say what it is.
-fn switch(ui: &mut egui::Ui, title: &str, help: &str, value: &mut bool) {
-    row(ui, title, help, |ui| {
-        style::switch(ui, value, title);
-    });
-}
-
-/// A few mutually exclusive values side by side; drawn right to left, so the list is reversed to read in order.
-fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
-    for (v, label) in options.iter().rev() {
-        if ui.selectable_label(*value == *v, *label).clicked() {
-            *value = *v;
-        }
+/// A font among those this PC has; a name from elsewhere shows as the first.
+fn font_choice(ui: &mut egui::Ui, font: &mut String, installed: &[&'static str]) {
+    let Some(&first) = installed.first() else { return };
+    let mut pick = installed.iter().copied().find(|f| *f == font.as_str()).unwrap_or(first);
+    let options: Vec<(&str, &str)> = installed.iter().map(|f| (*f, *f)).collect();
+    style::dropdown(ui, &mut pick, &options);
+    if pick != font.as_str() {
+        *font = pick.to_owned();
     }
 }

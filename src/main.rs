@@ -13,7 +13,9 @@ fn main() -> eframe::Result {
     settings.publish();
     let run = |renderer| {
         // run_and_return: the event loop survives a failed start, so another renderer can be tried.
-        let options = eframe::NativeOptions { renderer, run_and_return: true, ..Default::default() };
+        // Pier draws its own title bar (app/window.rs).
+        let viewport = eframe::egui::ViewportBuilder::default().with_decorations(false);
+        let options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
         let args = pi_args.clone();
         let (settings, error) = (settings.clone(), settings_error.clone());
         eframe::run_native(

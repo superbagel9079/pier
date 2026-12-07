@@ -1,6 +1,7 @@
-//! The "New conversation" page: pick a folder, write the first message, start. Also the screen with no tab open.
+//! The "New conversation" page, as pier-interface's: the folder, the first message, then other ways to start (a
+//! folder, a preset) and the recent folders. Also the screen with no conversation open.
 
-use super::{PierApp, folder_name, pick_folder, style, waker};
+use super::{PierApp, folder_name, icons, pick_folder, style, waker};
 use eframe::egui::{self, RichText};
 use pier::workspace::Launch;
 use std::path::PathBuf;
@@ -11,90 +12,167 @@ pub struct NewPage {
     pub text: String,
 }
 
-const WIDTH: f32 = 620.0;
+const WIDTH: f32 = 560.0;
+
+/// A row of the page: an icon, its title, a dim note at the right, on a card.
+fn action_row(ui: &mut egui::Ui, icon: icons::Icon, title: &str, note: &str) -> egui::Response {
+    let t = style::theme(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() { t.tint(t.fg, 0.07) } else { t.card };
+        ui.painter().rect(rect, style::radius(ui), fill, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+        let icon_rect = egui::Rect::from_min_size(rect.left_top() + egui::vec2(14.0, 0.0), egui::vec2(16.0, rect.height()));
+        style::paint_icon(ui, icon, icon_rect, 16.0, t.dim);
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let g = ui.painter().layout_no_wrap(title.to_owned(), body, t.fg);
+        ui.painter().galley(egui::pos2(rect.left() + 42.0, rect.center().y - g.size().y / 2.0), g, t.fg);
+        let n = ui.painter().layout_no_wrap(note.to_owned(), small, t.dim);
+        ui.painter().galley(egui::pos2(rect.right() - 14.0 - n.size().x, rect.center().y - n.size().y / 2.0), n, t.dim);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    response
+}
 
 impl PierApp {
-    /// Draws the page in the middle column; it closes once a conversation starts (or on Cancel / Escape).
+    /// Draws the page in the middle column; it closes once a conversation starts (or on Escape, or the tab's ×).
     pub(super) fn new_page(&mut self, ui: &mut egui::Ui) {
         let mut start = false;
         let mut cancel = false;
-        let mut open_settings = false;
+        let mut open_folder = false;
         let can_cancel = !self.ws.tabs.is_empty();
         let folders = self.recent_folders();
         let first = folders.first().cloned();
+        let presets_open = egui::Id::NULL.with("new_page_presets");
+        let mut show_presets = false;
         let page = self.new_page.get_or_insert_with(|| NewPage { folder: first, text: String::new() });
-        egui::CentralPanel::default().show(ui, |ui| {
-            let pad = ((ui.available_width() - WIDTH) / 2.0).max(0.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(pad);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width().min(WIDTH));
-                    ui.add_space((ui.available_height() * 0.18).min(140.0));
-                    ui.label(RichText::new("New conversation").size(24.0).family(style::bold()));
-                    ui.add_space(14.0);
+        egui::CentralPanel::default().frame(style::clear(egui::Margin::symmetric(16, 0))).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let pad = ((ui.available_width() - WIDTH) / 2.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width().min(WIDTH));
+                        let t = style::theme(ui);
+                        ui.add_space((ui.ctx().content_rect().height() * 0.16).clamp(24.0, 160.0));
+                        ui.label(RichText::new("New conversation").heading());
+                        ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label("In");
-                        let current = page.folder.as_deref().map_or_else(|| "Choose a folder".to_owned(), folder_name);
-                        ui.menu_button(format!("{current} ˅"), |ui| {
-                            for folder in &folders {
-                                if ui.button(folder_name(folder)).on_hover_text(folder.display().to_string()).clicked() {
-                                    page.folder = Some(folder.clone());
-                                    ui.close();
-                                }
-                            }
-                            if ui.button("Other folder…").clicked() {
-                                if let Some(f) = pick_folder() {
-                                    page.folder = Some(f);
-                                }
-                                ui.close();
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            page.folder.as_ref().map_or_else(|| "Pi will work in this folder.".to_owned(), |f| f.display().to_string()),
-                        );
-                    });
-                    ui.add_space(8.0);
-
-                    // Enter starts, Shift+Enter makes a new line, as in the composer.
-                    let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                    let card = style::card(ui);
-                    card.show(ui, |ui| {
-                        let edit = egui::TextEdit::multiline(&mut page.text)
-                            .hint_text("What should Pi do? Shift+Enter for a new line")
-                            .frame(egui::Frame::NONE)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY);
-                        let r = ui.add(edit);
-                        if !r.has_focus() && page.text.is_empty() {
-                            r.request_focus();
-                        }
+                        // The folder: its mark, its name and a chevron; the menu offers the others.
                         ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let ready = page.folder.is_some();
-                                let b = ui.add_enabled(ready, style::primary(ui, "Start")).on_disabled_hover_text("Choose a folder first");
-                                start = (b.clicked() || enter) && ready;
-                                if can_cancel && ui.button("Cancel").clicked() {
-                                    cancel = true;
-                                }
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let current = page.folder.as_deref().map_or_else(|| "Choose a folder".to_owned(), folder_name);
+                            if page.folder.is_some() {
+                                style::mark(ui, &current);
+                            }
+                            ui.scope(|ui| {
+                                style::quiet(ui);
+                                ui.visuals_mut().widgets.inactive.fg_stroke.color = t.fg;
+                                ui.menu_button(style::picked(current.clone(), ui), |ui| {
+                                    for folder in &folders {
+                                        if ui
+                                            .selectable_label(page.folder.as_ref() == Some(folder), folder_name(folder))
+                                            .on_hover_text(folder.display().to_string())
+                                            .clicked()
+                                        {
+                                            page.folder = Some(folder.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                    if ui.button("Other folder…").clicked() {
+                                        if let Some(f) = pick_folder() {
+                                            page.folder = Some(f);
+                                        }
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    page.folder
+                                        .as_ref()
+                                        .map_or_else(|| "Pi will work in this folder.".to_owned(), |f| f.display().to_string()),
+                                );
                             });
                         });
-                    });
-                    cancel |= can_cancel && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    ui.add_space(6.0);
-                    ui.weak("Pi starts in the folder, Supervised: every write and command waits for your approval.");
-                    if !can_cancel {
+                        ui.add_space(6.0);
+
+                        // Enter starts, Shift+Enter makes a new line, as in the composer.
+                        let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                        style::card(ui).inner_margin(egui::Margin { left: 12, right: 10, top: 12, bottom: 8 }).show(ui, |ui| {
+                            let edit = egui::TextEdit::multiline(&mut page.text)
+                                .hint_text("What should Pi do? Shift+Enter for a new line")
+                                .frame(egui::Frame::NONE)
+                                .background_color(t.card)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY);
+                            let r = ui.add(edit);
+                            if !r.has_focus() && page.text.is_empty() {
+                                r.request_focus();
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Supervised: every write and command waits for you").small().weak());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let ready = page.folder.is_some();
+                                    let hint = if ready { "Start (Enter)" } else { "Choose a folder first" };
+                                    start = (super::composer::send_button(ui, ready, hint) || enter) && ready;
+                                });
+                            });
+                        });
+                        cancel |= can_cancel && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        open_folder = action_row(ui, icons::FOLDER_PLUS, "Open a folder…", "any folder of this PC").clicked();
+                        let presets = action_row(ui, icons::ZAP, "Start from a preset", "model, tools and folder at once");
+                        show_presets = presets.clicked();
+                        let open = ui.data(|d| d.get_temp::<bool>(presets_open)).unwrap_or(false) ^ show_presets;
+                        ui.data_mut(|d| d.insert_temp(presets_open, open));
+
+                        if !folders.is_empty() {
+                            ui.add_space(14.0);
+                            ui.label(RichText::new("Recent folders").small().weak());
+                            for folder in folders.iter().take(6) {
+                                let parent = folder.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                                if action_row(ui, icons::FOLDER, &folder_name(folder), &parent)
+                                    .on_hover_text("Start the conversation in this folder")
+                                    .clicked()
+                                {
+                                    page.folder = Some(folder.clone());
+                                }
+                            }
+                        }
                         ui.add_space(24.0);
-                        open_settings = ui.add(egui::Button::new(RichText::new("Settings").weak()).frame(false)).clicked();
-                    }
+                    });
                 });
             });
         });
+        // The presets, under their row, while it is open.
+        if ui.data(|d| d.get_temp::<bool>(presets_open)).unwrap_or(false) {
+            if show_presets {
+                self.presets = pier::presets::load(&pier::presets::path());
+            }
+            let mut open = true;
+            egui::Window::new("Presets")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    ui.set_min_width(260.0);
+                    self.presets_items(ui);
+                });
+            if !open || self.new_page.is_none() {
+                ui.data_mut(|d| d.insert_temp(presets_open, false));
+            }
+        }
         if cancel {
             self.new_page = None;
         }
-        self.settings_open |= open_settings;
+        if open_folder && let Some(folder) = pick_folder() {
+            self.ws.open(&folder, Launch::New, waker(ui.ctx()));
+            self.new_page = None;
+            return;
+        }
         if start {
             let page = self.new_page.take().unwrap_or_default();
             let Some(folder) = page.folder else { return };

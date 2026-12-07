@@ -11,7 +11,6 @@ use crate::presets::Preset;
 use crate::session::journal::{self, Journal, Record};
 use crate::session::state::State;
 use crate::session::transcript::{Kind, Transcript};
-use crate::text;
 use checkpoints::Checkpoints;
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -20,7 +19,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-const TITLE_CHARS: usize = 24;
+/// Longer titles are cut without "…": the list and the tabs fade them out where they end.
+const TITLE_CHARS: usize = 80;
 /// Text of the checkpoint taken before a message (the Fork menu pairs them by it).
 const BEFORE_MESSAGE: &str = "Files before this message";
 /// Longer names are cut: they are labels, not notes.
@@ -169,12 +169,12 @@ impl Tab {
     /// The session name, else the first prompt, so tabs can be told apart.
     pub fn title(&self) -> String {
         if let Some(name) = &self.t.session_name {
-            return text::shorten(name, TITLE_CHARS);
+            return name.chars().take(TITLE_CHARS).collect();
         }
         let Some(first) = self.t.entries.iter().find(|e| e.kind == Kind::User) else {
             return self.label.clone().unwrap_or_else(|| "New session".into());
         };
-        text::shorten(first.text.lines().next().unwrap_or_default(), TITLE_CHARS)
+        first.text.lines().next().unwrap_or_default().chars().take(TITLE_CHARS).collect()
     }
 
     /// Runs every frame for every tab, visible or not: background sessions keep streaming, answering and expiring.

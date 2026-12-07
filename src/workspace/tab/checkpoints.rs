@@ -75,7 +75,7 @@ impl Tab {
         }
     }
 
-    /// "Edit" on the `nth` sent message with text `text` (0 for its first occurrence): asks Pi for the messages
+    /// "Fork from here" on the `nth` sent message with text `text` (0 for its first occurrence): asks Pi for the messages
     /// afresh, then forks from just before that one (`restore`: with the files as they were then). See `edit_ready`.
     pub fn edit_message(&mut self, text: &str, nth: usize, restore: bool) {
         if self.busy() {

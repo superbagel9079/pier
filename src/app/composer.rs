@@ -2,6 +2,7 @@
 //! permission mode sit in the card. Typing `/` opens a palette of Pi's commands, `@` one
 //! of the project's files. Images come by pasting (Ctrl+V), dropping a file on the window, or Attach image….
 
+use super::{icons, style};
 use eframe::egui::{self, RichText};
 use pier::attach::Image;
 use pier::complete::{self, SHOWN_MAX};
@@ -60,69 +61,93 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
     let enter = ui.memory(|m| m.has_focus(editor_id)) && ui.input_mut(|i| i.consume_key(send_keys, egui::Key::Enter));
     let (send_key, new_line) = if ctrl_enter { ("Ctrl+Enter", "Enter") } else { ("Enter", "Shift+Enter") };
 
-    egui::Panel::bottom("input").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(12)).show(ui, |ui| {
-        if tab.saving() {
-            ui.weak("Saving the folder's files (checkpoint) before sending…");
-        }
-        let card = super::style::Theme::of(ui.visuals().dark_mode).card;
-        let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
-        super::style::card(ui)
-            .outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() })
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                attachments(tab, ui);
-                ui.add(
-                    egui::TextEdit::multiline(&mut tab.input)
-                        .id(editor_id)
-                        .frame(egui::Frame::NONE)
-                        .background_color(card)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(format!("Message Pi. / for commands, @ for files, {new_line} for a new line")),
-                );
-                ui.horizontal(|ui| {
-                    attach_button(tab, ui);
-                    if let Some(mode) = tab.mode().map(str::to_owned) {
-                        super::status_bar::mode_menu(tab, ui, &mode);
-                    }
-                    super::status_bar::model_menu(tab, ui);
-                    super::status_bar::thinking_menu(tab, ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Fail closed: no prompt reaches Pi before Pier's approval extension has reported in.
-                        let alive = tab.t.state() != State::Crashed && tab.t.supervised();
-                        let running = tab.t.state().is_running();
-                        let label = if running { "Steer" } else { "Send" };
-                        let hint =
-                            if running { format!("Pi reads it after the current tool calls ({send_key})") } else { send_key.to_owned() };
-                        let send = ui.add_enabled(alive, super::style::primary(ui, label)).on_hover_text(hint).clicked();
-                        let after = running
-                            && ui
-                                .add_enabled(alive, egui::Button::new("Queue for after"))
-                                .on_hover_text("Pi reads it once it is done with everything else")
-                                .clicked();
-                        if (send || enter) && alive {
-                            tab.submit();
-                        } else if after && alive {
-                            tab.queue_after();
-                        }
+    egui::Panel::bottom("input")
+        .frame(style::clear(egui::Margin { left: 24, right: 24, top: 4, bottom: 16 }))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            if tab.saving() {
+                ui.weak("Saving the folder's files (checkpoint) before sending…");
+            }
+            let card = style::theme(ui).card;
+            let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
+            style::card(ui)
+                .outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() })
+                .inner_margin(egui::Margin { left: 12, right: 10, top: 12, bottom: 8 })
+                .show(ui, |ui| {
+                    attachments(tab, ui);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut tab.input)
+                            .id(editor_id)
+                            .frame(egui::Frame::NONE)
+                            .background_color(card)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(format!("Message Pi. / for commands, @ for files, {new_line} for a new line")),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        attach_menu(tab, ui);
+                        ui.scope(|ui| {
+                            style::quiet(ui);
+                            ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
+                            if let Some(mode) = tab.mode().map(str::to_owned) {
+                                super::status_bar::mode_menu(tab, ui, &mode);
+                            }
+                            super::status_bar::model_menu(tab, ui);
+                            super::status_bar::thinking_menu(tab, ui);
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            // Fail closed: no prompt reaches Pi before Pier's approval extension has reported in.
+                            let alive = tab.t.state() != State::Crashed && tab.t.supervised();
+                            let running = tab.t.state().is_running();
+                            let hint = if running {
+                                format!("Steer: Pi reads it after the current tool calls ({send_key})")
+                            } else {
+                                format!("Send ({send_key})")
+                            };
+                            let send = send_button(ui, alive, &hint);
+                            let after = running
+                                && ui
+                                    .add_enabled(
+                                        alive,
+                                        egui::Button::new(RichText::new("Queue for after").small()).frame_when_inactive(false),
+                                    )
+                                    .on_hover_text("Pi reads it once it is done with everything else")
+                                    .clicked();
+                            if running {
+                                let t = style::theme(ui);
+                                ui.add(style::image(icons::LOADER_CIRCLE, 14.0).tint(t.dim)).on_hover_text("Pi is working");
+                            }
+                            if (send || enter) && alive {
+                                tab.submit();
+                            } else if after && alive {
+                                tab.queue_after();
+                            }
+                        });
                     });
                 });
-            });
-    });
+        });
     // Drawn after the editor panel, so it sits just above it.
     if !header.is_empty() {
-        egui::Panel::bottom("palette").show(ui, |ui| {
-            ui.weak(&header);
-            for (label, description, p) in &lines {
-                ui.horizontal(|ui| {
-                    if ui.button(label).clicked() {
+        egui::Panel::bottom("palette").frame(style::clear(egui::Margin::symmetric(24, 0))).show_separator_line(false).show(ui, |ui| {
+            let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
+            style::card(ui).outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() }).inner_margin(6).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new(&header).small().weak());
+                ui.add_space(4.0);
+                for (label, description, p) in &lines {
+                    let text = match description {
+                        Some(d) => egui::Button::new(RichText::new(label)).right_text(RichText::new(d).small().weak()),
+                        None => egui::Button::new(RichText::new(label)),
+                    };
+                    if ui.add(text.frame_when_inactive(false).truncate().min_size(egui::vec2(ui.available_width(), 28.0))).clicked() {
                         pick = Some(p.clone());
                     }
-                    if let Some(d) = description {
-                        ui.weak(d);
-                    }
-                });
-            }
+                }
+            });
         });
     }
 
@@ -169,16 +194,42 @@ fn take_images(tab: &mut Tab, ui: &egui::Ui) {
     }
 }
 
-/// The images waiting to be sent, each removable, and a button to add one from a file.
-/// Picks images to send with the next message.
-fn attach_button(tab: &mut Tab, ui: &mut egui::Ui) {
-    if ui.button("Attach…").on_hover_text("Images to send with the message").clicked() {
+/// The + menu: add images to the next message from files.
+fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui) {
+    let t = style::theme(ui);
+    let plus = egui::Button::image(style::image(icons::PLUS, 16.0).tint(t.dim).alt_text("Add to the message")).frame_when_inactive(false);
+    let mut pick = false;
+    egui::containers::menu::MenuButton::from_button(plus).ui(ui, |ui| {
+        let item = egui::Button::image_and_text(style::image(icons::PAPERCLIP, 14.0).tint(t.dim), "Attach images…");
+        if ui.add(item).on_hover_text("PNG, JPEG, GIF or WebP; you can also paste a screenshot or drop a file").clicked() {
+            pick = true;
+            ui.close();
+        }
+    });
+    if pick {
         // shortcut: blocks the window while open, like the folder picker.
         let picked = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]).pick_files();
         for path in picked.unwrap_or_default() {
             tab.attach_later(move || Image::from_file(&path));
         }
     }
+}
+
+/// The square send button: the place's main button (the accent's 38% tint) with an arrow.
+pub fn send_button(ui: &mut egui::Ui, enabled: bool, hint: &str) -> bool {
+    let t = style::theme(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let fill = if !enabled {
+        t.tint(t.accent, 0.12)
+    } else if r.hovered() {
+        t.tint(t.accent, 0.50)
+    } else {
+        t.primary
+    };
+    ui.painter().rect_filled(rect, style::radius(ui), fill);
+    style::paint_icon(ui, icons::ARROW_UP, rect, 16.0, if enabled { t.fg } else { t.dim });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
+    enabled && r.on_hover_text(hint).clicked()
 }
 
 /// The images waiting to be sent, each with a way to take it back.
@@ -190,11 +241,16 @@ fn attachments(tab: &mut Tab, ui: &mut egui::Ui) {
         let mut remove = None;
         for (i, img) in tab.images.iter().enumerate() {
             let kb = img.bytes.div_ceil(1024);
-            ui.label(RichText::new(format!("{}  {kb} KB", img.name)).weak());
-            if ui.small_button("×").on_hover_text("Remove this image").clicked() {
+            let t = style::theme(ui);
+            let chip = egui::Button::image_and_text(
+                style::image(icons::FILE, 14.0).tint(t.dim),
+                RichText::new(format!("{}  {kb} KB", img.name)).small(),
+            )
+            .right_text(style::image(icons::X, 12.0).tint(t.dim))
+            .fill(t.tint(t.fg, 0.08));
+            if ui.add(chip).on_hover_text("Remove this image").clicked() {
                 remove = Some(i);
             }
-            ui.separator();
         }
         if let Some(i) = remove {
             tab.images.remove(i);

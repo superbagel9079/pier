@@ -11,7 +11,7 @@ fn the_session_name_titles_the_tab() {
     feed(&mut tab, r#"{"type":"response","command":"get_state","success":true,"data":{"sessionName":"Parser tests"}}"#);
     assert_eq!(tab.title(), "Parser tests", "a name beats the first prompt");
     feed(&mut tab, r#"{"type":"session_info_changed","name":"A name that is far too long for a tab"}"#);
-    assert_eq!(tab.title(), "A name that is far too l…");
+    assert_eq!(tab.title(), "A name that is far too long for a tab", "whole: the tab fades it out");
     feed(&mut tab, r#"{"type":"session_info_changed"}"#);
     assert_eq!(tab.title(), "run the tests", "cleared name: back to the prompt");
     feed(&mut tab, r#"{"type":"response","command":"set_session_name","success":true}"#);

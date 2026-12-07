@@ -25,6 +25,33 @@ pub enum Look {
     Paper,
     /// Blue-black, one violet accent.
     Midnight,
+    // Editors' palettes, as pier-interface lists them; each with its own light or dark sibling.
+    Nord,
+    Catppuccin,
+    Gruvbox,
+    TokyoNight,
+    RosePine,
+    Everforest,
+    Solarized,
+    Github,
+}
+
+/// The soft light behind the window: pier-interface's gradient styles.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Gradient {
+    Off,
+    Aurora,
+    Mesh,
+    Linear,
+    Glow,
+    Dusk,
+    Horizon,
+    Halo,
+    Corners,
+    Dawn,
+    Prism,
+    Tide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -74,6 +101,19 @@ pub struct Settings {
     pub auto_deny_secs: u64,
     pub restore_points_days: u64,
     pub renderer: Renderer,
+    /// Links, file names, what is chosen: the theme's own (`None`) or this colour for every theme.
+    pub accent: Option<[u8; 3]>,
+    pub gradient: Gradient,
+    /// Percent: from a hint of colour to vivid.
+    pub gradient_intensity: u8,
+    /// The gradient's two colours; `None`: the accent's.
+    pub gradient_colors: Option<[[u8; 3]; 2]>,
+    /// A fine texture over the gradient.
+    pub grain: bool,
+    /// The gradient behind the rail, the conversations, Details and the bars too, not only the conversation.
+    pub gradient_around: bool,
+    pub ui_font: String,
+    pub code_font: String,
 }
 
 impl Default for Settings {
@@ -91,6 +131,14 @@ impl Default for Settings {
             auto_deny_secs: 60,
             restore_points_days: 30,
             renderer: Renderer::Wgpu,
+            accent: None,
+            gradient: Gradient::Aurora,
+            gradient_intensity: 21,
+            gradient_colors: None,
+            grain: false,
+            gradient_around: true,
+            ui_font: "Segoe UI".into(),
+            code_font: "Cascadia Mono".into(),
         }
     }
 }
