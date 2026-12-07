@@ -52,23 +52,22 @@ fn sample_tab(live: bool) -> Tab {
     tab
 }
 
-/// Draws the window with three tabs (the sample one active), at `size`, in the dark or light theme, into
-/// `target/ui-preview/<name>.png`.
-fn shoot(name: &str, size: egui::Vec2, dark: bool, live: bool) {
+/// Draws the window as `setup` leaves it, at `size`, in the dark or light theme, into `target/ui-preview/<name>.png`.
+fn shoot(name: &str, size: egui::Vec2, dark: bool, setup: impl FnOnce(&mut PierApp)) {
     let recent = std::env::temp_dir().join("pier-preview-recent.json");
     // Not PierApp::new: that also prunes the real checkpoints.
     let mut app = PierApp {
         ws: Workspace::new(vec![], recent),
         history: Default::default(),
         sidebar_open: false,
+        new_page: None,
         presets: Ok(vec![]),
         title: String::new(),
         awake: Default::default(),
         awake_failed: false,
         background_set: true,
     };
-    app.ws.tabs = vec![sample_tab(!live), Tab::offline("C:/work/api"), sample_tab(live)];
-    app.ws.active = 2;
+    setup(&mut app);
     let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
             super::style::apply(ui.ctx());
@@ -83,11 +82,24 @@ fn shoot(name: &str, size: egui::Vec2, dark: bool, live: bool) {
     image.save(dir.join(format!("{name}.png"))).expect("saved");
 }
 
+/// Three tabs, the sample one active.
+fn tabs(live: bool) -> impl FnOnce(&mut PierApp) {
+    move |app| {
+        app.ws.tabs = vec![sample_tab(!live), Tab::offline("C:/work/api"), sample_tab(live)];
+        app.ws.active = 2;
+    }
+}
+
 #[test]
 #[ignore = "draws previews for a person to look at: cargo test preview -- --ignored"]
 fn preview() {
-    shoot("conversation-dark", egui::vec2(1200.0, 820.0), true, true);
-    shoot("conversation-done", egui::vec2(1200.0, 820.0), true, false);
-    shoot("conversation-light", egui::vec2(1200.0, 820.0), false, true);
-    shoot("conversation-narrow", egui::vec2(640.0, 820.0), true, true);
+    shoot("conversation-dark", egui::vec2(1200.0, 820.0), true, tabs(true));
+    shoot("conversation-done", egui::vec2(1200.0, 820.0), true, tabs(false));
+    shoot("conversation-light", egui::vec2(1200.0, 820.0), false, tabs(true));
+    shoot("conversation-narrow", egui::vec2(640.0, 820.0), true, tabs(true));
+    shoot("new-first-launch", egui::vec2(1200.0, 820.0), true, |app| app.ws.recent = vec!["C:/work/blog".into()]);
+    shoot("new-with-tabs", egui::vec2(1200.0, 820.0), false, |app| {
+        tabs(true)(app);
+        app.new_page = Some(Default::default());
+    });
 }

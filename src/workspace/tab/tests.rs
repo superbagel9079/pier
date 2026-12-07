@@ -28,6 +28,19 @@ fn nothing_is_sent_before_supervision() {
 }
 
 #[test]
+fn a_first_message_waits_for_supervision_then_goes() {
+    let mut tab = Tab::offline("a");
+    tab.input = "write the notes".into();
+    tab.send_when_ready = true;
+    tab.update(Instant::now());
+    assert!(tab.send_when_ready && tab.t.entries.is_empty(), "nothing tried before Pi is supervised");
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    tab.update(Instant::now());
+    assert!(!tab.send_when_ready);
+    assert!(tab.input.is_empty(), "sent (an offline tab has no Pi, so the send itself fails)");
+}
+
+#[test]
 fn a_message_waits_for_its_checkpoint_and_restore_waits_for_the_run() {
     let root = std::env::temp_dir().join(format!("pier-ws-checkpoint-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

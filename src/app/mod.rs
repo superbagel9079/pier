@@ -6,6 +6,7 @@ mod composer;
 mod diff_view;
 mod info;
 mod markdown;
+mod new_page;
 #[cfg(test)]
 mod preview;
 mod queue_view;
@@ -86,6 +87,8 @@ pub struct PierApp {
     history: sidebar::History,
     /// Narrow window: the left column shows only when asked.
     sidebar_open: bool,
+    /// The New conversation page, shown in the middle column instead of the active tab.
+    new_page: Option<new_page::NewPage>,
     /// presets.json, read when the Presets menu opens; an error is shown, not hidden.
     presets: Result<Vec<Preset>, String>,
     /// Window title last sent, so it is only re-sent when it changes.
@@ -105,6 +108,7 @@ impl PierApp {
             ws: Workspace::new(pi_args, recent::path()),
             history: Default::default(),
             sidebar_open: false,
+            new_page: None,
             presets: Ok(vec![]),
             title: String::new(),
             awake: KeepAwake::default(),
@@ -139,33 +143,6 @@ impl PierApp {
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
-        }
-    }
-
-    /// Start screen: open a folder, or one of the recent ones.
-    fn start_screen(&mut self, ui: &mut egui::Ui) {
-        let mut pick = None;
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(24.0);
-            ui.heading("Choose the project folder");
-            ui.weak("Pi will work in this folder. Each tab keeps its own.");
-            ui.add_space(12.0);
-            if ui.button("Open folder…").clicked() {
-                pick = pick_folder();
-            }
-            if !self.ws.recent.is_empty() {
-                ui.add_space(16.0);
-                ui.strong("Recent");
-                for folder in &self.ws.recent {
-                    let name = folder_name(folder);
-                    if ui.button(name).on_hover_text(folder.display().to_string()).clicked() {
-                        pick = Some(folder.clone());
-                    }
-                }
-            }
-        });
-        if let Some(folder) = pick {
-            self.ws.open(&folder, Launch::New, waker(ui.ctx()));
         }
     }
 
@@ -255,7 +232,9 @@ impl PierApp {
         if info_shown {
             info::show(&mut self.ws, ui);
         }
-        if let Some(tab) = self.ws.active_tab() {
+        if self.new_page.is_some() || self.ws.tabs.is_empty() {
+            self.new_page(ui);
+        } else if let Some(tab) = self.ws.active_tab() {
             if status_bar::show(tab, ui, !info_shown, narrow) {
                 self.sidebar_open = !self.sidebar_open;
             }
@@ -265,8 +244,6 @@ impl PierApp {
             composer::show(tab, ui);
             approvals::show(tab, ui);
             transcript_view::show(tab, ui);
-        } else {
-            self.start_screen(ui);
         }
     }
 }

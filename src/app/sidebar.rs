@@ -35,7 +35,7 @@ impl PierApp {
     /// The column's contents, also shown in the "Conversations" menu of a narrow window.
     pub(super) fn conversations(&mut self, ui: &mut egui::Ui) {
         if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("New conversation")).clicked() {
-            self.open_here(Launch::New, ui.ctx());
+            self.new_page = Some(super::new_page::NewPage { folder: self.ws.active_folder(), ..Default::default() });
         }
         ui.horizontal(|ui| {
             if ui.button("Open folder…").clicked()
@@ -73,7 +73,7 @@ impl PierApp {
                 if matches!(tab.t.state(), State::Running | State::Blocked | State::Failed | State::Crashed) {
                     title = title.color(color); // a tab that needs a look takes its state's color
                 }
-                let button = egui::Button::selectable(i == self.ws.active, title).truncate();
+                let button = egui::Button::selectable(i == self.ws.active && self.new_page.is_none(), title).truncate();
                 let row = ui.add(button.right_text("").min_size(egui::vec2(ui.available_width(), 24.0)));
                 if row.clone().on_hover_text(state).clicked() {
                     select = Some(i);
@@ -89,6 +89,7 @@ impl PierApp {
         }
         if let Some(i) = select {
             self.ws.active = i;
+            self.new_page = None;
         }
         if let Some(i) = close {
             self.ws.close(i);
