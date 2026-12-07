@@ -125,6 +125,8 @@ pub struct Transcript {
     blocks: HashMap<u64, usize>,
     /// State to return to once the approval queue empties (an approval can arrive outside a run).
     blocked_from: Option<State>,
+    /// When the current (or last) run started, for the Working clock.
+    run_started: Option<Instant>,
 }
 
 /// Read-only view for the UI and the live tests.
@@ -134,6 +136,9 @@ impl Transcript {
     }
     pub fn state(&self) -> State {
         self.state
+    }
+    pub fn run_started(&self) -> Option<Instant> {
+        self.run_started
     }
     /// Messages Pi has accepted but not yet read.
     pub fn queued(&self) -> &[QueueItem] {
@@ -211,6 +216,112 @@ pub fn tool_summary(text: &str) -> (&str, String) {
     (name, target.unwrap_or(args).split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// One request and what Pi did for it: entries `user..end`, the user's message first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub user: usize,
+    pub end: usize,
+    /// The first step (thinking or tool), where the folded summary line goes.
+    pub first_step: Option<usize>,
+    pub summary: RunSummary,
+}
+
+/// What a run did, counted for its one-line summary.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunSummary {
+    pub thought: usize,
+    pub read: usize,
+    pub edited: usize,
+    pub wrote: usize,
+    pub ran: usize,
+    pub other: usize,
+    pub failed: usize,
+}
+
+/// Thinking and tool lines: what folds away under a run's summary. Answers, notices and errors always show.
+pub fn is_step(kind: Kind) -> bool {
+    matches!(kind, Kind::Thinking | Kind::Tool | Kind::ToolResult)
+}
+
+/// The runs of a transcript, in order. Entries before the first user message (a resumed session's notice) belong to
+/// none.
+pub fn runs(entries: &[Entry]) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if e.kind == Kind::User {
+            runs.push(Run { user: i, end: i + 1, first_step: None, summary: RunSummary::default() });
+            continue;
+        }
+        let Some(run) = runs.last_mut() else { continue };
+        run.end = i + 1;
+        if is_step(e.kind) && e.kind != Kind::ToolResult {
+            run.first_step.get_or_insert(i);
+        }
+        let s = &mut run.summary;
+        match e.kind {
+            Kind::Thinking => s.thought += 1,
+            Kind::Tool => {
+                match tool_summary(&e.text).0 {
+                    "read" => s.read += 1,
+                    "edit" => s.edited += 1,
+                    "write" => s.wrote += 1,
+                    "bash" | "powershell" => s.ran += 1,
+                    _ => s.other += 1,
+                }
+                s.failed += usize::from(e.ok == Some(false));
+            }
+            _ => {}
+        }
+    }
+    runs
+}
+
+impl RunSummary {
+    /// "Thought twice, read 2 files, ran 1 command, 1 failed"; empty when the run had no step.
+    pub fn text(&self) -> String {
+        let n = |count: usize, one: &str, many: &str| match count {
+            0 => None,
+            1 => Some(one.replace('#', "1")),
+            c => Some(many.replace('#', &c.to_string())),
+        };
+        let thought = match self.thought {
+            0 => None,
+            1 => Some("thought once".to_owned()),
+            2 => Some("thought twice".to_owned()),
+            c => Some(format!("thought {c} times")),
+        };
+        let parts: Vec<String> = [
+            thought,
+            n(self.read, "read # file", "read # files"),
+            n(self.edited, "edited #", "edited #"),
+            n(self.wrote, "wrote #", "wrote #"),
+            n(self.ran, "ran # command", "ran # commands"),
+            n(self.other, "used # tool", "used # tools"),
+            n(self.failed, "# failed", "# failed"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let text = parts.join(", ");
+        let mut chars = text.chars();
+        chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    }
+}
+
+/// A tool step in words: "Read", "Ran", "Edited"…, or the tool's own name.
+pub fn step_verb(tool: &str) -> &str {
+    match tool {
+        "read" => "Read",
+        "write" => "Wrote",
+        "edit" => "Edited",
+        "bash" | "powershell" => "Ran",
+        "grep" => "Searched",
+        "find" => "Looked for",
+        "ls" => "Listed",
+        other => other,
+    }
+}
+
 fn texts(steering: &[Queued], follow_up: &[Queued]) -> Vec<String> {
     steering.iter().chain(follow_up).map(Queued::text).collect()
 }
@@ -276,6 +387,7 @@ impl Transcript {
     pub fn apply_event_at(&mut self, ev: &Event, at: Instant) {
         if *ev == Event::AgentStart {
             self.run_failed = false;
+            self.run_started = Some(at);
             self.journal.push(Record::RunStarted);
         }
         self.state = self.state.on_event(ev, self.run_failed);

@@ -512,3 +512,27 @@ fn tool_calls_read_as_one_short_line() {
     assert_eq!(tool_summary(r#"bash {"command":"echo …"#).0, "bash", "a cut call still has its name");
     assert_eq!(tool_summary("read").1, "", "no arguments yet (still streaming)");
 }
+
+#[test]
+fn runs_group_steps_and_say_what_they_did() {
+    let tool = |text: &str, ok| Entry { ok, ..Entry::new(Kind::Tool, text) };
+    let entries = vec![
+        Entry::new(Kind::Notice, "Session resumed."),
+        Entry::new(Kind::User, "first"),
+        Entry::new(Kind::Thinking, "hmm"),
+        tool(r#"read {"path":"a.md"}"#, Some(true)),
+        Entry::new(Kind::ToolResult, "read → ok"),
+        tool(r#"read {"path":"b.md"}"#, Some(true)),
+        tool(r#"bash {"command":"x"}"#, Some(false)),
+        Entry::new(Kind::Assistant, "done"),
+        Entry::new(Kind::User, "second"),
+        Entry::new(Kind::Assistant, "just words"),
+    ];
+    let r = runs(&entries);
+    assert_eq!(r.len(), 2, "the notice before the first message belongs to no run");
+    assert_eq!((r[0].user, r[0].end, r[0].first_step), (1, 8, Some(2)));
+    assert_eq!(r[0].summary.text(), "Thought once, read 2 files, ran 1 command, 1 failed");
+    assert_eq!((r[1].first_step, r[1].summary.text()), (None, String::new()), "no step: no summary line");
+    assert_eq!(step_verb("bash"), "Ran");
+    assert_eq!(step_verb("mcp__x"), "mcp__x");
+}

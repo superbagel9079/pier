@@ -1,10 +1,15 @@
-//! Central panel: the streamed transcript. Only the entries on screen are laid out, so a long session costs no more
-//! memory or time per frame than a short one. No icons: kinds read from color and weight, sections open on a click.
+//! Central panel: the conversation. Your messages on the right; under each, Pi's steps folded into one summary line
+//! (open while it works), then its answer. Only the entries on screen are laid out, so a long session costs no more
+//! than a short one. No icons: state reads from color and weight, sections open on a click of their text.
 
 use super::diff_view;
 use eframe::egui::{self, RichText};
-use pier::session::transcript::{Entry, Kind, tool_summary};
+use pier::session::transcript::{Entry, Kind, Run, is_step, runs, step_verb, tool_summary};
 use pier::workspace::Tab;
+use std::time::Instant;
+
+/// Width of the reading column, shared with the message card.
+pub const COLUMN: f32 = 860.0;
 
 /// Height of each entry as last drawn at `width`; entries not drawn yet are estimated.
 #[derive(Clone, Default)]
@@ -13,20 +18,44 @@ struct Heights {
     rows: Vec<f32>,
 }
 
-/// A result line says nothing its call line does not (the call turns grey or red): only an edit's patch is shown.
-fn hidden(e: &Entry) -> bool {
-    e.kind == Kind::ToolResult && e.diff.is_none()
-}
-
 /// A first guess from the text length, corrected once the entry is drawn.
 fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
     let lines: usize = e.text.lines().map(|l| l.chars().count().div_ceil(chars_per_line).max(1)).sum::<usize>().max(1);
     match e.kind {
-        _ if hidden(e) => 0.0,
         Kind::Thinking | Kind::Tool | Kind::ToolResult | Kind::Checkpoint => row,
-        Kind::User => row * lines as f32 + 22.0,
+        Kind::User => row * lines as f32 + 28.0,
         _ => row * lines as f32,
     }
+}
+
+/// Where an entry stands in its run, decided once per frame for every entry.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Drawn as itself.
+    Shown,
+    /// The first step of a run: the summary line, then the step itself when the run is open.
+    Summary { run: usize, open: bool },
+    /// A step of a folded run, or a result line that says nothing more than its call.
+    Hidden,
+}
+
+fn places(ui: &egui::Ui, tab_id: u64, entries: &[Entry], runs: &[Run], live: bool) -> Vec<Place> {
+    let mut places = vec![Place::Shown; entries.len()];
+    for (r, run) in runs.iter().enumerate() {
+        // The run Pi works on stays open; a finished one folds unless it was opened.
+        let working = live && r == runs.len() - 1;
+        let open = working || ui.data(|d| d.get_temp::<bool>(run_id(tab_id, run.user))).unwrap_or(false);
+        for (i, e) in entries.iter().enumerate().take(run.end).skip(run.user + 1) {
+            places[i] = if Some(i) == run.first_step && !working {
+                Place::Summary { run: r, open }
+            } else if (is_step(e.kind) && !open) || (e.kind == Kind::ToolResult && e.diff.is_none()) {
+                Place::Hidden
+            } else {
+                Place::Shown
+            };
+        }
+    }
+    places
 }
 
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
@@ -50,27 +79,54 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
         let known = heights.rows.len();
         heights.rows.extend(entries[known..].iter().map(|e| estimate(e, row, chars_per_line)));
 
+        let live = tab.t.state().is_running();
+        let runs = runs(entries);
+        let places = places(ui, tab.id, entries, &runs, live);
+        for (h, p) in heights.rows.iter_mut().zip(&places) {
+            if *p == Place::Hidden {
+                *h = 0.0;
+            }
+        }
+
         // Per tab: its own scroll position and unfolded sections.
         egui::ScrollArea::vertical().id_salt(("transcript", tab.id)).stick_to_bottom(true).auto_shrink(false).show_viewport(
             ui,
             |ui, viewport| {
-                let mut y = 0.0;
-                let mut i = 0;
-                while i < entries.len() && y + heights.rows[i] < viewport.min.y {
-                    y += heights.rows[i];
-                    i += 1;
-                }
-                ui.add_space(y);
-                while i < entries.len() && y < viewport.max.y {
-                    if !hidden(&entries[i]) {
-                        let top = ui.cursor().top();
-                        entry(ui, (tab.id, i), &entries[i], can_restore, &mut confirming, &mut restore);
-                        heights.rows[i] = ui.cursor().top() - top;
-                    }
-                    y += heights.rows[i];
-                    i += 1;
-                }
-                ui.add_space(heights.rows[i..].iter().sum());
+                // A reading column in the middle, not a line across a wide window.
+                let pad = ((ui.available_width() - COLUMN) / 2.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width().min(COLUMN));
+                        let mut y = 0.0;
+                        let mut i = 0;
+                        while i < entries.len() && y + heights.rows[i] < viewport.min.y {
+                            y += heights.rows[i];
+                            i += 1;
+                        }
+                        ui.add_space(y);
+                        while i < entries.len() && y < viewport.max.y {
+                            if places[i] != Place::Hidden {
+                                let top = ui.cursor().top();
+                                ui.push_id((tab.id, i), |ui| {
+                                    if let Place::Summary { run, open } = places[i] {
+                                        summary_line(ui, tab.id, &runs[run], open);
+                                    }
+                                    if !matches!(places[i], Place::Summary { open: false, .. }) {
+                                        entry(ui, i, &entries[i], can_restore, &mut confirming, &mut restore);
+                                    }
+                                });
+                                heights.rows[i] = ui.cursor().top() - top;
+                            }
+                            y += heights.rows[i];
+                            i += 1;
+                        }
+                        ui.add_space(heights.rows[i..].iter().sum());
+                        if live {
+                            working(ui, tab.t.run_started());
+                        }
+                    });
+                });
             },
         );
         ui.data_mut(|d| {
@@ -86,6 +142,33 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
             tab.restore(&id);
         }
     });
+}
+
+/// "Working · 0:42" under a live run; repaints once a second for the clock.
+fn working(ui: &mut egui::Ui, since: Option<Instant>) {
+    let secs = since.map_or(0, |t| t.elapsed().as_secs());
+    ui.add_space(4.0);
+    ui.label(RichText::new(format!("Working · {}:{:02}", secs / 60, secs % 60)).weak());
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+}
+
+/// Where a run's open or folded state is kept: the same wherever it is read from.
+fn run_id(tab_id: u64, user: usize) -> egui::Id {
+    egui::Id::NULL.with(("run_open", tab_id, user))
+}
+
+/// The folded run: what Pi did, in one line; a click opens or closes its steps.
+fn summary_line(ui: &mut egui::Ui, tab_id: u64, run: &Run, open: bool) {
+    let text = run.summary.text();
+    let color = if run.summary.failed > 0 { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+    let clicked = ui
+        .add(egui::Label::new(RichText::new(text).color(color)).sense(egui::Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if open { "Hide the steps" } else { "Show the steps" })
+        .clicked();
+    if clicked {
+        ui.data_mut(|d| d.insert_temp(run_id(tab_id, run.user), !open));
+    }
 }
 
 /// A section that opens and closes when its header text is clicked; the open state lives in egui's memory.
@@ -105,89 +188,86 @@ fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, bo
     }
 }
 
-fn entry(
-    ui: &mut egui::Ui,
-    key: (u64, usize),
-    e: &Entry,
-    can_restore: bool,
-    confirming: &mut Option<String>,
-    restore: &mut Option<String>,
-) {
-    // Many entries share a title ("Thinking"); the tab and index keep their ids apart.
-    ui.push_id(key, |ui| {
-        let v = ui.visuals().clone();
-        match e.kind {
-            Kind::User => {
-                ui.add_space(6.0);
-                egui::Frame::new().fill(v.faint_bg_color).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(&e.text);
+fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, can_restore: bool, confirming: &mut Option<String>, restore: &mut Option<String>) {
+    let v = ui.visuals().clone();
+    match e.kind {
+        Kind::User => {
+            ui.add_space(14.0);
+            // Your words on the right, in a tinted bubble no wider than most of the column.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                let max = ui.available_width() * 0.78;
+                egui::Frame::new().fill(v.faint_bg_color).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_max_width(max);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(&e.text));
                 });
-                ui.add_space(2.0);
-            }
-            Kind::Assistant => {
-                super::markdown::show(ui, &e.text);
-            }
-            Kind::Thinking => {
-                let first = e.text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
-                let header = RichText::new(format!("Thinking  {}", first.trim())).weak().italics();
-                fold(ui, ui.make_persistent_id((key, "thinking")), header, |ui| {
-                    ui.label(RichText::new(&e.text).weak());
+            });
+            ui.add_space(4.0);
+        }
+        Kind::Assistant => {
+            ui.add_space(2.0);
+            super::markdown::show(ui, &e.text);
+        }
+        Kind::Thinking => {
+            fold(ui, ui.make_persistent_id((i, "thinking")), RichText::new("Thinking").weak(), |ui| {
+                ui.label(RichText::new(&e.text).weak());
+            });
+        }
+        Kind::Tool => {
+            let (name, target) = tool_summary(&e.text);
+            // Running: normal text; done: grey; failed or denied: red.
+            let (color, state) = match e.ok {
+                None => (v.text_color(), "running"),
+                Some(true) => (v.weak_text_color(), "done"),
+                Some(false) => (v.error_fg_color, "failed or denied"),
+            };
+            let mut header = egui::text::LayoutJob::default();
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let mono = egui::TextStyle::Monospace.resolve(ui.style());
+            header.append(step_verb(name), 0.0, egui::TextFormat::simple(body, color));
+            header.append(&target, 6.0, egui::TextFormat::simple(mono, color));
+            ui.scope(|ui| {
+                fold(ui, ui.make_persistent_id((i, "tool")), header, |ui| {
+                    let args = e.text.split_once(' ').map_or("", |(_, a)| a);
+                    ui.label(RichText::new(args).monospace().weak());
                 });
-            }
-            Kind::Tool => {
-                let (name, target) = tool_summary(&e.text);
-                // Running: normal text; done: grey; failed or denied: red.
-                let (color, state) = match e.ok {
-                    None => (v.text_color(), "running"),
-                    Some(true) => (v.weak_text_color(), "done"),
-                    Some(false) => (v.error_fg_color, "failed or denied"),
-                };
-                let header = RichText::new(format!("{name}  {target}")).monospace().color(color);
-                ui.scope(|ui| {
-                    fold(ui, ui.make_persistent_id((key, "tool")), header, |ui| {
-                        let args = e.text.split_once(' ').map_or("", |(_, a)| a);
-                        ui.label(RichText::new(args).monospace().weak());
-                    });
-                })
-                .response
-                .on_hover_text(state);
-            }
-            Kind::ToolResult => {
-                if let Some(diff) = &e.diff {
-                    let (added, removed) = e.diff_counts;
-                    let header = RichText::new(format!("Changes  +{added} −{removed}")).weak();
-                    fold(ui, ui.make_persistent_id((key, "diff")), header, |ui| diff_view::show(ui, ("entry_diff", key.1), diff, 400.0));
-                }
-            }
-            Kind::Notice => {
-                ui.label(RichText::new(&e.text).small().weak());
-            }
-            Kind::Error => {
-                ui.colored_label(v.error_fg_color, &e.text);
-            }
-            Kind::Checkpoint => {
-                let Some(id) = &e.checkpoint else { return };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&e.text).small().weak());
-                    let button = ui.add_enabled(can_restore, egui::Button::new(RichText::new("Restore files…").small()).frame(false));
-                    if button.on_disabled_hover_text("Available once the run has ended").clicked() {
-                        *confirming = Some(id.clone());
-                    }
-                });
-                if confirming.as_ref() == Some(id) {
-                    ui.horizontal(|ui| {
-                        ui.label("Put the folder's files back as they were here? Files created since are deleted. You can undo.");
-                        if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
-                            *restore = Some(id.clone());
-                            *confirming = None;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            *confirming = None;
-                        }
-                    });
-                }
+            })
+            .response
+            .on_hover_text(state);
+        }
+        Kind::ToolResult => {
+            if let Some(diff) = &e.diff {
+                let (added, removed) = e.diff_counts;
+                let header = RichText::new(format!("Changes  +{added} −{removed}")).weak();
+                fold(ui, ui.make_persistent_id((i, "diff")), header, |ui| diff_view::show(ui, ("entry_diff", i), diff, 400.0));
             }
         }
-    });
+        Kind::Notice => {
+            ui.label(RichText::new(&e.text).small().weak());
+        }
+        Kind::Error => {
+            ui.colored_label(v.error_fg_color, &e.text);
+        }
+        Kind::Checkpoint => {
+            let Some(id) = &e.checkpoint else { return };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&e.text).small().weak());
+                let button = ui.add_enabled(can_restore, egui::Button::new(RichText::new("Restore files…").small()).frame(false));
+                if button.on_disabled_hover_text("Available once the run has ended").clicked() {
+                    *confirming = Some(id.clone());
+                }
+            });
+            if confirming.as_ref() == Some(id) {
+                ui.horizontal(|ui| {
+                    ui.label("Put the folder's files back as they were here? Files created since are deleted. You can undo.");
+                    if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
+                        *restore = Some(id.clone());
+                        *confirming = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        *confirming = None;
+                    }
+                });
+            }
+        }
+    }
 }

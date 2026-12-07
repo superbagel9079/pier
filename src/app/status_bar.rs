@@ -40,10 +40,8 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
                 tab.stop();
             }
 
-            ui.separator();
-            if let Some(mode) = tab.mode().map(str::to_owned) {
-                mode_menu(tab, ui, &mode);
-            } else if tab.t.state() != State::Crashed {
+            if tab.mode().is_none() && tab.t.state() != State::Crashed {
+                ui.separator();
                 ui.label(RichText::new("Not supervised: sending blocked").color(ui.visuals().error_fg_color))
                     .on_hover_text("Pier's approval extension has not reported in yet.");
             }
@@ -55,8 +53,6 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
 
             ui.separator();
             name_menu(tab, ui);
-            model_menu(tab, ui);
-            thinking_menu(tab, ui);
             fork_menu(tab, ui);
             usage(tab, ui);
         });
@@ -65,7 +61,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
 }
 
 /// The permission mode Pier's extension reports, and the menu to switch it (applied at once, even during a run).
-fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
+pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
     let color = if current == MODES[0].1 { ok_green(ui.visuals()) } else { ui.visuals().warn_fg_color };
     let mut pick = None;
     ui.menu_button(RichText::new(current).color(color), |ui| {
@@ -153,7 +149,7 @@ fn name_menu(tab: &mut Tab, ui: &mut egui::Ui) {
 }
 
 /// Current model; the menu lists Pi's models (asked when it opens) with a search box, since providers can have hundreds.
-fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
+pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     let current = tab.t.model().map(|m| m.name.clone().unwrap_or_else(|| m.id.clone())).unwrap_or_else(|| "?".into());
     // Default menus close on any click inside, which would make the search box unusable.
     let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
@@ -193,7 +189,7 @@ fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
 }
 
 /// Thinking level, limited to what the current model accepts; hidden for models without reasoning.
-fn thinking_menu(tab: &mut Tab, ui: &mut egui::Ui) {
+pub(super) fn thinking_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     if tab.t.thinking_levels().len() < 2 {
         return;
     }

@@ -1,4 +1,5 @@
-//! Bottom editor: send a prompt, or steer while a run is going. Typing `/` opens a palette of Pi's commands, `@` one
+//! The message card at the bottom: send a prompt (Enter), or steer while a run is going; the model, thinking level and
+//! permission mode sit in the card. Typing `/` opens a palette of Pi's commands, `@` one
 //! of the project's files. Images come by pasting (Ctrl+V), dropping a file on the window, or Attach image….
 
 use eframe::egui::{self, RichText};
@@ -53,37 +54,59 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
         pick = Some(first.clone());
     }
 
-    egui::Panel::bottom("input").show(ui, |ui| {
+    // Enter sends, Shift+Enter starts a new line: taken before the editor would insert the line break.
+    let enter = ui.memory(|m| m.has_focus(editor_id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
+    egui::Panel::bottom("input").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(12)).show(ui, |ui| {
         if tab.saving() {
             ui.weak("Saving the folder's files (checkpoint) before sending…");
         }
-        attachments(tab, ui);
-        ui.horizontal(|ui| {
-            // Fail closed: no prompt reaches Pi before Pier's approval extension has reported in.
-            let alive = tab.t.state() != State::Crashed && tab.t.supervised();
-            let label = if tab.t.state().is_running() { "Steer" } else { "Send" };
-            let send =
-                ui.add_enabled(alive, egui::Button::new(label)).on_hover_text("Steer: Pi reads it after the current tool calls").clicked();
-            let after = tab.t.state().is_running()
-                && ui
-                    .add_enabled(alive, egui::Button::new("Queue for after"))
-                    .on_hover_text("Pi reads it once it is done with everything else")
-                    .clicked();
-            let edit = ui.add_sized(
-                [ui.available_width(), 60.0],
-                egui::TextEdit::multiline(&mut tab.input)
-                    .id(editor_id)
-                    .hint_text("Message to Pi (Ctrl+Enter to send, / for commands, @ for files, Ctrl+V or drop for images)"),
-            );
-            let ctrl_enter = edit.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
-            if (send || ctrl_enter) && alive {
-                tab.submit();
-            } else if after && alive {
-                tab.queue_after();
-            }
-        });
+        let card = ui.visuals().faint_bg_color;
+        let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
+        egui::Frame::new()
+            .outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() })
+            .fill(card)
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                attachments(tab, ui);
+                ui.add(
+                    egui::TextEdit::multiline(&mut tab.input)
+                        .id(editor_id)
+                        .frame(egui::Frame::NONE)
+                        .background_color(card)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Message Pi. / for commands, @ for files, Shift+Enter for a new line"),
+                );
+                ui.horizontal(|ui| {
+                    if let Some(mode) = tab.mode().map(str::to_owned) {
+                        super::status_bar::mode_menu(tab, ui, &mode);
+                    }
+                    super::status_bar::model_menu(tab, ui);
+                    super::status_bar::thinking_menu(tab, ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Fail closed: no prompt reaches Pi before Pier's approval extension has reported in.
+                        let alive = tab.t.state() != State::Crashed && tab.t.supervised();
+                        let running = tab.t.state().is_running();
+                        let main = ui.visuals().widgets.active.weak_bg_fill;
+                        let label = if running { "Steer" } else { "Send" };
+                        let hint = if running { "Pi reads it after the current tool calls (Enter)" } else { "Enter" };
+                        let send = ui.add_enabled(alive, egui::Button::new(label).fill(main)).on_hover_text(hint).clicked();
+                        let after = running
+                            && ui
+                                .add_enabled(alive, egui::Button::new("Queue for after"))
+                                .on_hover_text("Pi reads it once it is done with everything else")
+                                .clicked();
+                        if (send || enter) && alive {
+                            tab.submit();
+                        } else if after && alive {
+                            tab.queue_after();
+                        }
+                    });
+                });
+            });
     });
-
     // Drawn after the editor panel, so it sits just above it.
     if !header.is_empty() {
         egui::Panel::bottom("palette").show(ui, |ui| {

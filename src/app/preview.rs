@@ -9,7 +9,7 @@ use pier::workspace::Tab;
 
 /// A conversation with every kind of entry: a question, thinking, tool calls (done, failed, running), a Markdown
 /// answer with an edit's patch, a notice, a pending approval.
-fn sample_tab() -> Tab {
+fn sample_tab(live: bool) -> Tab {
     let mut tab = Tab::offline("C:/work/blog");
     let feed = |tab: &mut Tab, line: &str| {
         let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
@@ -41,14 +41,20 @@ fn sample_tab() -> Tab {
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":5,"toolCall":{"id":"c4","name":"bash","arguments":{"command":"cargo test"}}}}"#,
         r#"{"type":"extension_ui_request","id":"a1","method":"confirm","title":"Allow bash?","message":"{\"pier\":1,\"tool\":\"bash\",\"detail\":\"cargo test\",\"outside\":[],\"outsideGuessed\":true,\"diff\":null,\"risks\":[],\"allowAs\":\"cargo test\"}","timeout":60000}"#,
     ] {
+        // A finished run: Pi settled, nothing waits for an approval.
+        if !live && line.contains("a1") {
+            feed(&mut tab, r#"{"type":"tool_execution_end","toolCallId":"c4","toolName":"bash","isError":false}"#);
+            feed(&mut tab, r#"{"type":"agent_settled"}"#);
+            continue;
+        }
         feed(&mut tab, line);
     }
     tab
 }
 
 /// Draws one tab the way the window does, at `size`, in the dark or light theme, into `target/ui-preview/<name>.png`.
-fn shoot(name: &str, size: egui::Vec2, dark: bool) {
-    let mut tab = sample_tab();
+fn shoot(name: &str, size: egui::Vec2, dark: bool, live: bool) {
+    let mut tab = sample_tab(live);
     let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
             super::style::apply(ui.ctx());
@@ -70,7 +76,8 @@ fn shoot(name: &str, size: egui::Vec2, dark: bool) {
 #[test]
 #[ignore = "draws previews for a person to look at: cargo test preview -- --ignored"]
 fn preview() {
-    shoot("conversation-dark", egui::vec2(1200.0, 820.0), true);
-    shoot("conversation-light", egui::vec2(1200.0, 820.0), false);
-    shoot("conversation-narrow", egui::vec2(640.0, 820.0), true);
+    shoot("conversation-dark", egui::vec2(1200.0, 820.0), true, true);
+    shoot("conversation-done", egui::vec2(1200.0, 820.0), true, false);
+    shoot("conversation-light", egui::vec2(1200.0, 820.0), false, true);
+    shoot("conversation-narrow", egui::vec2(640.0, 820.0), true, true);
 }
