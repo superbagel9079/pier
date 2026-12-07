@@ -75,6 +75,34 @@ impl Tab {
         }
     }
 
+    /// "Edit" on the `nth` sent message with text `text` (0 for its first occurrence): asks Pi for the messages
+    /// afresh, then forks from just before that one (`restore`: with the files as they were then). See `edit_ready`.
+    pub fn edit_message(&mut self, text: &str, nth: usize, restore: bool) {
+        if self.busy() {
+            self.t.error("Not forked: wait until the run ends.");
+            return;
+        }
+        self.t.fork_messages.clear();
+        self.refresh_fork_messages();
+        self.edit_pending = Some((text.trim().to_owned(), nth, restore));
+    }
+
+    /// Runs the pending Edit once Pi's list has come back.
+    // shortcut: a session with no message to fork from leaves the Edit pending (harmless; the next Edit replaces it).
+    pub(super) fn edit_ready(&mut self) {
+        if self.t.fork_messages.is_empty() {
+            return;
+        }
+        let Some((text, nth, restore)) = self.edit_pending.take() else { return };
+        let found = self.t.fork_messages.iter().filter(|m| m.text.trim() == text).nth(nth).map(|m| m.entry_id.clone());
+        let Some(entry_id) = found else {
+            self.t.error("Not forked: Pi no longer has that message.");
+            return;
+        };
+        let checkpoint = if restore { self.checkpoints_by_message().get(text.as_str()).map(|c| c.to_string()) } else { None };
+        self.fork(&entry_id, checkpoint);
+    }
+
     /// Restores the files to checkpoint `id`, checkpointing the current files first so the restore can be undone.
     pub fn restore(&mut self, id: &str) {
         if !self.can_restore() {

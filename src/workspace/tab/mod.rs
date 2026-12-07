@@ -79,6 +79,8 @@ pub struct Tab {
     pub queued_images: bool,
     /// Send the editor text as soon as Pier's approval extension reports in (a message typed before Pi was up).
     pub send_when_ready: bool,
+    /// An Edit waiting for Pi's list of messages: text, occurrence, restore the files.
+    edit_pending: Option<(String, usize, bool)>,
     /// Images being prepared on their own thread, and where they arrive.
     preparing_images: usize,
     image_tx: Sender<Result<Image, String>>,
@@ -148,6 +150,7 @@ impl Tab {
             files_asked: false,
             queued_images: false,
             send_when_ready: false,
+            edit_pending: None,
             preparing_images: 0,
             image_tx: image_channel.0.clone(),
             image_rx: image_channel.1,
@@ -185,6 +188,9 @@ impl Tab {
             while let Ok(msg) = p.rx.try_recv() {
                 self.t.apply(msg);
             }
+        }
+        if self.edit_pending.is_some() {
+            self.edit_ready();
         }
         if self.send_when_ready && self.mode().is_some() {
             self.send_when_ready = false;
@@ -459,6 +465,7 @@ impl Tab {
             files_asked: false,
             queued_images: false,
             send_when_ready: false,
+            edit_pending: None,
             preparing_images: 0,
             image_tx: image_channel.0.clone(),
             image_rx: image_channel.1,

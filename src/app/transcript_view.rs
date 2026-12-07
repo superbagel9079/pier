@@ -67,9 +67,16 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
         let confirm_id = confirm_id(tab.id);
-        let mut confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
-        let mut restore = None;
-        let can_restore = tab.can_restore();
+        let checkpoints = tab.checkpoints_by_message();
+        let mut answer = None;
+        let mut act = Actions {
+            can_restore: tab.can_restore(),
+            can_edit: !tab.busy(),
+            checkpoints: &checkpoints,
+            confirming: ui.data(|d| d.get_temp(confirm_id)),
+            restore: None,
+            edit: None,
+        };
 
         let heights_id = ui.make_persistent_id(("transcript_heights", tab.id));
         let mut heights: Heights = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Heights>(heights_id)));
@@ -118,7 +125,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
                                         summary_line(ui, tab.id, &runs[run], open);
                                     }
                                     if !matches!(places[i], Place::Summary { open: false, .. }) {
-                                        entry(ui, i, &entries[i], can_restore, &mut confirming, &mut restore);
+                                        entry(ui, i, &entries[i], &mut act);
                                     }
                                 });
                                 heights.rows[i] = ui.cursor().top() - top;
@@ -130,21 +137,36 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
                         if live {
                             working(ui, tab.t.run_started());
                         }
+                        answer = super::approvals::card(tab, ui);
                     });
                 });
             },
         );
         ui.data_mut(|d| {
             d.insert_temp(heights_id, heights);
-            match &confirming {
+            match &act.confirming {
                 Some(c) => {
                     d.insert_temp(confirm_id, c.clone());
                 }
                 None => d.remove::<String>(confirm_id),
             }
         });
+        let restore = act.restore;
+        // The message text and which occurrence of it: what Pi's list is matched by.
+        let edit = act.edit.map(|(i, with_files)| {
+            let text = entries[i].text.trim().to_owned();
+            let nth = entries[..i].iter().filter(|e| e.kind == Kind::User && e.text.trim() == text).count();
+            (text, nth, with_files)
+        });
+        drop(checkpoints);
         if let Some(id) = restore {
             tab.restore(&id);
+        }
+        if let Some(a) = answer {
+            super::approvals::apply(tab, a);
+        }
+        if let Some((text, nth, with_files)) = edit {
+            tab.edit_message(&text, nth, with_files);
         }
     });
 }
@@ -193,7 +215,21 @@ fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, bo
     }
 }
 
-fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, can_restore: bool, confirming: &mut Option<String>, restore: &mut Option<String>) {
+/// What the entries can do, and what the user asked for this frame.
+struct Actions<'a> {
+    can_restore: bool,
+    can_edit: bool,
+    /// Message text to the checkpoint taken before it.
+    checkpoints: &'a std::collections::HashMap<&'a str, &'a str>,
+    /// The checkpoint whose Restore was clicked, waiting for the user to confirm.
+    confirming: Option<String>,
+    restore: Option<String>,
+    /// Edit on entry i, with the files put back or not.
+    edit: Option<(usize, bool)>,
+}
+
+fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
+    let can_restore = act.can_restore;
     let v = ui.visuals().clone();
     match e.kind {
         Kind::User => {
@@ -201,12 +237,29 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, can_restore: bool, confirming: 
             // Your words on the right, in a tinted bubble no wider than most of the column.
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 let max = ui.available_width() * 0.78;
-                egui::Frame::new().fill(v.faint_bg_color).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                let bubble = egui::Frame::new().fill(v.faint_bg_color).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_max_width(max);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(&e.text));
                 });
+                // Under the bubble, shown while the pointer is over it; the row's space is always kept, so nothing
+                // moves when it appears.
+                let shown = act.can_edit && ui.rect_contains_pointer(bubble.response.rect.expand2(egui::vec2(0.0, 22.0)));
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let link = |text: &str| egui::Button::new(RichText::new(text).small().weak()).frame(false);
+                        let hint = "A new conversation goes on from just before this message, with its text back in the editor. This one stays in History.";
+                        if ui.add_visible(shown, link("Edit")).on_hover_text(hint).clicked() {
+                            act.edit = Some((i, false));
+                        }
+                        let restorable = act.can_restore && act.checkpoints.contains_key(e.text.trim());
+                        if restorable
+                            && ui.add_visible(shown, link("Edit with files as they were")).on_hover_text(hint).clicked()
+                        {
+                            act.edit = Some((i, true));
+                        }
+                    });
+                });
             });
-            ui.add_space(4.0);
         }
         Kind::Assistant => {
             ui.add_space(2.0);
@@ -258,18 +311,18 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, can_restore: bool, confirming: 
                 ui.label(RichText::new(&e.text).small().weak());
                 let button = ui.add_enabled(can_restore, egui::Button::new(RichText::new("Restore files…").small()).frame(false));
                 if button.on_disabled_hover_text("Available once the run has ended").clicked() {
-                    *confirming = Some(id.clone());
+                    act.confirming = Some(id.clone());
                 }
             });
-            if confirming.as_ref() == Some(id) {
+            if act.confirming.as_ref() == Some(id) {
                 ui.horizontal(|ui| {
                     ui.label("Put the folder's files back as they were here? Files created since are deleted. You can undo.");
                     if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
-                        *restore = Some(id.clone());
-                        *confirming = None;
+                        act.restore = Some(id.clone());
+                        act.confirming = None;
                     }
                     if ui.button("Cancel").clicked() {
-                        *confirming = None;
+                        act.confirming = None;
                     }
                 });
             }

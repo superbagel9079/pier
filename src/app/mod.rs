@@ -242,7 +242,6 @@ impl PierApp {
             queue_view::show(tab, ui);
             status_bar::footer(tab, ui);
             composer::show(tab, ui);
-            approvals::show(tab, ui);
             transcript_view::show(tab, ui);
         }
     }

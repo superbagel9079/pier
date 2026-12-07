@@ -1,4 +1,4 @@
-//! Approval panel above the editor: the oldest pending tool call, Allow / Deny, countdown.
+//! The oldest pending tool call as a card at the end of the conversation: Allow / Deny, countdown.
 
 use super::diff_view;
 use eframe::egui;
@@ -6,20 +6,23 @@ use pier::session::transcript::ARM_DELAY;
 use pier::workspace::Tab;
 use std::time::Instant;
 
-enum Answer {
+pub enum Answer {
     Allow,
     AllowAlways,
     Deny,
 }
 
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
-    let Some(a) = tab.t.approvals().front() else { return };
+/// Draws the card; returns the approval's id and the user's answer.
+pub fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
+    let a = tab.t.approvals().front()?;
     let waiting = tab.t.approvals().len() - 1;
     // Disabled for a moment after a new approval appears, so a click meant for the previous one cannot land here.
     let armed = tab.t.can_answer(Instant::now());
     let mut answer = None;
-    egui::Panel::bottom("approval").show(ui, |ui| {
-        ui.add_space(4.0);
+    let t = super::style::Theme::of(ui.visuals().dark_mode);
+    ui.add_space(10.0);
+    egui::Frame::new().fill(t.tint(t.yellow, 0.10)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.strong(&a.title);
         for why in &a.risks {
             ui.colored_label(ui.visuals().error_fg_color, format!("Risky: {why}"));
@@ -68,10 +71,11 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
                 ui.weak(format!("· {waiting} more waiting"));
             }
         });
-        ui.add_space(4.0);
     });
-    let Some(answer) = answer else { return };
-    let id = a.id.clone();
+    answer.map(|answer| (a.id.clone(), answer))
+}
+
+pub fn apply(tab: &mut Tab, (id, answer): (String, Answer)) {
     match answer {
         Answer::Allow => tab.approve(&id, true),
         Answer::AllowAlways => tab.approve_always(&id),

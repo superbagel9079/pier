@@ -28,6 +28,26 @@ fn nothing_is_sent_before_supervision() {
 }
 
 #[test]
+fn edit_waits_for_pi_list_and_picks_the_right_occurrence() {
+    use crate::pi::process::parse_line;
+    let mut tab = Tab::offline("a");
+    let list = r#"{"type":"response","command":"get_fork_messages","success":true,"data":{"messages":[{"entryId":"e1","text":"one"},{"entryId":"e2","text":"two"},{"entryId":"e3","text":"one"}]}}"#;
+    tab.t.fork_messages = vec![]; // stale list dropped by edit_message anyway
+    tab.edit_message("one ", 1, false);
+    tab.update(Instant::now());
+    assert!(tab.edit_pending.is_some(), "waits for Pi's answer");
+    tab.t.apply_event(&parse_line(list.as_bytes()).unwrap().unwrap());
+    tab.update(Instant::now());
+    assert!(tab.edit_pending.is_none());
+    assert!(!tab.t.entries.iter().any(|e| e.text.contains("no longer")), "the second \"one\" (e3) exists");
+
+    tab.edit_message("one", 2, false);
+    tab.t.apply_event(&parse_line(list.as_bytes()).unwrap().unwrap());
+    tab.update(Instant::now());
+    assert!(tab.t.entries.iter().any(|e| e.text.contains("no longer")), "there is no third \"one\"");
+}
+
+#[test]
 fn a_first_message_waits_for_supervision_then_goes() {
     let mut tab = Tab::offline("a");
     tab.input = "write the notes".into();
