@@ -64,12 +64,10 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
         if tab.saving() {
             ui.weak("Saving the folder's files (checkpoint) before sending…");
         }
-        let card = ui.visuals().faint_bg_color;
+        let card = super::style::Theme::of(ui.visuals().dark_mode).card;
         let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
-        egui::Frame::new()
+        super::style::card(ui)
             .outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() })
-            .fill(card)
-            .corner_radius(10.0)
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 attachments(tab, ui);
@@ -83,6 +81,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                         .hint_text(format!("Message Pi. / for commands, @ for files, {new_line} for a new line")),
                 );
                 ui.horizontal(|ui| {
+                    attach_button(tab, ui);
                     if let Some(mode) = tab.mode().map(str::to_owned) {
                         super::status_bar::mode_menu(tab, ui, &mode);
                     }
@@ -92,11 +91,10 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                         // Fail closed: no prompt reaches Pi before Pier's approval extension has reported in.
                         let alive = tab.t.state() != State::Crashed && tab.t.supervised();
                         let running = tab.t.state().is_running();
-                        let main = ui.visuals().widgets.active.weak_bg_fill;
                         let label = if running { "Steer" } else { "Send" };
                         let hint =
                             if running { format!("Pi reads it after the current tool calls ({send_key})") } else { send_key.to_owned() };
-                        let send = ui.add_enabled(alive, egui::Button::new(label).fill(main)).on_hover_text(hint).clicked();
+                        let send = ui.add_enabled(alive, super::style::primary(ui, label)).on_hover_text(hint).clicked();
                         let after = running
                             && ui
                                 .add_enabled(alive, egui::Button::new("Queue for after"))
@@ -172,7 +170,22 @@ fn take_images(tab: &mut Tab, ui: &egui::Ui) {
 }
 
 /// The images waiting to be sent, each removable, and a button to add one from a file.
+/// Picks images to send with the next message.
+fn attach_button(tab: &mut Tab, ui: &mut egui::Ui) {
+    if ui.button("Attach…").on_hover_text("Images to send with the message").clicked() {
+        // shortcut: blocks the window while open, like the folder picker.
+        let picked = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]).pick_files();
+        for path in picked.unwrap_or_default() {
+            tab.attach_later(move || Image::from_file(&path));
+        }
+    }
+}
+
+/// The images waiting to be sent, each with a way to take it back.
 fn attachments(tab: &mut Tab, ui: &mut egui::Ui) {
+    if tab.images.is_empty() && tab.preparing_images() == 0 {
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         let mut remove = None;
         for (i, img) in tab.images.iter().enumerate() {
@@ -185,13 +198,6 @@ fn attachments(tab: &mut Tab, ui: &mut egui::Ui) {
         }
         if let Some(i) = remove {
             tab.images.remove(i);
-        }
-        if ui.small_button("Attach image…").clicked() {
-            // shortcut: blocks the window while open, like the folder picker.
-            let picked = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]).pick_files();
-            for path in picked.unwrap_or_default() {
-                tab.attach_later(move || Image::from_file(&path));
-            }
         }
         if tab.preparing_images() > 0 {
             ui.weak("Preparing image…");

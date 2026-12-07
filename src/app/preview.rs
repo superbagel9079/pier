@@ -71,9 +71,10 @@ fn shoot(name: &str, size: egui::Vec2, dark: bool, setup: impl FnOnce(&mut PierA
         settings_open: false,
     };
     setup(&mut app);
+    let settings = app.settings.clone();
     let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
-            super::style::apply(ui.ctx(), &Default::default());
+            super::style::apply(ui.ctx(), &settings);
         }
         ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
         app.draw(ui);
@@ -90,6 +91,26 @@ fn tabs(live: bool) -> impl FnOnce(&mut PierApp) {
     move |app| {
         app.ws.tabs = vec![sample_tab(!live), Tab::offline("C:/work/api"), sample_tab(live)];
         app.ws.active = 2;
+    }
+}
+
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test preview -- --ignored"]
+fn looks() {
+    use pier::settings::{Corners, Look};
+    for (look, name, corners) in [
+        (Look::Pier, "pier", Corners::Square),
+        (Look::Graphite, "graphite", Corners::Slight),
+        (Look::Paper, "paper", Corners::Round),
+        (Look::Midnight, "midnight", Corners::Round),
+    ] {
+        for (dark, theme) in [(true, "dark"), (false, "light")] {
+            shoot(&format!("look-{name}-{theme}"), egui::vec2(1280.0, 800.0), dark, |app| {
+                tabs(false)(app);
+                app.settings.look = look;
+                app.settings.corners = corners;
+            });
+        }
     }
 }
 

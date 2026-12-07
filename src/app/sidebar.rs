@@ -34,7 +34,7 @@ impl PierApp {
 
     /// The column's contents, also shown in the "Conversations" menu of a narrow window.
     pub(super) fn conversations(&mut self, ui: &mut egui::Ui) {
-        if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("New conversation")).clicked() {
+        if ui.add(egui::Button::new("New conversation").right_text("").min_size(egui::vec2(ui.available_width(), 28.0))).clicked() {
             self.settings_open = false;
             self.new_page = Some(super::new_page::NewPage { folder: self.ws.active_folder(), ..Default::default() });
         }

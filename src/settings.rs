@@ -13,6 +13,20 @@ pub enum Theme {
     Light,
 }
 
+/// Pier's style: colors, how buttons and cards are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Look {
+    /// pier-interface's own: Pier dark / Pier light, tints instead of frames, the text colour as accent.
+    Pier,
+    /// Neutral greys, flat buttons, hairline borders.
+    Graphite,
+    /// Warm paper and ink, soft cards.
+    Paper,
+    /// Blue-black, one violet accent.
+    Midnight,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Corners {
@@ -25,8 +39,8 @@ impl Corners {
     pub fn radius(self) -> u8 {
         match self {
             Corners::Square => 0,
-            Corners::Slight => 3,
-            Corners::Round => 6,
+            Corners::Slight => 4,
+            Corners::Round => 8,
         }
     }
 }
@@ -43,6 +57,7 @@ pub enum Renderer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    pub look: Look,
     pub theme: Theme,
     /// Percent of the normal size.
     pub text_size: u16,
@@ -64,9 +79,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            look: Look::Pier,
             theme: Theme::System,
             text_size: 100,
-            corners: Corners::Round,
+            corners: Corners::Square,
             fold_runs: true,
             send_with_ctrl_enter: false,
             flash_when_done: true,

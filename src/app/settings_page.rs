@@ -3,7 +3,7 @@
 
 use super::{PierApp, open_in_editor, style};
 use eframe::egui::{self, RichText};
-use pier::settings::{self, AUTO_DENY, Corners, RESTORE_DAYS, Renderer, TEXT_SIZES, Theme};
+use pier::settings::{self, AUTO_DENY, Corners, Look, RESTORE_DAYS, Renderer, TEXT_SIZES, Theme};
 
 const WIDTH: f32 = 680.0;
 
@@ -49,6 +49,14 @@ impl PierApp {
     fn rows(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
         section(ui, "General", |ui| {
+            row(ui, "Style", "Colors, and how buttons and cards are drawn.", |ui| {
+                choice(
+                    ui,
+                    &mut s.look,
+                    &[(Look::Pier, "Pier"), (Look::Graphite, "Graphite"), (Look::Paper, "Paper"), (Look::Midnight, "Midnight")],
+                );
+            });
+            line(ui);
             row(ui, "Theme", "Follow Windows, or always dark or light.", |ui| {
                 choice(ui, &mut s.theme, &[(Theme::System, "System"), (Theme::Dark, "Dark"), (Theme::Light, "Light")]);
             });
@@ -133,7 +141,7 @@ fn section(ui: &mut egui::Ui, title: &str, rows: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(20.0);
     ui.label(RichText::new(title).small().weak());
     ui.add_space(2.0);
-    egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+    style::card(ui).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         rows(ui);
     });
@@ -159,11 +167,7 @@ fn row(ui: &mut egui::Ui, title: &str, help: &str, control: impl FnOnce(&mut egu
 /// A setting that is on or off: a checkbox named after the row, so screen readers say what it is.
 fn switch(ui: &mut egui::Ui, title: &str, help: &str, value: &mut bool) {
     row(ui, title, help, |ui| {
-        let on = *value;
-        // The box takes the buttons' tint: the neutral one disappears on the card.
-        let w = &mut ui.visuals_mut().widgets;
-        (w.inactive.bg_fill, w.hovered.bg_fill) = (w.inactive.weak_bg_fill, w.hovered.weak_bg_fill);
-        ui.add(egui::Checkbox::without_text(value)).widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, title));
+        style::switch(ui, value, title);
     });
 }
 

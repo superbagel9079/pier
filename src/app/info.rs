@@ -23,9 +23,15 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui) {
     });
 }
 
+/// A section title; sections after the first sit under a hairline.
 fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(10.0);
-    ui.label(RichText::new(text).small().weak());
+    if text != "Waiting for you" {
+        ui.add_space(8.0);
+        ui.separator();
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).family(style::bold()));
+    ui.add_space(2.0);
 }
 
 /// Every tab with a pending approval; a click goes to it.

@@ -39,21 +39,23 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, usage_here: bool, conversations: b
         ui.horizontal_wrapped(|ui| {
             if conversations {
                 toggle = ui.button("Conversations").clicked();
-                ui.separator();
             }
+            // The conversation and its folder, as a title; then its state.
+            ui.label(RichText::new(tab.title()).family(super::style::bold()));
+            ui.label(RichText::new(super::folder_name(&tab.folder)).weak()).on_hover_text(tab.folder.display().to_string());
+            ui.add_space(8.0);
             let (label, color) = state_style(tab.t.state(), ui.visuals());
-            ui.label(RichText::new(label).strong().color(color));
+            ui.label(RichText::new(label).color(color));
             if tab.t.state().is_running() && ui.button("Stop").clicked() {
                 tab.stop();
             }
 
             if tab.mode().is_none() && tab.t.state() != State::Crashed {
-                ui.separator();
                 ui.label(RichText::new("Not supervised: sending blocked").color(ui.visuals().error_fg_color))
                     .on_hover_text("Pier's approval extension has not reported in yet.");
             }
 
-            ui.separator();
+            ui.add_space(8.0);
             name_menu(tab, ui);
             fork_menu(tab, ui);
             if usage_here {
@@ -70,7 +72,7 @@ pub(super) fn context_color(percent: Option<f64>, v: &egui::Visuals) -> Color32 
     match percent {
         Some(p) if p >= CONTEXT_ALERT => v.error_fg_color,
         Some(p) if p >= CONTEXT_WARN => v.warn_fg_color,
-        _ => v.selection.bg_fill,
+        _ => v.hyperlink_color,
     }
 }
 
@@ -78,7 +80,7 @@ pub(super) fn context_color(percent: Option<f64>, v: &egui::Visuals) -> Color32 
 pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
     let color = if current == MODES[0].1 { ok_green(ui.visuals()) } else { ui.visuals().warn_fg_color };
     let mut pick = None;
-    ui.menu_button(RichText::new(current).color(color), |ui| {
+    ui.menu_button(RichText::new(format!("{current} ˅")).color(color), |ui| {
         let help = [
             "Every tool that writes or runs waits for your approval.",
             "write and edit inside the folder pass without asking; outside it, and commands, still ask.",
@@ -169,7 +171,7 @@ pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
     // The search text is pure UI state: kept in egui's memory, not in the tab.
     let filter_id = ui.make_persistent_id(("model_filter", tab.id));
-    let (response, inner) = MenuButton::new(format!("Model: {current}")).config(config).ui(ui, |ui| {
+    let (response, inner) = MenuButton::new(format!("{current} ˅")).config(config).ui(ui, |ui| {
         let mut text: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
         let search = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Search models"));
         if text.is_empty() && !search.has_focus() {
@@ -209,7 +211,7 @@ pub(super) fn thinking_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     }
     let current = tab.t.thinking().map(str::to_owned).unwrap_or_else(|| "?".into());
     let mut pick = None;
-    ui.menu_button(format!("Thinking: {current}"), |ui| {
+    ui.menu_button(format!("thinking: {current} ˅"), |ui| {
         for level in tab.t.thinking_levels() {
             if ui.selectable_label(*level == current, level).clicked() {
                 pick = Some(level.clone());

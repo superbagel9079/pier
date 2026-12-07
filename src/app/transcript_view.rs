@@ -187,10 +187,20 @@ fn run_id(tab_id: u64, user: usize) -> egui::Id {
 
 /// The folded run: what Pi did, in one line; a click opens or closes its steps.
 fn summary_line(ui: &mut egui::Ui, tab_id: u64, run: &Run, open: bool) {
+    // Grey, like the steps it stands for; only the failures are red.
     let text = run.summary.text();
-    let color = if run.summary.failed > 0 { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+    let failed = format!(", {} failed", run.summary.failed);
+    let (quiet, loud) = match text.strip_suffix(failed.as_str()) {
+        Some(rest) if run.summary.failed > 0 => (rest.to_owned(), failed),
+        _ => (text, String::new()),
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let v = ui.visuals();
+    job.append(&quiet, 0.0, egui::TextFormat::simple(font.clone(), v.weak_text_color()));
+    job.append(&loud, 0.0, egui::TextFormat::simple(font, v.error_fg_color));
     let clicked = ui
-        .add(egui::Label::new(RichText::new(text).color(color)).sense(egui::Sense::click()))
+        .add(egui::Label::new(job).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if open { "Hide the steps" } else { "Show the steps" })
         .clicked();
@@ -238,7 +248,9 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
             // Your words on the right, in a tinted bubble no wider than most of the column.
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 let max = ui.available_width() * 0.78;
-                let bubble = egui::Frame::new().fill(v.faint_bg_color).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                let t = super::style::Theme::of(v.dark_mode);
+                let radius = v.widgets.noninteractive.corner_radius.nw.saturating_add(2);
+                let bubble = egui::Frame::new().fill(t.bubble).corner_radius(radius).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_max_width(max);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(&e.text));
                 });

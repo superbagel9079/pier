@@ -21,7 +21,7 @@ pub fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
     let mut answer = None;
     let t = super::style::Theme::of(ui.visuals().dark_mode);
     ui.add_space(10.0);
-    egui::Frame::new().fill(t.tint(t.yellow, 0.10)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+    super::style::card(ui).fill(t.tint(t.yellow, 0.08)).stroke(egui::Stroke::new(1.0, t.tint(t.yellow, 0.35))).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.strong(&a.title);
         for why in &a.risks {
@@ -50,7 +50,7 @@ pub fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
             if !armed {
                 ui.ctx().request_repaint_after(ARM_DELAY);
             }
-            if ui.add_enabled(armed, egui::Button::new("Allow")).clicked() {
+            if ui.add_enabled(armed, super::style::primary(ui, "Allow")).clicked() {
                 answer = Some(Answer::Allow);
             }
             if let Some(entry) = &a.allow_as {

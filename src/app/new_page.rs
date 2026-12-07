@@ -36,7 +36,7 @@ impl PierApp {
                     ui.horizontal(|ui| {
                         ui.label("In");
                         let current = page.folder.as_deref().map_or_else(|| "Choose a folder".to_owned(), folder_name);
-                        ui.menu_button(current, |ui| {
+                        ui.menu_button(format!("{current} ˅"), |ui| {
                             for folder in &folders {
                                 if ui.button(folder_name(folder)).on_hover_text(folder.display().to_string()).clicked() {
                                     page.folder = Some(folder.clone());
@@ -59,7 +59,7 @@ impl PierApp {
 
                     // Enter starts, Shift+Enter makes a new line, as in the composer.
                     let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                    let card = egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(10).inner_margin(12);
+                    let card = style::card(ui);
                     card.show(ui, |ui| {
                         let edit = egui::TextEdit::multiline(&mut page.text)
                             .hint_text("What should Pi do? Shift+Enter for a new line")
@@ -73,10 +73,7 @@ impl PierApp {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let ready = page.folder.is_some();
-                                let fill = ui.visuals().widgets.active.weak_bg_fill;
-                                let b = ui
-                                    .add_enabled(ready, egui::Button::new("Start").fill(fill))
-                                    .on_disabled_hover_text("Choose a folder first");
+                                let b = ui.add_enabled(ready, style::primary(ui, "Start")).on_disabled_hover_text("Choose a folder first");
                                 start = (b.clicked() || enter) && ready;
                                 if can_cancel && ui.button("Cancel").clicked() {
                                     cancel = true;
