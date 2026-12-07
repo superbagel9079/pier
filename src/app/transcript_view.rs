@@ -3,7 +3,6 @@
 
 use super::diff_view;
 use eframe::egui::{self, RichText};
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use pier::session::transcript::{Entry, Kind, tool_summary};
 use pier::workspace::Tab;
 
@@ -30,7 +29,7 @@ fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
     }
 }
 
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui, markdown: &mut CommonMarkCache) {
+pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
         let confirm_id = ui.make_persistent_id(("restore_confirm", tab.id));
@@ -65,7 +64,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, markdown: &mut CommonMarkCache) {
                 while i < entries.len() && y < viewport.max.y {
                     if !hidden(&entries[i]) {
                         let top = ui.cursor().top();
-                        entry(ui, (tab.id, i), &entries[i], markdown, can_restore, &mut confirming, &mut restore);
+                        entry(ui, (tab.id, i), &entries[i], can_restore, &mut confirming, &mut restore);
                         heights.rows[i] = ui.cursor().top() - top;
                     }
                     y += heights.rows[i];
@@ -110,7 +109,6 @@ fn entry(
     ui: &mut egui::Ui,
     key: (u64, usize),
     e: &Entry,
-    markdown: &mut CommonMarkCache,
     can_restore: bool,
     confirming: &mut Option<String>,
     restore: &mut Option<String>,
@@ -128,7 +126,7 @@ fn entry(
                 ui.add_space(2.0);
             }
             Kind::Assistant => {
-                CommonMarkViewer::new().show(ui, markdown, &e.text);
+                super::markdown::show(ui, &e.text);
             }
             Kind::Thinking => {
                 let first = e.text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();

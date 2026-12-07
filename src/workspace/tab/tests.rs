@@ -4,7 +4,7 @@ use crate::checkpoint::Repo;
 #[test]
 fn the_session_name_titles_the_tab() {
     use crate::pi::process::parse_line;
-    let mut tab = Tab::detached("a");
+    let mut tab = Tab::offline("a");
     let feed = |tab: &mut Tab, line: &str| tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
     feed(&mut tab, r#"{"type":"message_start","message":{"role":"user","content":"run the tests"}}"#);
     assert_eq!(tab.title(), "run the tests");
@@ -20,7 +20,7 @@ fn the_session_name_titles_the_tab() {
 
 #[test]
 fn nothing_is_sent_before_supervision() {
-    let mut tab = Tab::detached("a");
+    let mut tab = Tab::offline("a");
     tab.input = "rm -rf".into();
     tab.submit();
     assert_eq!(tab.input, "rm -rf", "kept for later, not sent");
@@ -34,7 +34,7 @@ fn a_message_waits_for_its_checkpoint_and_restore_waits_for_the_run() {
     let work = root.join("project");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(work.join("a.txt"), "one").unwrap();
-    let mut tab = Tab::detached(work.to_str().unwrap());
+    let mut tab = Tab::offline(work.to_str().unwrap());
     tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
     tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
     let settle = |tab: &mut Tab| {
@@ -80,7 +80,7 @@ fn a_message_waits_for_its_checkpoint_and_restore_waits_for_the_run() {
 #[test]
 fn images_wait_for_a_model_that_reads_them_and_mentions_complete() {
     use crate::pi::protocol::ModelInfo;
-    let mut tab = Tab::detached("a");
+    let mut tab = Tab::offline("a");
     tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
     let model = |input: &[&str]| ModelInfo {
         id: "m".into(),
@@ -133,7 +133,7 @@ fn the_queue_is_edited_away_from_pi_and_sent_back_in_order() {
     let root = std::env::temp_dir().join(format!("pier-ws-queue-{}", std::process::id()));
     let work = root.join("project");
     std::fs::create_dir_all(&work).unwrap();
-    let mut tab = Tab::detached(work.to_str().unwrap());
+    let mut tab = Tab::offline(work.to_str().unwrap());
     // A checkpoint worker holds each message in `waiting`, where the test can read what would go to Pi.
     tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
     tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
@@ -179,7 +179,7 @@ fn checkpoints_pair_with_their_message_by_text_even_after_stop() {
     let _ = std::fs::remove_dir_all(&root);
     let work = root.join("project");
     std::fs::create_dir_all(&work).unwrap();
-    let mut tab = Tab::detached(work.to_str().unwrap());
+    let mut tab = Tab::offline(work.to_str().unwrap());
     tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
     tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
     let settle = |tab: &mut Tab| {

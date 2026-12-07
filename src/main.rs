@@ -13,7 +13,14 @@ fn main() -> eframe::Result {
         // run_and_return: the event loop survives a failed start, so another renderer can be tried.
         let options = eframe::NativeOptions { renderer, run_and_return: true, ..Default::default() };
         let args = pi_args.clone();
-        eframe::run_native("Pier", options, Box::new(move |_cc| Ok(Box::new(app::PierApp::new(args)))))
+        eframe::run_native(
+            "Pier",
+            options,
+            Box::new(move |cc| {
+                app::style::apply(&cc.egui_ctx);
+                Ok(Box::new(app::PierApp::new(args)))
+            }),
+        )
     };
     // OpenGL uses less RAM but froze a whole PC on resize (Intel Arc driver): fallback or PIER_RENDERER=glow only.
     if std::env::var("PIER_RENDERER").is_ok_and(|r| r.eq_ignore_ascii_case("glow")) {

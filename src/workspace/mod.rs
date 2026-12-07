@@ -209,7 +209,7 @@ mod tests {
     fn ws(folders: &[&str], active: usize) -> Workspace {
         let file = std::env::temp_dir().join(format!("pier-ws-recent-{}-{}.json", std::process::id(), folders.len()));
         let mut w = Workspace::new(vec![], file);
-        w.tabs = folders.iter().map(|f| Tab::detached(f)).collect();
+        w.tabs = folders.iter().map(|f| Tab::offline(f)).collect();
         w.active = active;
         w
     }
@@ -282,7 +282,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pier-ws-open-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let mut w = Workspace::new(vec![], root.join("recent.json"));
-        w.push(Tab::detached(root.to_str().unwrap()));
+        w.push(Tab::offline(root.to_str().unwrap()));
         assert_eq!(w.recent, std::slice::from_ref(&root));
         assert_eq!(w.active, 0);
 

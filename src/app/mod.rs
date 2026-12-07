@@ -4,9 +4,13 @@
 mod approvals;
 mod composer;
 mod diff_view;
+mod markdown;
+#[cfg(test)]
+mod preview;
 mod queue_view;
 mod resume;
 mod status_bar;
+pub mod style;
 mod transcript_view;
 
 use eframe::egui::{self, RichText};
@@ -79,8 +83,6 @@ fn ago(secs: u64) -> String {
 pub struct PierApp {
     ws: Workspace,
     resume: resume::ResumeWindow,
-    /// Parsed Markdown of the answers on screen, shared by the tabs.
-    markdown: egui_commonmark::CommonMarkCache,
     /// presets.json, read when the Presets menu opens; an error is shown, not hidden.
     presets: Result<Vec<Preset>, String>,
     /// Window title last sent, so it is only re-sent when it changes.
@@ -99,7 +101,6 @@ impl PierApp {
         Self {
             ws: Workspace::new(pi_args, recent::path()),
             resume: Default::default(),
-            markdown: Default::default(),
             presets: Ok(vec![]),
             title: String::new(),
             awake: KeepAwake::default(),
@@ -288,7 +289,7 @@ impl eframe::App for PierApp {
             status_bar::footer(tab, ui);
             composer::show(tab, ui);
             approvals::show(tab, ui);
-            transcript_view::show(tab, ui, &mut self.markdown);
+            transcript_view::show(tab, ui);
         } else {
             self.start_screen(ui);
         }

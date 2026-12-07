@@ -6,9 +6,9 @@ use pier::session::state::State;
 use pier::session::transcript::{MODES, SUPERVISION_KEY};
 use pier::workspace::{NAME_MAX, Tab};
 
-/// Green that reads on the dark and the light theme alike.
+/// The theme's green, for what went well.
 pub fn ok_green(v: &egui::Visuals) -> Color32 {
-    if v.dark_mode { Color32::from_rgb(110, 180, 110) } else { Color32::from_rgb(40, 120, 40) }
+    super::style::Theme::of(v.dark_mode).green
 }
 /// Context-window use (percent) from which the gauge turns orange, then red.
 const CONTEXT_WARN: f64 = 80.0;

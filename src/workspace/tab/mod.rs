@@ -428,8 +428,8 @@ impl Tab {
         self.send(Command::Abort);
     }
 
-    #[cfg(test)]
-    pub(super) fn detached(folder: &str) -> Self {
+    /// A tab with no Pi behind it: what tests and interface previews draw.
+    pub fn offline(folder: &str) -> Self {
         let image_channel = channel();
         Self {
             id: next_tab_id(),

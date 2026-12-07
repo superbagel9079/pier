@@ -1,0 +1,243 @@
+//! Pi's answers as Markdown, in Pier's own style: no icons, code on a light tint, links as colored text (not
+//! clickable: a model's answer cannot send anyone to a web page with one click). Parsing is pure and tested; drawing
+//! only lays the pieces out.
+
+use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob};
+use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+
+/// A run of text with one style.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub strong: bool,
+    pub em: bool,
+    pub code: bool,
+    pub link: bool,
+}
+
+/// One block of an answer, in reading order.
+#[derive(Debug, PartialEq)]
+pub enum Block {
+    Heading(u8, Vec<Span>),
+    Paragraph(Vec<Span>),
+    Quote(Vec<Span>),
+    /// A list item: its nesting (1 = top level), its marker ("•", "3."), its text.
+    Item(usize, String, Vec<Span>),
+    Code(String),
+    Rule,
+}
+
+/// Splits Markdown into blocks. Works on partial text too (a streamed answer): what is open is closed at the end.
+pub fn blocks(text: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let (mut strong, mut em, mut link, mut quote) = (0, 0, 0, 0);
+    let mut heading: Option<u8> = None;
+    let mut code: Option<String> = None;
+    // One entry per open list: the next number of an ordered list, None for bullets.
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut item: Option<(usize, String)> = None;
+
+    let add = |spans: &mut Vec<Span>, text: &str, code_span: bool, strong: usize, em: usize, link: usize| {
+        let style = Span { text: String::new(), strong: strong > 0, em: em > 0, code: code_span, link: link > 0 };
+        match spans.last_mut() {
+            Some(last) if Span { text: String::new(), ..last.clone() } == style => last.text.push_str(text),
+            _ => spans.push(Span { text: text.to_owned(), ..style }),
+        }
+    };
+
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => heading = Some(heading_number(level)),
+            Event::End(TagEnd::Heading(_)) => out.push(Block::Heading(heading.take().unwrap_or(1), std::mem::take(&mut spans))),
+            Event::Start(Tag::BlockQuote(_)) => quote += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quote -= 1,
+            Event::End(TagEnd::Paragraph) if item.is_some() => add(&mut spans, "\n", false, 0, 0, 0),
+            Event::End(TagEnd::Paragraph) => {
+                let taken = std::mem::take(&mut spans);
+                out.push(if quote > 0 { Block::Quote(taken) } else { Block::Paragraph(taken) });
+            }
+            Event::Start(Tag::List(start)) => {
+                // A nested list: its parent item's text comes first.
+                if let Some((depth, marker)) = item.take() {
+                    out.push(Block::Item(depth, marker, trimmed(std::mem::take(&mut spans))));
+                }
+                lists.push(start);
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                let marker = match lists.last_mut() {
+                    Some(Some(n)) => {
+                        *n += 1;
+                        format!("{}.", *n - 1)
+                    }
+                    _ => "•".to_owned(),
+                };
+                item = Some((lists.len(), marker));
+            }
+            Event::End(TagEnd::Item) => {
+                if let Some((depth, marker)) = item.take() {
+                    out.push(Block::Item(depth, marker, trimmed(std::mem::take(&mut spans))));
+                }
+            }
+            Event::Start(Tag::CodeBlock(_)) => code = Some(String::new()),
+            Event::End(TagEnd::CodeBlock) => out.push(Block::Code(code.take().unwrap_or_default().trim_end_matches('\n').to_owned())),
+            Event::Start(Tag::Strong) => strong += 1,
+            Event::End(TagEnd::Strong) => strong -= 1,
+            Event::Start(Tag::Emphasis) => em += 1,
+            Event::End(TagEnd::Emphasis) => em -= 1,
+            Event::Start(Tag::Link { .. }) => link += 1,
+            Event::End(TagEnd::Link) => link -= 1,
+            Event::Rule => out.push(Block::Rule),
+            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => match &mut code {
+                Some(c) => c.push_str(&t),
+                None => add(&mut spans, &t, false, strong, em, link),
+            },
+            Event::Code(t) => add(&mut spans, &t, true, strong, em, link),
+            Event::SoftBreak => add(&mut spans, " ", false, strong, em, link),
+            Event::HardBreak => add(&mut spans, "\n", false, strong, em, link),
+            _ => {}
+        }
+    }
+    // A streamed answer stops anywhere: keep what is still open.
+    if let Some(c) = code {
+        out.push(Block::Code(c.trim_end_matches('\n').to_owned()));
+    } else if let Some((depth, marker)) = item {
+        out.push(Block::Item(depth, marker, trimmed(spans)));
+    } else if !spans.is_empty() {
+        out.push(Block::Paragraph(spans));
+    }
+    out
+}
+
+fn heading_number(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        _ => 4,
+    }
+}
+
+/// Without the line break a loose item's last paragraph leaves.
+fn trimmed(mut spans: Vec<Span>) -> Vec<Span> {
+    if let Some(last) = spans.last_mut() {
+        last.text.truncate(last.text.trim_end_matches('\n').len());
+    }
+    spans.retain(|s| !s.text.is_empty());
+    spans
+}
+
+/// Text with its styles, laid out to wrap at the available width.
+fn job(ui: &egui::Ui, spans: &[Span], size: f32, base: Color32) -> LayoutJob {
+    let v = ui.visuals();
+    let mut job = LayoutJob::default();
+    for s in spans {
+        let font = if s.code {
+            FontId::monospace(size * 0.92)
+        } else if s.strong {
+            FontId::new(size, super::style::bold())
+        } else {
+            FontId::proportional(size)
+        };
+        let color = if s.link {
+            v.hyperlink_color
+        } else if s.strong {
+            v.strong_text_color()
+        } else {
+            base
+        };
+        let background = if s.code { v.code_bg_color } else { Color32::TRANSPARENT };
+        job.append(&s.text, 0.0, TextFormat { font_id: font, color, italics: s.em, background, ..Default::default() });
+    }
+    job.wrap.max_width = ui.available_width();
+    job
+}
+
+pub fn show(ui: &mut egui::Ui, text: &str) {
+    let body = ui.text_style_height(&egui::TextStyle::Body);
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let color = ui.visuals().text_color();
+    for (i, block) in blocks(text).iter().enumerate() {
+        if i > 0 {
+            ui.add_space(body * 0.35);
+        }
+        match block {
+            Block::Heading(level, spans) => {
+                let scale = [1.35, 1.2, 1.08, 1.0][usize::from(*level).clamp(1, 4) - 1];
+                let spans: Vec<Span> = spans.iter().map(|s| Span { strong: true, ..s.clone() }).collect();
+                let job = job(ui, &spans, size * scale, ui.visuals().strong_text_color());
+                ui.label(job);
+            }
+            Block::Paragraph(spans) => {
+                ui.label(job(ui, spans, size, color));
+            }
+            Block::Quote(spans) => {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(12.0);
+                    let job = job(ui, spans, size, ui.visuals().weak_text_color());
+                    ui.label(job);
+                });
+            }
+            Block::Item(depth, marker, spans) => {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(14.0 * *depth as f32 - 6.0);
+                    ui.label(RichText::new(marker).color(ui.visuals().weak_text_color()));
+                    let job = job(ui, spans, size, color);
+                    ui.label(job);
+                });
+            }
+            Block::Code(code) => {
+                egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(code).monospace());
+                });
+            }
+            Block::Rule => {
+                ui.separator();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(spans: &[Span]) -> String {
+        spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn blocks_of_a_typical_answer() {
+        let text = "# Notes\n\nSee `RELEASE.md`, **new** and *changed*.\n\n- one\n- two\n  1. nested\n\n```sh\ncargo test\n```\n\n> careful\n\n---";
+        let b = blocks(text);
+        assert!(matches!(&b[0], Block::Heading(1, s) if plain(s) == "Notes"));
+        let Block::Paragraph(p) = &b[1] else { panic!("{:?}", b[1]) };
+        assert_eq!(plain(p), "See RELEASE.md, new and changed.");
+        assert!(p.iter().any(|s| s.code && s.text == "RELEASE.md"));
+        assert!(p.iter().any(|s| s.strong && s.text == "new") && p.iter().any(|s| s.em && s.text == "changed"));
+        assert!(matches!(&b[2], Block::Item(1, m, s) if m == "•" && plain(s) == "one"));
+        assert!(matches!(&b[3], Block::Item(1, m, s) if m == "•" && plain(s) == "two"));
+        assert!(matches!(&b[4], Block::Item(2, m, s) if m == "1." && plain(s) == "nested"));
+        assert_eq!(b[5], Block::Code("cargo test".into()));
+        assert!(matches!(&b[6], Block::Quote(s) if plain(s) == "careful"));
+        assert_eq!(b[7], Block::Rule);
+    }
+
+    #[test]
+    fn a_streamed_answer_cut_anywhere_keeps_its_text() {
+        assert!(matches!(&blocks("```rust\nfn main")[..], [Block::Code(c)] if c == "fn main"));
+        assert!(matches!(&blocks("- first\n- sec")[..], [_, Block::Item(1, _, s)] if plain(s) == "sec"));
+        assert!(matches!(&blocks("Hello **wor")[..], [Block::Paragraph(s)] if plain(s) == "Hello **wor"));
+        assert!(blocks("").is_empty());
+    }
+
+    #[test]
+    fn ordered_lists_count_from_their_start() {
+        let b = blocks("3. a\n4. b");
+        assert!(matches!(&b[..], [Block::Item(1, m1, _), Block::Item(1, m2, _)] if m1 == "3." && m2 == "4."));
+    }
+}
