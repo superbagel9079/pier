@@ -58,10 +58,15 @@ fn places(ui: &egui::Ui, tab_id: u64, entries: &[Entry], runs: &[Run], live: boo
     places
 }
 
+/// Where the checkpoint waiting for a Restore confirmation is kept; shared with the right column.
+pub(super) fn confirm_id(tab_id: u64) -> egui::Id {
+    egui::Id::NULL.with(("restore_confirm", tab_id))
+}
+
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
-        let confirm_id = ui.make_persistent_id(("restore_confirm", tab.id));
+        let confirm_id = confirm_id(tab.id);
         let mut confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
         let mut restore = None;
         let can_restore = tab.can_restore();

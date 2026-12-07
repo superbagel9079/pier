@@ -29,11 +29,18 @@ pub fn state_style(state: State, v: &egui::Visuals) -> (&'static str, Color32) {
     }
 }
 
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
+/// `usage_here`: show the context gauge and cost (the right column is hidden). `conversations`: offer a button that
+/// shows or hides the left column (narrow window); returns true when it was clicked.
+pub fn show(tab: &mut Tab, ui: &mut egui::Ui, usage_here: bool, conversations: bool) -> bool {
+    let mut toggle = false;
     egui::Panel::top("status").show(ui, |ui| {
         ui.add_space(4.0);
         // Wraps onto a second line in a narrow window instead of drawing items over each other.
         ui.horizontal_wrapped(|ui| {
+            if conversations {
+                toggle = ui.button("Conversations").clicked();
+                ui.separator();
+            }
             let (label, color) = state_style(tab.t.state(), ui.visuals());
             ui.label(RichText::new(label).strong().color(color));
             if tab.t.state().is_running() && ui.button("Stop").clicked() {
@@ -47,17 +54,24 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
             }
 
             ui.separator();
-            let name = super::folder_name(&tab.folder);
-            ui.label(format!("Folder: {name}"))
-                .on_hover_text(format!("Pi works in {}.\nOutside-folder warnings and the Resume list depend on it.", tab.folder.display()));
-
-            ui.separator();
             name_menu(tab, ui);
             fork_menu(tab, ui);
-            usage(tab, ui);
+            if usage_here {
+                usage(tab, ui);
+            }
         });
         ui.add_space(4.0);
     });
+    toggle
+}
+
+/// Color of the context gauge: orange then red as the window fills.
+pub(super) fn context_color(percent: Option<f64>, v: &egui::Visuals) -> Color32 {
+    match percent {
+        Some(p) if p >= CONTEXT_ALERT => v.error_fg_color,
+        Some(p) if p >= CONTEXT_WARN => v.warn_fg_color,
+        _ => v.selection.bg_fill,
+    }
 }
 
 /// The permission mode Pier's extension reports, and the menu to switch it (applied at once, even during a run).

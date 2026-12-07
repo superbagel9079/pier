@@ -4,20 +4,21 @@
 mod approvals;
 mod composer;
 mod diff_view;
+mod info;
 mod markdown;
 #[cfg(test)]
 mod preview;
 mod queue_view;
-mod resume;
+mod sidebar;
 mod status_bar;
 pub mod style;
 mod transcript_view;
 
-use eframe::egui::{self, RichText};
+use eframe::egui;
 use pier::awake::KeepAwake;
 use pier::presets::{self, Preset};
 use pier::recent;
-use pier::session::state::{Attention, State};
+use pier::session::state::Attention;
 use pier::workspace::{Launch, Workspace};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -82,7 +83,9 @@ fn ago(secs: u64) -> String {
 
 pub struct PierApp {
     ws: Workspace,
-    resume: resume::ResumeWindow,
+    history: sidebar::History,
+    /// Narrow window: the left column shows only when asked.
+    sidebar_open: bool,
     /// presets.json, read when the Presets menu opens; an error is shown, not hidden.
     presets: Result<Vec<Preset>, String>,
     /// Window title last sent, so it is only re-sent when it changes.
@@ -100,7 +103,8 @@ impl PierApp {
         std::thread::spawn(|| pier::checkpoint::prune(&pier::checkpoint::dir(), pier::checkpoint::KEPT_FOR));
         Self {
             ws: Workspace::new(pi_args, recent::path()),
-            resume: Default::default(),
+            history: Default::default(),
+            sidebar_open: false,
             presets: Ok(vec![]),
             title: String::new(),
             awake: KeepAwake::default(),
@@ -206,55 +210,6 @@ impl PierApp {
             }
         }
     }
-
-    fn tab_strip(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let (mut select, mut close) = (None, None);
-                for (i, tab) in self.ws.tabs.iter().enumerate() {
-                    // A tab that needs a look takes its state's color; a quiet one keeps the text color.
-                    let (state, color) = status_bar::state_style(tab.t.state(), ui.visuals());
-                    let title = RichText::new(tab.title());
-                    let title = if matches!(tab.t.state(), State::Running | State::Blocked | State::Failed | State::Crashed) {
-                        title.color(color)
-                    } else {
-                        title
-                    };
-                    if ui.selectable_label(i == self.ws.active, title).on_hover_text(state).clicked() {
-                        select = Some(i);
-                    }
-                    if ui.small_button("×").on_hover_text("Close tab (stops its Pi)").clicked() {
-                        close = Some(i);
-                    }
-                    ui.separator();
-                }
-                if ui.button("+").on_hover_text("New tab in the same folder").clicked() {
-                    self.open_here(Launch::New, ui.ctx());
-                }
-                if ui.button("Open folder…").clicked()
-                    && let Some(folder) = pick_folder()
-                {
-                    self.ws.open(&folder, Launch::New, waker(ui.ctx()));
-                }
-                self.presets_menu(ui);
-                if ui.add_enabled(!self.ws.tabs.is_empty(), egui::Button::new("Resume…")).clicked() {
-                    self.resume.open = !self.resume.open;
-                    if self.resume.open {
-                        self.ws.load_sessions(waker(ui.ctx()));
-                    }
-                }
-                if self.awake.is_on() {
-                    ui.weak("Sleep blocked").on_hover_text("A run is in progress: Windows will not sleep until it ends.");
-                }
-                if let Some(i) = select {
-                    self.ws.active = i;
-                }
-                if let Some(i) = close {
-                    self.ws.close(i);
-                }
-            });
-        });
-    }
 }
 
 impl eframe::App for PierApp {
@@ -282,9 +237,29 @@ impl eframe::App for PierApp {
             self.background_set = true;
             window_background(frame, ui.visuals().panel_fill);
         }
-        self.tab_strip(ui);
+        self.draw(ui);
+        // After the panels, so a click's answer leaves in the same frame.
+        self.ws.flush();
+    }
+}
+
+impl PierApp {
+    /// The three columns: conversations, the active conversation, what waits for the user.
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let narrow = width < sidebar::MIN_WINDOW;
+        let info_shown = width >= info::MIN_WINDOW && !self.ws.tabs.is_empty();
+        if !self.ws.tabs.is_empty() && (!narrow || self.sidebar_open) {
+            self.sidebar(ui);
+        }
+        if info_shown {
+            info::show(&mut self.ws, ui);
+        }
         if let Some(tab) = self.ws.active_tab() {
-            status_bar::show(tab, ui);
+            if status_bar::show(tab, ui, !info_shown, narrow) {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            let Some(tab) = self.ws.active_tab() else { return };
             queue_view::show(tab, ui);
             status_bar::footer(tab, ui);
             composer::show(tab, ui);
@@ -293,11 +268,5 @@ impl eframe::App for PierApp {
         } else {
             self.start_screen(ui);
         }
-        if let Some(path) = self.resume.show(&mut self.ws, ui.ctx()) {
-            self.open_here(Launch::Resume(&path), ui.ctx());
-        }
-
-        // After the panels, so a click's answer leaves in the same frame.
-        self.ws.flush();
     }
 }

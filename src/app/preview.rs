@@ -1,11 +1,11 @@
 //! Pier's screens drawn off screen into PNG files, to look at the interface without driving the desktop:
 //! `cargo test preview -- --ignored`, then open `target/ui-preview/*.png`.
 
-use super::{approvals, composer, status_bar, transcript_view};
+use super::PierApp;
 use eframe::egui;
 use egui_kittest::Harness;
 use pier::pi::process::parse_line;
-use pier::workspace::Tab;
+use pier::workspace::{Tab, Workspace};
 
 /// A conversation with every kind of entry: a question, thinking, tool calls (done, failed, running), a Markdown
 /// answer with an edit's patch, a notice, a pending approval.
@@ -52,19 +52,29 @@ fn sample_tab(live: bool) -> Tab {
     tab
 }
 
-/// Draws one tab the way the window does, at `size`, in the dark or light theme, into `target/ui-preview/<name>.png`.
+/// Draws the window with three tabs (the sample one active), at `size`, in the dark or light theme, into
+/// `target/ui-preview/<name>.png`.
 fn shoot(name: &str, size: egui::Vec2, dark: bool, live: bool) {
-    let mut tab = sample_tab(live);
+    let recent = std::env::temp_dir().join("pier-preview-recent.json");
+    // Not PierApp::new: that also prunes the real checkpoints.
+    let mut app = PierApp {
+        ws: Workspace::new(vec![], recent),
+        history: Default::default(),
+        sidebar_open: false,
+        presets: Ok(vec![]),
+        title: String::new(),
+        awake: Default::default(),
+        awake_failed: false,
+        background_set: true,
+    };
+    app.ws.tabs = vec![sample_tab(!live), Tab::offline("C:/work/api"), sample_tab(live)];
+    app.ws.active = 2;
     let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
             super::style::apply(ui.ctx());
         }
         ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
-        status_bar::show(&mut tab, ui);
-        status_bar::footer(&tab, ui);
-        composer::show(&mut tab, ui);
-        approvals::show(&mut tab, ui);
-        transcript_view::show(&mut tab, ui);
+        app.draw(ui);
     });
     harness.run_steps(4);
     let image = harness.render().expect("rendered off screen");
