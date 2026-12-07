@@ -8,6 +8,8 @@ edition = "2024"
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wgpu_no_default_features"] }
 # DirectX 12 only: each extra backend loads its driver at start (OpenGL ES added 15 MB). Without DX12, glow takes over.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+# Markdown in Pi's answers; no image loading, so an answer cannot make Pier fetch anything.
+egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark"] }
 png = "0.18" # already built by eframe; encodes pasted images
 raw-window-handle = "0.6" # already built by eframe; gives the window's handle
 rfd = "0.18"

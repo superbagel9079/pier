@@ -6,7 +6,10 @@ use pier::session::state::State;
 use pier::session::transcript::{MODES, SUPERVISION_KEY};
 use pier::workspace::{NAME_MAX, Tab};
 
-const OK_GREEN: Color32 = Color32::from_rgb(110, 180, 110);
+/// Green that reads on the dark and the light theme alike.
+pub fn ok_green(v: &egui::Visuals) -> Color32 {
+    if v.dark_mode { Color32::from_rgb(110, 180, 110) } else { Color32::from_rgb(40, 120, 40) }
+}
 /// Context-window use (percent) from which the gauge turns orange, then red.
 const CONTEXT_WARN: f64 = 80.0;
 const CONTEXT_ALERT: f64 = 95.0;
@@ -19,7 +22,7 @@ pub fn state_style(state: State, v: &egui::Visuals) -> (&'static str, Color32) {
         State::Ready => ("Ready", v.weak_text_color()),
         State::Running => ("Running", v.selection.bg_fill),
         State::Blocked => ("Approval needed", v.warn_fg_color),
-        State::Completed => ("Done", OK_GREEN),
+        State::Completed => ("Done", ok_green(v)),
         State::Stopped => ("Stopped", v.weak_text_color()),
         State::Failed => ("Failed", v.error_fg_color),
         State::Crashed => ("Pi exited", v.error_fg_color),
@@ -29,10 +32,13 @@ pub fn state_style(state: State, v: &egui::Visuals) -> (&'static str, Color32) {
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
     egui::Panel::top("status").show(ui, |ui| {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        // Wraps onto a second line in a narrow window instead of drawing items over each other.
+        ui.horizontal_wrapped(|ui| {
             let (label, color) = state_style(tab.t.state(), ui.visuals());
-            ui.label(RichText::new("●").color(color));
-            ui.label(RichText::new(label).strong());
+            ui.label(RichText::new(label).strong().color(color));
+            if tab.t.state().is_running() && ui.button("Stop").clicked() {
+                tab.stop();
+            }
 
             ui.separator();
             if let Some(mode) = tab.mode().map(str::to_owned) {
@@ -53,12 +59,6 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
             thinking_menu(tab, ui);
             fork_menu(tab, ui);
             usage(tab, ui);
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(tab.t.state().is_running(), egui::Button::new("Stop")).clicked() {
-                    tab.stop();
-                }
-            });
         });
         ui.add_space(4.0);
     });
@@ -66,7 +66,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
 
 /// The permission mode Pier's extension reports, and the menu to switch it (applied at once, even during a run).
 fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
-    let color = if current == MODES[0].1 { OK_GREEN } else { ui.visuals().warn_fg_color };
+    let color = if current == MODES[0].1 { ok_green(ui.visuals()) } else { ui.visuals().warn_fg_color };
     let mut pick = None;
     ui.menu_button(RichText::new(current).color(color), |ui| {
         let help = [

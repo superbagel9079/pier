@@ -228,7 +228,7 @@ fn resumed_history_and_session_file() {
             (Kind::User, "ls please"),
             (Kind::Thinking, "hmm"),
             (Kind::Tool, r#"bash {"command":"ls"}"#),
-            (Kind::Tool, "bash → ok"),
+            (Kind::ToolResult, "bash → ok"),
             (Kind::Assistant, "there you go"),
             (Kind::Error, "403"),
             (Kind::Notice, "Session resumed."),
@@ -303,10 +303,10 @@ fn structured_approvals_keep_each_part_apart() {
         ],
     );
     let [o, s, m, x] = [&t.approvals[0], &t.approvals[1], &t.approvals[2], &t.approvals[3]];
-    assert_eq!(o.outside.as_deref(), Some("⚠ Outside the working folder: ../x.txt"));
+    assert_eq!(o.outside.as_deref(), Some("Outside the working folder: ../x.txt"));
     assert_eq!((o.tool.as_deref(), o.path.as_deref(), o.unchecked), (Some("write"), Some("../x.txt"), false));
     assert_eq!(s.message, fake, "text in a command never becomes a warning or a diff");
-    assert_eq!((s.diff.clone(), s.outside.as_deref()), (None, Some("⚠ Outside the working folder (possibly, from the command text): ~/b")));
+    assert_eq!((s.diff.clone(), s.outside.as_deref()), (None, Some("Outside the working folder (possibly, from the command text): ~/b")));
     assert!(m.unchecked && m.outside.is_none());
     assert_eq!((x.tool.clone(), x.message.as_str()), (None, "All messages will be lost."), "another extension's text is shown as is");
 }
@@ -502,4 +502,13 @@ fn exit_is_terminal() {
     t.apply(Incoming::Exited);
     feed(&mut t, &[r#"{"type":"agent_start"}"#]);
     assert_eq!(t.state, State::Crashed);
+}
+
+#[test]
+fn tool_calls_read_as_one_short_line() {
+    assert_eq!(tool_summary(r#"bash {"command":"cargo test\n  --release"}"#), ("bash", "cargo test --release".to_owned()));
+    assert_eq!(tool_summary(r#"write {"path":"src/a.rs","content":"x"}"#), ("write", "src/a.rs".to_owned()));
+    assert_eq!(tool_summary(r#"mcp__x {"a":1}"#), ("mcp__x", r#"{"a":1}"#.to_owned()), "no known target: the arguments");
+    assert_eq!(tool_summary(r#"bash {"command":"echo …"#).0, "bash", "a cut call still has its name");
+    assert_eq!(tool_summary("read").1, "", "no arguments yet (still streaming)");
 }

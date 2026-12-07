@@ -48,10 +48,10 @@ fn editor(tab: &mut Tab, ui: &mut egui::Ui) {
         for (i, item) in draft.iter_mut().enumerate() {
             ui.push_id((id, "queue_item", i), |ui| {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
+                    if ui.add_enabled(i > 0, egui::Button::new("Up").small()).clicked() {
                         up = Some(i);
                     }
-                    if ui.add_enabled(i < last, egui::Button::new("↓").small()).clicked() {
+                    if ui.add_enabled(i < last, egui::Button::new("Down").small()).clicked() {
                         up = Some(i + 1);
                     }
                     if ui.small_button("×").on_hover_text("Drop this message").clicked() {

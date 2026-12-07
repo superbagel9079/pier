@@ -26,7 +26,10 @@ pub enum Kind {
     User,
     Assistant,
     Thinking,
+    /// A tool call: `name {arguments}`; its `ok` says how it ended.
     Tool,
+    /// A tool's result line; it carries the edit's patch, if any.
+    ToolResult,
     Notice,
     Error,
     /// The project's files saved at this point (`Entry::checkpoint`), with a Restore button.
@@ -197,6 +200,15 @@ impl Transcript {
     pub fn take_outbox(&mut self) -> Vec<Command> {
         std::mem::take(&mut self.outbox)
     }
+}
+
+/// A tool call entry (`name {arguments}`, possibly cut) as one short line: the name, and what the call acts on (the
+/// command, the path, the pattern), else its arguments on one line.
+pub fn tool_summary(text: &str) -> (&str, String) {
+    let (name, args) = text.split_once(' ').unwrap_or((text, ""));
+    let value: Option<serde_json::Value> = serde_json::from_str(args).ok();
+    let target = value.as_ref().and_then(|v| ["command", "path", "pattern", "query", "url"].iter().find_map(|k| v.get(k)?.as_str()));
+    (name, target.unwrap_or(args).split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn texts(steering: &[Queued], follow_up: &[Queued]) -> Vec<String> {
@@ -465,7 +477,10 @@ impl Transcript {
         }
         self.journal.push(Record::Forked { from: self.session_file.clone() });
         // Files restored for this fork keep their undo point; only notices, no conversation, may follow it.
-        let last = self.entries.iter().rposition(|e| matches!(e.kind, Kind::Checkpoint | Kind::User | Kind::Assistant | Kind::Tool));
+        let last = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(e.kind, Kind::Checkpoint | Kind::User | Kind::Assistant | Kind::Tool | Kind::ToolResult));
         self.carried = last.filter(|&i| self.entries[i].kind == Kind::Checkpoint).map(|i| self.entries[i].clone());
         self.entries.clear();
         self.blocks.clear();
@@ -488,7 +503,7 @@ impl Transcript {
             call.ok = Some(!is_error);
         }
         let status = if is_error { "error" } else { "ok" };
-        let i = self.push(Kind::Tool, format!("{tool_name} → {status}"));
+        let i = self.push(Kind::ToolResult, format!("{tool_name} → {status}"));
         self.entries[i].tool_id = id.map(str::to_owned);
         self.entries[i].ok = Some(!is_error);
         let patch = patch.map(|p| diff::cap_lines(p, PATCH_MAX_LINES));

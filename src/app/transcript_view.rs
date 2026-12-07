@@ -1,9 +1,10 @@
 //! Central panel: the streamed transcript. Only the entries on screen are laid out, so a long session costs no more
-//! memory or time per frame than a short one.
+//! memory or time per frame than a short one. No icons: kinds read from color and weight, sections open on a click.
 
 use super::diff_view;
-use eframe::egui;
-use pier::session::transcript::{Entry, Kind};
+use eframe::egui::{self, RichText};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use pier::session::transcript::{Entry, Kind, tool_summary};
 use pier::workspace::Tab;
 
 /// Height of each entry as last drawn at `width`; entries not drawn yet are estimated.
@@ -13,18 +14,23 @@ struct Heights {
     rows: Vec<f32>,
 }
 
+/// A result line says nothing its call line does not (the call turns grey or red): only an edit's patch is shown.
+fn hidden(e: &Entry) -> bool {
+    e.kind == Kind::ToolResult && e.diff.is_none()
+}
+
 /// A first guess from the text length, corrected once the entry is drawn.
 fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
     let lines: usize = e.text.lines().map(|l| l.chars().count().div_ceil(chars_per_line).max(1)).sum::<usize>().max(1);
     match e.kind {
-        Kind::Thinking => row,
-        Kind::Tool if e.diff.is_some() => row * 2.0,
-        Kind::User => row * lines as f32 + 6.0,
+        _ if hidden(e) => 0.0,
+        Kind::Thinking | Kind::Tool | Kind::ToolResult | Kind::Checkpoint => row,
+        Kind::User => row * lines as f32 + 22.0,
         _ => row * lines as f32,
     }
 }
 
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
+pub fn show(tab: &mut Tab, ui: &mut egui::Ui, markdown: &mut CommonMarkCache) {
     egui::CentralPanel::default().show(ui, |ui| {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
         let confirm_id = ui.make_persistent_id(("restore_confirm", tab.id));
@@ -57,9 +63,11 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
                 }
                 ui.add_space(y);
                 while i < entries.len() && y < viewport.max.y {
-                    let top = ui.cursor().top();
-                    entry(ui, tab.id, i, &entries[i], can_restore, &mut confirming, &mut restore);
-                    heights.rows[i] = ui.cursor().top() - top;
+                    if !hidden(&entries[i]) {
+                        let top = ui.cursor().top();
+                        entry(ui, (tab.id, i), &entries[i], markdown, can_restore, &mut confirming, &mut restore);
+                        heights.rows[i] = ui.cursor().top() - top;
+                    }
                     y += heights.rows[i];
                     i += 1;
                 }
@@ -81,62 +89,106 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
     });
 }
 
+/// A section that opens and closes when its header text is clicked; the open state lives in egui's memory.
+fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, body: impl FnOnce(&mut egui::Ui)) {
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let clicked =
+        ui.add(egui::Label::new(header).truncate().sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    if clicked {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.vertical(body);
+        });
+    }
+}
+
 fn entry(
     ui: &mut egui::Ui,
-    tab_id: u64,
-    i: usize,
+    key: (u64, usize),
     e: &Entry,
+    markdown: &mut CommonMarkCache,
     can_restore: bool,
     confirming: &mut Option<String>,
     restore: &mut Option<String>,
 ) {
-    // Every "Thinking" header has the same title; the index keeps their ids distinct.
-    ui.push_id((tab_id, i), |ui| match e.kind {
-        Kind::User => {
-            ui.add_space(6.0);
-            ui.strong(format!("You: {}", e.text));
-        }
-        Kind::Assistant => {
-            ui.label(&e.text);
-        }
-        Kind::Thinking => {
-            ui.collapsing("Thinking", |ui| ui.weak(&e.text));
-        }
-        Kind::Tool => {
-            ui.monospace(&e.text);
-            if let Some(diff) = &e.diff {
-                let (added, removed) = e.diff_counts;
-                ui.collapsing(format!("Show diff (+{added} −{removed})"), |ui| {
-                    diff_view::show(ui, ("entry_diff", i), diff, 400.0);
+    // Many entries share a title ("Thinking"); the tab and index keep their ids apart.
+    ui.push_id(key, |ui| {
+        let v = ui.visuals().clone();
+        match e.kind {
+            Kind::User => {
+                ui.add_space(6.0);
+                egui::Frame::new().fill(v.faint_bg_color).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(&e.text);
+                });
+                ui.add_space(2.0);
+            }
+            Kind::Assistant => {
+                CommonMarkViewer::new().show(ui, markdown, &e.text);
+            }
+            Kind::Thinking => {
+                let first = e.text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+                let header = RichText::new(format!("Thinking  {}", first.trim())).weak().italics();
+                fold(ui, ui.make_persistent_id((key, "thinking")), header, |ui| {
+                    ui.label(RichText::new(&e.text).weak());
                 });
             }
-        }
-        Kind::Notice => {
-            ui.weak(&e.text);
-        }
-        Kind::Error => {
-            ui.colored_label(ui.visuals().error_fg_color, &e.text);
-        }
-        Kind::Checkpoint => {
-            let Some(id) = &e.checkpoint else { return };
-            ui.horizontal(|ui| {
-                ui.weak(format!("⟲ {}", e.text));
-                let button = ui.add_enabled(can_restore, egui::Button::new("Restore files…").small());
-                if button.on_disabled_hover_text("Available once the run has ended").clicked() {
-                    *confirming = Some(id.clone());
+            Kind::Tool => {
+                let (name, target) = tool_summary(&e.text);
+                // Running: normal text; done: grey; failed or denied: red.
+                let (color, state) = match e.ok {
+                    None => (v.text_color(), "running"),
+                    Some(true) => (v.weak_text_color(), "done"),
+                    Some(false) => (v.error_fg_color, "failed or denied"),
+                };
+                let header = RichText::new(format!("{name}  {target}")).monospace().color(color);
+                ui.scope(|ui| {
+                    fold(ui, ui.make_persistent_id((key, "tool")), header, |ui| {
+                        let args = e.text.split_once(' ').map_or("", |(_, a)| a);
+                        ui.label(RichText::new(args).monospace().weak());
+                    });
+                })
+                .response
+                .on_hover_text(state);
+            }
+            Kind::ToolResult => {
+                if let Some(diff) = &e.diff {
+                    let (added, removed) = e.diff_counts;
+                    let header = RichText::new(format!("Changes  +{added} −{removed}")).weak();
+                    fold(ui, ui.make_persistent_id((key, "diff")), header, |ui| diff_view::show(ui, ("entry_diff", key.1), diff, 400.0));
                 }
-            });
-            if confirming.as_ref() == Some(id) {
+            }
+            Kind::Notice => {
+                ui.label(RichText::new(&e.text).small().weak());
+            }
+            Kind::Error => {
+                ui.colored_label(v.error_fg_color, &e.text);
+            }
+            Kind::Checkpoint => {
+                let Some(id) = &e.checkpoint else { return };
                 ui.horizontal(|ui| {
-                    ui.label("Put the folder's files back as they were here? Files created since are deleted. You can undo.");
-                    if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
-                        *restore = Some(id.clone());
-                        *confirming = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        *confirming = None;
+                    ui.label(RichText::new(&e.text).small().weak());
+                    let button = ui.add_enabled(can_restore, egui::Button::new(RichText::new("Restore files…").small()).frame(false));
+                    if button.on_disabled_hover_text("Available once the run has ended").clicked() {
+                        *confirming = Some(id.clone());
                     }
                 });
+                if confirming.as_ref() == Some(id) {
+                    ui.horizontal(|ui| {
+                        ui.label("Put the folder's files back as they were here? Files created since are deleted. You can undo.");
+                        if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
+                            *restore = Some(id.clone());
+                            *confirming = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            *confirming = None;
+                        }
+                    });
+                }
             }
         }
     });

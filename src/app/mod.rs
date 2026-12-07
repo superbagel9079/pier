@@ -13,7 +13,7 @@ use eframe::egui::{self, RichText};
 use pier::awake::KeepAwake;
 use pier::presets::{self, Preset};
 use pier::recent;
-use pier::session::state::Attention;
+use pier::session::state::{Attention, State};
 use pier::workspace::{Launch, Workspace};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -79,6 +79,8 @@ fn ago(secs: u64) -> String {
 pub struct PierApp {
     ws: Workspace,
     resume: resume::ResumeWindow,
+    /// Parsed Markdown of the answers on screen, shared by the tabs.
+    markdown: egui_commonmark::CommonMarkCache,
     /// presets.json, read when the Presets menu opens; an error is shown, not hidden.
     presets: Result<Vec<Preset>, String>,
     /// Window title last sent, so it is only re-sent when it changes.
@@ -97,6 +99,7 @@ impl PierApp {
         Self {
             ws: Workspace::new(pi_args, recent::path()),
             resume: Default::default(),
+            markdown: Default::default(),
             presets: Ok(vec![]),
             title: String::new(),
             awake: KeepAwake::default(),
@@ -208,9 +211,15 @@ impl PierApp {
             ui.horizontal_wrapped(|ui| {
                 let (mut select, mut close) = (None, None);
                 for (i, tab) in self.ws.tabs.iter().enumerate() {
+                    // A tab that needs a look takes its state's color; a quiet one keeps the text color.
                     let (state, color) = status_bar::state_style(tab.t.state(), ui.visuals());
-                    ui.label(RichText::new("●").color(color)).on_hover_text(state);
-                    if ui.selectable_label(i == self.ws.active, tab.title()).clicked() {
+                    let title = RichText::new(tab.title());
+                    let title = if matches!(tab.t.state(), State::Running | State::Blocked | State::Failed | State::Crashed) {
+                        title.color(color)
+                    } else {
+                        title
+                    };
+                    if ui.selectable_label(i == self.ws.active, title).on_hover_text(state).clicked() {
                         select = Some(i);
                     }
                     if ui.small_button("×").on_hover_text("Close tab (stops its Pi)").clicked() {
@@ -279,7 +288,7 @@ impl eframe::App for PierApp {
             status_bar::footer(tab, ui);
             composer::show(tab, ui);
             approvals::show(tab, ui);
-            transcript_view::show(tab, ui);
+            transcript_view::show(tab, ui, &mut self.markdown);
         } else {
             self.start_screen(ui);
         }

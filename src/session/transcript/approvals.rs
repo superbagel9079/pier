@@ -71,7 +71,7 @@ pub struct Approval {
 
 fn outside_warning(targets: &[String], guessed: bool) -> String {
     let how = if guessed { " (possibly, from the command text)" } else { "" };
-    format!("⚠ Outside the working folder{how}: {}", targets.join(", "))
+    format!("Outside the working folder{how}: {}", targets.join(", "))
 }
 
 impl Transcript {

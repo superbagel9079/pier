@@ -22,13 +22,13 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.strong(&a.title);
         for why in &a.risks {
-            ui.colored_label(ui.visuals().error_fg_color, format!("⚠ Risky: {why}"));
+            ui.colored_label(ui.visuals().error_fg_color, format!("Risky: {why}"));
         }
         if let Some(warning) = &a.outside {
             ui.colored_label(ui.visuals().error_fg_color, warning);
         }
         if a.unchecked {
-            ui.weak("ℹ Folder not checked for this tool");
+            ui.weak("Folder not checked for this tool");
         }
         if !a.message.is_empty() {
             // Keyed by the approval: each one opens at its first line, not where the previous one was scrolled.

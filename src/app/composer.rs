@@ -1,7 +1,7 @@
 //! Bottom editor: send a prompt, or steer while a run is going. Typing `/` opens a palette of Pi's commands, `@` one
 //! of the project's files. Images come by pasting (Ctrl+V), dropping a file on the window, or Attach image….
 
-use eframe::egui;
+use eframe::egui::{self, RichText};
 use pier::attach::Image;
 use pier::complete::{self, SHOWN_MAX};
 use pier::session::state::State;
@@ -150,7 +150,7 @@ fn attachments(tab: &mut Tab, ui: &mut egui::Ui) {
         let mut remove = None;
         for (i, img) in tab.images.iter().enumerate() {
             let kb = img.bytes.div_ceil(1024);
-            ui.label(format!("🖼 {} ({kb} KB)", img.name));
+            ui.label(RichText::new(format!("{}  {kb} KB", img.name)).weak());
             if ui.small_button("×").on_hover_text("Remove this image").clicked() {
                 remove = Some(i);
             }
