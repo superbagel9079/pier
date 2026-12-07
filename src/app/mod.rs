@@ -10,6 +10,7 @@ mod new_page;
 #[cfg(test)]
 mod preview;
 mod queue_view;
+mod settings_page;
 mod sidebar;
 mod status_bar;
 pub mod style;
@@ -20,6 +21,7 @@ use pier::awake::KeepAwake;
 use pier::presets::{self, Preset};
 use pier::recent;
 use pier::session::state::Attention;
+use pier::settings::Settings;
 use pier::workspace::{Launch, Workspace};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -97,13 +99,19 @@ pub struct PierApp {
     awake: KeepAwake,
     /// Set once Windows refused the hold: reported once, not retried every frame.
     awake_failed: bool,
-    /// The window's own background is set once, on the first frame.
+    /// The window's own background is set once, on the first frame (and again when the theme changes).
     background_set: bool,
+    settings: Settings,
+    /// The settings file could not be read or saved; shown on the Settings page.
+    settings_error: Option<String>,
+    /// The Settings page replaces the middle column while open.
+    settings_open: bool,
 }
 
 impl PierApp {
-    pub fn new(pi_args: Vec<String>) -> Self {
-        std::thread::spawn(|| pier::checkpoint::prune(&pier::checkpoint::dir(), pier::checkpoint::KEPT_FOR));
+    pub fn new(pi_args: Vec<String>, settings: Settings, settings_error: Option<String>) -> Self {
+        let kept = Duration::from_secs(settings.restore_points_days.max(1) * 24 * 3600);
+        std::thread::spawn(move || pier::checkpoint::prune(&pier::checkpoint::dir(), kept));
         Self {
             ws: Workspace::new(pi_args, recent::path()),
             history: Default::default(),
@@ -114,6 +122,9 @@ impl PierApp {
             awake: KeepAwake::default(),
             awake_failed: false,
             background_set: false,
+            settings,
+            settings_error,
+            settings_open: false,
         }
     }
 
@@ -131,7 +142,11 @@ impl PierApp {
             let v = i.viewport();
             v.focused.unwrap_or(true) && !v.minimized.unwrap_or(false) && !v.occluded.unwrap_or(false)
         });
-        if let Some(why) = self.ws.attention(focused) {
+        let wanted = |why: &Attention| match why {
+            Attention::Approval => self.settings.flash_when_approval,
+            Attention::RunEnded => self.settings.flash_when_done,
+        };
+        if let Some(why) = self.ws.attention(focused).filter(wanted) {
             let kind = match why {
                 Attention::Approval => egui::UserAttentionType::Critical,
                 Attention::RunEnded => egui::UserAttentionType::Informational,
@@ -199,7 +214,7 @@ impl eframe::App for PierApp {
         }
         self.call_attention(ctx);
         if !self.awake_failed
-            && let Err(e) = self.awake.set(self.ws.any_running())
+            && let Err(e) = self.awake.set(self.settings.keep_awake && self.ws.any_running())
         {
             self.awake_failed = true;
             if let Some(tab) = self.ws.active_tab() {
@@ -232,7 +247,9 @@ impl PierApp {
         if info_shown {
             info::show(&mut self.ws, ui);
         }
-        if self.new_page.is_some() || self.ws.tabs.is_empty() {
+        if self.settings_open {
+            self.settings_page(ui);
+        } else if self.new_page.is_some() || self.ws.tabs.is_empty() {
             self.new_page(ui);
         } else if let Some(tab) = self.ws.active_tab() {
             if status_bar::show(tab, ui, !info_shown, narrow) {
@@ -241,8 +258,8 @@ impl PierApp {
             let Some(tab) = self.ws.active_tab() else { return };
             queue_view::show(tab, ui);
             status_bar::footer(tab, ui);
-            composer::show(tab, ui);
-            transcript_view::show(tab, ui);
+            composer::show(tab, ui, self.settings.send_with_ctrl_enter);
+            transcript_view::show(tab, ui, self.settings.fold_runs);
         }
     }
 }

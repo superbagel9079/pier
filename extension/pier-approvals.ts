@@ -10,8 +10,9 @@ import { fileURLToPath } from "node:url";
 const READ_ONLY = new Set(["read", "grep", "find", "ls"]);
 // Shell tools: their paths can only be guessed from the command text.
 const SHELLS = new Set(["bash", "powershell"]);
-// Pi auto-resolves the dialog to "not confirmed" after this; Pier shows the countdown.
-const TIMEOUT_MS = 60_000;
+// Pi auto-resolves the dialog to "not confirmed" after this; Pier shows the countdown. Pier's setting, passed in the
+// environment; 0 means never (no timeout); missing or invalid: 60 s.
+const TIMEOUT_MS = approvalTimeout(process.env.PIER_APPROVAL_TIMEOUT_MS);
 // Version of the structured JSON dialog message Pier reads.
 const ENVELOPE_VERSION = 1;
 // Shell paths that are not files the agent writes to.
@@ -45,6 +46,13 @@ const RISKS: [RegExp, string][] = [
 ];
 // Same set as Pi's own path normalization.
 const UNICODE_SPACES = /[  -​  　﻿]/g;
+
+/** The approval timeout in ms from Pier's setting: undefined (Pi waits forever) for 0, 60 s when missing or invalid. */
+export function approvalTimeout(raw: string | undefined): number | undefined {
+	const ms = Number(raw ?? "60000");
+	if (!Number.isFinite(ms) || ms < 0 || raw?.trim() === "") return 60_000;
+	return ms === 0 ? undefined : ms;
+}
 
 function home(): string {
 	return process.env.USERPROFILE ?? process.env.HOME ?? homedir();

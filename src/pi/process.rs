@@ -74,6 +74,8 @@ impl Process {
     ) -> std::io::Result<Self> {
         let mut cmd = pi_command();
         cmd.args(["--mode", "rpc", "-e"]).arg(approvals_extension()?).args(extra_args);
+        let timeout = crate::settings::APPROVAL_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        cmd.env("PIER_APPROVAL_TIMEOUT_MS", timeout.to_string()); // read by the approval extension
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }

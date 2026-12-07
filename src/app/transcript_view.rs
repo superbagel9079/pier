@@ -39,12 +39,13 @@ enum Place {
     Hidden,
 }
 
-fn places(ui: &egui::Ui, tab_id: u64, entries: &[Entry], runs: &[Run], live: bool) -> Vec<Place> {
+/// `fold`: a finished run starts folded (setting); a click opens or folds it either way.
+fn places(ui: &egui::Ui, tab_id: u64, entries: &[Entry], runs: &[Run], live: bool, fold: bool) -> Vec<Place> {
     let mut places = vec![Place::Shown; entries.len()];
     for (r, run) in runs.iter().enumerate() {
         // The run Pi works on stays open; a finished one folds unless it was opened.
         let working = live && r == runs.len() - 1;
-        let open = working || ui.data(|d| d.get_temp::<bool>(run_id(tab_id, run.user))).unwrap_or(false);
+        let open = working || ui.data(|d| d.get_temp::<bool>(run_id(tab_id, run.user))).unwrap_or(!fold);
         for (i, e) in entries.iter().enumerate().take(run.end).skip(run.user + 1) {
             places[i] = if Some(i) == run.first_step && !working {
                 Place::Summary { run: r, open }
@@ -63,7 +64,7 @@ pub(super) fn confirm_id(tab_id: u64) -> egui::Id {
     egui::Id::NULL.with(("restore_confirm", tab_id))
 }
 
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
+pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
     egui::CentralPanel::default().show(ui, |ui| {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
         let confirm_id = confirm_id(tab.id);
@@ -93,7 +94,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
 
         let live = tab.t.state().is_running();
         let runs = runs(entries);
-        let places = places(ui, tab.id, entries, &runs, live);
+        let places = places(ui, tab.id, entries, &runs, live, fold);
         for (h, p) in heights.rows.iter_mut().zip(&places) {
             if *p == Place::Hidden {
                 *h = 0.0;

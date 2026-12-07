@@ -1,0 +1,142 @@
+//! Pier's settings, in `%APPDATA%\pier\settings.json`. Changed from the Settings page; every field has a default, so
+//! a missing file or a missing key is fine, and a key from a newer Pier is ignored.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Corners {
+    Square,
+    Slight,
+    Round,
+}
+
+impl Corners {
+    pub fn radius(self) -> u8 {
+        match self {
+            Corners::Square => 0,
+            Corners::Slight => 3,
+            Corners::Round => 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Renderer {
+    /// DirectX 12, falling back to OpenGL when it does not start.
+    Wgpu,
+    /// Less memory; froze one PC on resize (Intel Arc driver).
+    OpenGl,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub theme: Theme,
+    /// Percent of the normal size.
+    pub text_size: u16,
+    pub corners: Corners,
+    /// A finished run's steps fold into one line.
+    pub fold_runs: bool,
+    /// Ctrl+Enter sends and Enter makes a new line (instead of the other way round).
+    pub send_with_ctrl_enter: bool,
+    pub flash_when_done: bool,
+    pub flash_when_approval: bool,
+    /// Windows does not sleep while Pi works.
+    pub keep_awake: bool,
+    /// An unanswered approval is denied after this many seconds; 0: never.
+    pub auto_deny_secs: u64,
+    pub restore_points_days: u64,
+    pub renderer: Renderer,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            text_size: 100,
+            corners: Corners::Round,
+            fold_runs: true,
+            send_with_ctrl_enter: false,
+            flash_when_done: true,
+            flash_when_approval: true,
+            keep_awake: true,
+            auto_deny_secs: 60,
+            restore_points_days: 30,
+            renderer: Renderer::Wgpu,
+        }
+    }
+}
+
+/// The values the page offers; a hand-edited file may hold others, which still work.
+pub const TEXT_SIZES: [u16; 4] = [90, 100, 110, 125];
+pub const AUTO_DENY: [u64; 4] = [30, 60, 120, 0];
+pub const RESTORE_DAYS: [u64; 3] = [7, 30, 90];
+
+/// The auto-deny delay new Pi processes get (they read it from `PIER_APPROVAL_TIMEOUT_MS`); set from the settings.
+pub static APPROVAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
+
+impl Settings {
+    /// Pushes what the core reads to where it reads it.
+    pub fn publish(&self) {
+        APPROVAL_TIMEOUT_MS.store(self.auto_deny_secs.saturating_mul(1000), Ordering::Relaxed);
+    }
+}
+
+pub fn path() -> PathBuf {
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("settings.json")
+}
+
+/// No file: the defaults. A broken file: the defaults and the error to show (the file is left as it is).
+pub fn load(path: &Path) -> (Settings, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(s) => (s, None),
+            Err(e) => (Settings::default(), Some(format!("{} is invalid, defaults used: {e}", path.display()))),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
+        Err(e) => (Settings::default(), Some(format!("cannot read {}: {e}", path.display()))),
+    }
+}
+
+pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    crate::files::write_atomic(path, text.as_bytes()).map_err(|e| format!("settings not saved: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_settings_come_back_and_gaps_take_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("pier-settings-{}", std::process::id()));
+        let p = dir.join("settings.json");
+        assert_eq!(load(&p), (Settings::default(), None), "no file: defaults, no error");
+
+        let s = Settings { theme: Theme::Light, auto_deny_secs: 0, renderer: Renderer::OpenGl, ..Default::default() };
+        save(&p, &s).unwrap();
+        assert_eq!(load(&p), (s, None));
+
+        std::fs::write(&p, r#"{"textSize":125,"fromANewerPier":true}"#).unwrap();
+        assert_eq!(load(&p).0, Settings { text_size: 125, ..Default::default() });
+
+        std::fs::write(&p, "{ not json").unwrap();
+        let (s, err) = load(&p);
+        assert_eq!(s, Settings::default());
+        assert!(err.unwrap().contains("invalid"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

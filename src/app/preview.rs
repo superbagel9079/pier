@@ -66,11 +66,14 @@ fn shoot(name: &str, size: egui::Vec2, dark: bool, setup: impl FnOnce(&mut PierA
         awake: Default::default(),
         awake_failed: false,
         background_set: true,
+        settings: Default::default(),
+        settings_error: None,
+        settings_open: false,
     };
     setup(&mut app);
     let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
-            super::style::apply(ui.ctx());
+            super::style::apply(ui.ctx(), &Default::default());
         }
         ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
         app.draw(ui);
@@ -101,5 +104,13 @@ fn preview() {
     shoot("new-with-tabs", egui::vec2(1200.0, 820.0), false, |app| {
         tabs(true)(app);
         app.new_page = Some(Default::default());
+    });
+    shoot("settings", egui::vec2(1200.0, 1000.0), true, |app| {
+        tabs(true)(app);
+        app.settings_open = true;
+    });
+    shoot("settings-light", egui::vec2(900.0, 1000.0), false, |app| {
+        tabs(true)(app);
+        app.settings_open = true;
     });
 }

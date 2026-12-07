@@ -2,6 +2,7 @@
 //! with egui's own widgets; this file only sets how they look, for the light and the dark theme.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Shadow, Stroke, TextStyle};
+use pier::settings::{self, Settings};
 use std::sync::Arc;
 
 /// The theme's colors; everything else is mixed from them.
@@ -57,17 +58,15 @@ impl Theme {
     }
 }
 
-/// One radius for every box: buttons, fields, cards, menus.
-pub const RADIUS: u8 = 6;
-
-fn visuals(dark: bool) -> egui::Visuals {
+/// One radius for every box (buttons, fields, cards, menus), from the Corners setting.
+fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     let t = Theme::of(dark);
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let corner = CornerRadius::same(RADIUS);
+    let corner = CornerRadius::same(radius);
     v.panel_fill = t.bg;
     v.window_fill = t.side;
     v.window_stroke = Stroke::NONE;
-    v.window_corner_radius = CornerRadius::same(RADIUS + 2);
+    v.window_corner_radius = CornerRadius::same(radius + 2);
     v.menu_corner_radius = corner;
     v.window_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 40 }) };
     v.popup_shadow = Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 30 }) };
@@ -135,11 +134,10 @@ fn fonts() -> FontDefinitions {
     fonts
 }
 
-/// Sets Pier's look on `ctx`, for both themes; egui follows the system's light or dark choice.
-pub fn apply(ctx: &egui::Context) {
+/// Sets Pier's look on `ctx`, for both themes, and what the settings choose: theme, text size, corners.
+pub fn apply(ctx: &egui::Context, settings: &Settings) {
     ctx.set_fonts(fonts());
-    ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
-    ctx.set_visuals_of(egui::Theme::Light, visuals(false));
+    apply_settings(ctx, settings);
     ctx.all_styles_mut(|s| {
         use egui::FontId;
         s.text_styles = [
@@ -156,6 +154,19 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.window_margin = egui::Margin::same(12);
         s.spacing.menu_margin = egui::Margin::same(6);
     });
+}
+
+/// What the settings change in the look; cheap, called again on each change.
+pub fn apply_settings(ctx: &egui::Context, s: &Settings) {
+    let radius = s.corners.radius();
+    ctx.set_visuals_of(egui::Theme::Dark, visuals(true, radius));
+    ctx.set_visuals_of(egui::Theme::Light, visuals(false, radius));
+    ctx.set_theme(match s.theme {
+        settings::Theme::System => egui::ThemePreference::System,
+        settings::Theme::Dark => egui::ThemePreference::Dark,
+        settings::Theme::Light => egui::ThemePreference::Light,
+    });
+    ctx.set_zoom_factor(f32::from(s.text_size.clamp(50, 300)) / 100.0);
 }
 
 #[cfg(test)]

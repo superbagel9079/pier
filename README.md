@@ -8,7 +8,7 @@ Written in Rust with egui, Pier stays light: about 215 MB of RAM at idle with it
 (measured with `tools/measure-ram.ps1`).
 
 Renderers: wgpu on DirectX 12 first. If it cannot start, on old graphics, Pier falls back to
-egui's own OpenGL renderer (OpenGL 2.0 and up). That one uses about 90 MB; set `PIER_RENDERER=glow` to always use
+egui's own OpenGL renderer (OpenGL 2.0 and up). That one uses about 90 MB; choose OpenGL under Settings > Advanced (or set `PIER_RENDERER=glow`) to always use
 it. It is not the default because it froze a whole PC on window resize with an Intel Arc GPU.
 
 ## What Pier does

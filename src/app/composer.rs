@@ -15,7 +15,8 @@ enum Pick {
     File(String),
 }
 
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
+/// `ctrl_enter`: Ctrl+Enter sends and Enter makes a new line (setting).
+pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
     take_images(tab, ui);
     let editor_id = ui.make_persistent_id(("composer_editor", tab.id));
 
@@ -54,8 +55,10 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
         pick = Some(first.clone());
     }
 
-    // Enter sends, Shift+Enter starts a new line: taken before the editor would insert the line break.
-    let enter = ui.memory(|m| m.has_focus(editor_id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    // Enter sends and Shift+Enter starts a new line, or Ctrl+Enter sends (setting): taken before the editor would insert the line break.
+    let send_keys = if ctrl_enter { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
+    let enter = ui.memory(|m| m.has_focus(editor_id)) && ui.input_mut(|i| i.consume_key(send_keys, egui::Key::Enter));
+    let (send_key, new_line) = if ctrl_enter { ("Ctrl+Enter", "Enter") } else { ("Enter", "Shift+Enter") };
 
     egui::Panel::bottom("input").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(12)).show(ui, |ui| {
         if tab.saving() {
@@ -77,7 +80,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
                         .background_color(card)
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Message Pi. / for commands, @ for files, Shift+Enter for a new line"),
+                        .hint_text(format!("Message Pi. / for commands, @ for files, {new_line} for a new line")),
                 );
                 ui.horizontal(|ui| {
                     if let Some(mode) = tab.mode().map(str::to_owned) {
@@ -91,7 +94,8 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
                         let running = tab.t.state().is_running();
                         let main = ui.visuals().widgets.active.weak_bg_fill;
                         let label = if running { "Steer" } else { "Send" };
-                        let hint = if running { "Pi reads it after the current tool calls (Enter)" } else { "Enter" };
+                        let hint =
+                            if running { format!("Pi reads it after the current tool calls ({send_key})") } else { send_key.to_owned() };
                         let send = ui.add_enabled(alive, egui::Button::new(label).fill(main)).on_hover_text(hint).clicked();
                         let after = running
                             && ui

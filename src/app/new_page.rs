@@ -18,6 +18,7 @@ impl PierApp {
     pub(super) fn new_page(&mut self, ui: &mut egui::Ui) {
         let mut start = false;
         let mut cancel = false;
+        let mut open_settings = false;
         let can_cancel = !self.ws.tabs.is_empty();
         let folders = self.recent_folders();
         let first = folders.first().cloned();
@@ -86,12 +87,17 @@ impl PierApp {
                     cancel |= can_cancel && ui.input(|i| i.key_pressed(egui::Key::Escape));
                     ui.add_space(6.0);
                     ui.weak("Pi starts in the folder, Supervised: every write and command waits for your approval.");
+                    if !can_cancel {
+                        ui.add_space(24.0);
+                        open_settings = ui.add(egui::Button::new(RichText::new("Settings").weak()).frame(false)).clicked();
+                    }
                 });
             });
         });
         if cancel {
             self.new_page = None;
         }
+        self.settings_open |= open_settings;
         if start {
             let page = self.new_page.take().unwrap_or_default();
             let Some(folder) = page.folder else { return };

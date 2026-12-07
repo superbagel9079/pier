@@ -47,6 +47,12 @@ const check = (ok, what) => {
   console.log(ok ? "ok  " : "FAIL", what);
 };
 
+// Pier's auto-deny setting, from the environment.
+check(mod.approvalTimeout(undefined) === 60000, "no setting: 60 s");
+check(mod.approvalTimeout("120000") === 120000, "setting in ms is used");
+check(mod.approvalTimeout("0") === undefined, "0: never auto-deny");
+check(mod.approvalTimeout("soon") === 60000 && mod.approvalTimeout("-5") === 60000 && mod.approvalTimeout(" ") === 60000, "invalid: 60 s");
+
 /** Runs the tool_call handler; returns the dialog title, the parsed structured message and the handler's result. */
 async function call(toolName, input, answer = false, where = cwd) {
   let title = null;

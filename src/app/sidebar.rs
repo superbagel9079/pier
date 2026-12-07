@@ -35,6 +35,7 @@ impl PierApp {
     /// The column's contents, also shown in the "Conversations" menu of a narrow window.
     pub(super) fn conversations(&mut self, ui: &mut egui::Ui) {
         if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("New conversation")).clicked() {
+            self.settings_open = false;
             self.new_page = Some(super::new_page::NewPage { folder: self.ws.active_folder(), ..Default::default() });
         }
         ui.horizontal(|ui| {
@@ -49,6 +50,13 @@ impl PierApp {
             ui.weak("Sleep blocked").on_hover_text("A run is in progress: Windows will not sleep until it ends.");
         }
         ui.add_space(8.0);
+        // The Settings link stays at the bottom; the lists scroll above it.
+        egui::Panel::bottom("sidebar_bottom").frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
+            ui.add_space(6.0);
+            if ui.add(egui::Button::new("Settings").frame_when_inactive(false).selected(self.settings_open)).clicked() {
+                self.settings_open = !self.settings_open;
+            }
+        });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             self.open_tabs(ui);
             self.history(ui);
@@ -90,6 +98,7 @@ impl PierApp {
         if let Some(i) = select {
             self.ws.active = i;
             self.new_page = None;
+            self.settings_open = false;
         }
         if let Some(i) = close {
             self.ws.close(i);

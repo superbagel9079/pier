@@ -9,21 +9,25 @@ use eframe::Renderer;
 
 fn main() -> eframe::Result {
     let pi_args: Vec<String> = std::env::args().skip(1).collect();
+    let (settings, settings_error) = pier::settings::load(&pier::settings::path());
+    settings.publish();
     let run = |renderer| {
         // run_and_return: the event loop survives a failed start, so another renderer can be tried.
         let options = eframe::NativeOptions { renderer, run_and_return: true, ..Default::default() };
         let args = pi_args.clone();
+        let (settings, error) = (settings.clone(), settings_error.clone());
         eframe::run_native(
             "Pier",
             options,
             Box::new(move |cc| {
-                app::style::apply(&cc.egui_ctx);
-                Ok(Box::new(app::PierApp::new(args)))
+                app::style::apply(&cc.egui_ctx, &settings);
+                Ok(Box::new(app::PierApp::new(args, settings, error)))
             }),
         )
     };
-    // OpenGL uses less RAM but froze a whole PC on resize (Intel Arc driver): fallback or PIER_RENDERER=glow only.
-    if std::env::var("PIER_RENDERER").is_ok_and(|r| r.eq_ignore_ascii_case("glow")) {
+    // OpenGL uses less RAM but froze a whole PC on resize (Intel Arc driver): fallback, the setting, or PIER_RENDERER=glow.
+    let glow = settings.renderer == pier::settings::Renderer::OpenGl;
+    if glow || std::env::var("PIER_RENDERER").is_ok_and(|r| r.eq_ignore_ascii_case("glow")) {
         return run(Renderer::Glow);
     }
     // wgpu is built with DirectX 12 only; GPUs without it fall back to egui's OpenGL 2.0 renderer.
