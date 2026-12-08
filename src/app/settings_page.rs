@@ -5,7 +5,7 @@
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
-use pier::settings::{self, AUTO_DENY, Corners, Gradient, GrainSize, Look, Material, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
+use pier::settings::{self, AUTO_DENY, Corners, Gradient, Look, Material, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
 
 /// The pages: key, title, icon, group, what it is for.
 const PAGES: [(&str, &str, icons::Icon, &str, &str); 6] = [
@@ -345,7 +345,7 @@ fn dropdown_of<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, values: &[
 fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> {
     let snapshot = s.clone();
     // Rows shown only while another setting is on.
-    let (grain_on, see_through) = (snapshot.grain, snapshot.material.see_through());
+    let see_through = snapshot.material.see_through();
     let row = |page, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row { page, section: "", wide: false, title, help, control };
     let under = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
         page: "appearance",
@@ -380,9 +380,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         gradient,
         gradient_intensity,
         gradient_colors,
-        grain,
-        grain_strength,
-        grain_size,
+        dither,
         material,
         opacity,
         gradient_around,
@@ -465,38 +463,13 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         ),
         under(
             "Gradient",
-            "Grain",
-            "A fine texture over it, as on paper.",
+            "Dithering",
+            "Smooths the gradient: no visible bands between its shades. Invisible otherwise.",
             Box::new(move |ui| {
-                style::switch(ui, grain, "Grain");
+                style::switch(ui, dither, "Dithering");
             }),
         ),
     ]);
-    // The grain's own settings, while it is on.
-    if grain_on {
-        rows.extend([
-            under(
-                "Gradient",
-                "Grain strength",
-                "From barely there to strong.",
-                Box::new(move |ui| {
-                    style::slider(ui, grain_strength, 5..=100, "Grain strength");
-                }),
-            ),
-            under(
-                "Gradient",
-                "Grain size",
-                "Fine as paper, or coarser as film.",
-                Box::new(move |ui| {
-                    style::segmented(
-                        ui,
-                        grain_size,
-                        &[(GrainSize::Fine, "Fine"), (GrainSize::Medium, "Medium"), (GrainSize::Coarse, "Coarse")],
-                    );
-                }),
-            ),
-        ]);
-    }
     rows.extend([
         under(
             "Gradient",

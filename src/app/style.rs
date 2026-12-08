@@ -345,6 +345,9 @@ pub fn theme(ui: &egui::Ui) -> Theme {
     Theme::of(ui.visuals().dark_mode)
 }
 
+/// How full a glyph's edges are drawn, in dark and in light: coverage raised to this.
+const TEXT_GAMMA: (f32, f32) = (0.4, 0.8);
+
 /// One radius for every box (buttons, fields, cards, menus), from the Corners setting.
 fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     let t = Theme::of(dark);
@@ -370,6 +373,9 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     v.selection.stroke = Stroke::new(1.0, t.fg);
     // The text cursor in the theme's accent, not egui's own blue.
     v.text_cursor.stroke = Stroke::new(2.0, t.accent);
+    // Thin text came out greyer than titles of the same colour: a glyph's edges are drawn a little fuller (egui's own
+    // curves are about 0.5 in dark and 1.0 in light).
+    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if dark { TEXT_GAMMA.0 } else { TEXT_GAMMA.1 });
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = false;
     v.striped = false;
@@ -497,7 +503,7 @@ pub fn backdrop(ui: &egui::Ui) -> egui::layers::ShapeIdx {
 }
 
 /// The window's backdrop: the background colour, and the gradient (pier-interface's) over `lit`, the whole window or
-/// only the conversation when it does not go around; the grain over it.
+/// only the conversation when it does not go around, dithered if asked.
 /// `see_through`: the window was made see-through when it opened, so the material shows under what is not opaque.
 pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings, lit: egui::Rect, see_through: bool) {
     let t = theme(ui);
@@ -508,10 +514,10 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
     for v in &mut gradient.vertices {
         v.color = v.color.gamma_multiply(keep);
     }
-    let mut shapes = vec![egui::Shape::rect_filled(window, 0, t.bg.gamma_multiply(keep)), gradient.into()];
-    if s.grain {
-        shapes.push(grain(ui.ctx(), lit, s.grain_strength, s.grain_size.scale()));
+    if s.dither && s.gradient != Gradient::Off {
+        dither(ui.ctx(), &mut gradient, &t);
     }
+    let shapes = vec![egui::Shape::rect_filled(window, 0, t.bg.gamma_multiply(keep)), gradient.into()];
     ui.ctx().layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
 }
 
@@ -578,32 +584,44 @@ pub fn gradient_mesh(t: &Theme, s: &Settings, rect: egui::Rect, n: usize, least:
     mesh
 }
 
-/// A noise over `rect`, as on paper: a small tile of light and dark specks, repeated. `strength` in percent, `scale`
-/// the points each speck covers.
-fn grain(ctx: &egui::Context, rect: egui::Rect, strength: u8, scale: f32) -> egui::Shape {
-    const SIZE: usize = 128;
-    let id = egui::Id::NULL.with("grain_v2");
+/// Draws `mesh` (the gradient) through a tile of noise, one texel per screen pixel, so the rounding to 8 bits falls
+/// either way from pixel to pixel and the gradient shows no bands. Each texel is white with an alpha just under one:
+/// premultiplied, the blend gives the gradient's colour plus that small share of the background painted under it, a
+/// noise added before the rounding and as large wherever the gradient is light or dark. It is worth about a colour
+/// level and a half: a larger share of a dark background, a smaller of a light one.
+fn dither(ctx: &egui::Context, mesh: &mut egui::Mesh, t: &Theme) {
+    const SIZE: usize = 64;
+    let level = (u16::from(t.bg.r()) + u16::from(t.bg.g()) + u16::from(t.bg.b())) as f32 / 3.0;
+    let depth = dither_depth(level);
+    let id = egui::Id::NULL.with(("dither", depth));
     let texture = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let mut seed = 0x2545_F491_u32;
         let pixels = (0..SIZE * SIZE)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                // Up to 42 of 255 at full strength; the old fixed grain was about a third of that.
-                let alpha = (seed >> 24) as u8 / 6;
-                if seed & 1 == 0 { Color32::from_black_alpha(alpha) } else { Color32::from_white_alpha(alpha) }
+            .map(|i| {
+                let alpha = 255 - (noise(i % SIZE, i / SIZE) * f32::from(depth)).round() as u8;
+                Color32::from_rgba_premultiplied(255, 255, 255, alpha)
             })
             .collect();
         let image = egui::ColorImage::new([SIZE, SIZE], pixels);
-        let texture = ctx.load_texture("grain", image, egui::TextureOptions::NEAREST_REPEAT);
+        let texture = ctx.load_texture("dither", image, egui::TextureOptions::NEAREST_REPEAT);
         ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
         texture
     });
-    let mut mesh = egui::Mesh::with_texture(texture.id());
-    let uv = egui::Rect::from_min_size(egui::Pos2::ZERO, rect.size() / (SIZE as f32 * scale.max(1.0)));
-    mesh.add_rect_with_uv(rect, uv, Color32::WHITE.gamma_multiply(f32::from(strength.min(100)) / 100.0));
-    mesh.into()
+    let texels = ctx.pixels_per_point() / SIZE as f32;
+    mesh.texture_id = texture.id();
+    for v in &mut mesh.vertices {
+        v.uv = (v.pos.to_vec2() * texels).to_pos2();
+    }
+}
+
+/// How far under opaque the dither's texels go, in 255ths, over a background of `level` (0 to 255): a colour level
+/// and a half of it, at least one.
+fn dither_depth(level: f32) -> u8 {
+    (1.5 * 255.0 / level.max(8.0)).round().clamp(1.0, 24.0) as u8
+}
+
+/// Interleaved gradient noise (Jimenez, 2014) at a texel, 0 to 1: no pattern the eye picks up, unlike a Bayer matrix.
+fn noise(x: usize, y: usize) -> f32 {
+    (52.982_918_f32 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract()
 }
 
 /// A hairline down the right of `rect` (a column: the rail, the settings menu).
@@ -1190,6 +1208,18 @@ mod tests {
             assert_eq!(alphas[0], 255);
             assert_eq!(alphas.last(), Some(&0));
         });
+    }
+
+    #[test]
+    fn the_dither_is_a_level_and_a_half_over_any_background() {
+        for level in [20.0, 60.0, 128.0, 240.0] {
+            let added = level * f32::from(super::dither_depth(level)) / 255.0;
+            assert!((1.0..=2.0).contains(&added), "{level}: {added}");
+        }
+        let all: Vec<f32> = (0..64).flat_map(|y| (0..64).map(move |x| super::noise(x, y))).collect();
+        assert!(all.iter().all(|n| (0.0..1.0).contains(n)));
+        let mean = all.iter().sum::<f32>() / all.len() as f32;
+        assert!((0.45..0.55).contains(&mean), "{mean}");
     }
 
     #[test]

@@ -254,8 +254,15 @@ fn preview() {
         app.settings.gradient = pier::settings::Gradient::Glow;
         app.settings.gradient_intensity = 40;
         app.settings.gradient_around = false;
-        app.settings.grain = true;
     });
+    // A vivid gradient with and without dithering: the bands between its shades, then none.
+    for (name, dither) in [("gradient-banded", false), ("gradient-dithered", true)] {
+        shoot(name, egui::vec2(1200.0, 820.0), true, move |app| {
+            app.settings.gradient = pier::settings::Gradient::Glow;
+            app.settings.gradient_intensity = 60;
+            app.settings.dither = dither;
+        });
+    }
     // A dropdown open: its menu as wide as its button.
     let mut open = harness(egui::vec2(1200.0, 700.0), true, page("approvals"), |app| app.settings_open = true);
     open.get_by_label("1 min").click();
@@ -289,10 +296,9 @@ fn preview() {
         hovered.run_steps(40);
         save(&mut hovered, name);
     }
-    // Appearance with the grain on and Mica chosen: their own rows show (strength, size, opacity).
+    // Appearance with Mica chosen: its own row shows (opacity).
     shoot_on("settings-appearance-glass", egui::vec2(1200.0, 1900.0), true, page("appearance"), |app| {
         app.settings_open = true;
-        app.settings.grain = true;
         app.settings.material = pier::settings::Material::Mica;
     });
     // Settings scrolled half way: the page fades out at both edges, with no scrollbar.

@@ -95,26 +95,6 @@ impl Material {
     }
 }
 
-/// How coarse the grain is.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GrainSize {
-    Fine,
-    Medium,
-    Coarse,
-}
-
-impl GrainSize {
-    /// Screen points per speck.
-    pub fn scale(self) -> f32 {
-        match self {
-            GrainSize::Fine => 1.0,
-            GrainSize::Medium => 2.0,
-            GrainSize::Coarse => 3.0,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Renderer {
@@ -151,11 +131,8 @@ pub struct Settings {
     pub gradient_intensity: u8,
     /// The gradient's two colours; `None`: the accent's.
     pub gradient_colors: Option<[[u8; 3]; 2]>,
-    /// A fine texture over the gradient.
-    pub grain: bool,
-    /// Percent: from barely there to strong.
-    pub grain_strength: u8,
-    pub grain_size: GrainSize,
+    /// The gradient is drawn through a faint noise, a colour level either way, so it shows no bands.
+    pub dither: bool,
     /// What shows behind the window; anything but Solid needs a restart to take effect from Solid, or back.
     pub material: Material,
     /// Percent of the window's background kept over the material (Solid ignores it).
@@ -185,9 +162,7 @@ impl Default for Settings {
             gradient: Gradient::Aurora,
             gradient_intensity: 21,
             gradient_colors: None,
-            grain: false,
-            grain_strength: 40,
-            grain_size: GrainSize::Fine,
+            dither: true,
             material: Material::Solid,
             opacity: 80,
             gradient_around: true,
