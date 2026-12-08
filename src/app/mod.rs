@@ -59,23 +59,35 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Clone + 'static {
 
 /// Windows paints a newly exposed area of the window (while it is being resized, before Pier draws) with the window
 /// class brush; winit sets none, so it showed black. Same color as Pier's panels, so the gap does not show.
+/// `None`, a see-through window: black, which Windows shows as transparent there. Its surface is painted at once:
+/// left as Windows made it, it lay as a light grey rectangle (the window's first size) over the material.
 #[cfg(windows)]
-fn window_background(frame: &eframe::Frame, color: egui::Color32) {
+fn window_background(frame: &eframe::Frame, color: Option<egui::Color32>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, CreateSolidBrush, GetStockObject, RDW_ERASE, RDW_ERASENOW, RDW_INVALIDATE, RedrawWindow,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::Win32(w) = handle.as_raw() else { return };
-    let rgb = u32::from(color.r()) | u32::from(color.g()) << 8 | u32::from(color.b()) << 16; // COLORREF is 0x00BBGGRR
-    // SAFETY: plain Win32 calls on Pier's own live window; the brush lives as long as the window class.
+    let hwnd = w.hwnd.get() as _;
+    // SAFETY: plain Win32 calls on Pier's own live window; the brush lives as long as the window class (a stock one
+    // always).
     unsafe {
-        let brush = CreateSolidBrush(rgb);
-        SetClassLongPtrW(w.hwnd.get() as _, GCLP_HBRBACKGROUND, brush as isize);
+        let brush = match color {
+            // COLORREF is 0x00BBGGRR.
+            Some(c) => CreateSolidBrush(u32::from(c.r()) | u32::from(c.g()) << 8 | u32::from(c.b()) << 16),
+            None => GetStockObject(BLACK_BRUSH),
+        };
+        SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+        if color.is_none() {
+            RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
+        }
     }
 }
 
 #[cfg(not(windows))]
-fn window_background(_frame: &eframe::Frame, _color: egui::Color32) {}
+fn window_background(_frame: &eframe::Frame, _color: Option<egui::Color32>) {}
 
 /// The folder's last component, or the whole path for a drive root.
 fn folder_name(folder: &Path) -> String {
@@ -260,10 +272,8 @@ impl eframe::App for PierApp {
         }
         if !self.background_set {
             self.background_set = true;
-            // A see-through window gets no class brush: it would show as a solid band while resizing.
-            if !self.see_through {
-                window_background(frame, ui.visuals().panel_fill);
-            }
+            // A see-through window gets black, transparent there: a colour would show as a solid band while resizing.
+            window_background(frame, (!self.see_through).then_some(ui.visuals().panel_fill));
             window::frame(frame, ui.visuals().dark_mode, self.see_through.then_some(self.settings.material));
         }
         self.draw(ui);

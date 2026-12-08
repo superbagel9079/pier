@@ -156,7 +156,9 @@ pub fn frame(frame: &eframe::Frame, dark: bool, material: Option<pier::settings:
     // A see-through window gets Windows' frame across all of it, where the backdrop is drawn; otherwise a frame of one
     // pixel gives the window its shadow back.
     let margins = if material.is_some_and(|m| m != Material::Clear) {
-        MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+        // From the bottom edge up, over the whole window: a frame from the top would get Windows' own caption buttons,
+        // drawn over Pier's.
+        MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 << 15 }
     } else {
         MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }
     };
