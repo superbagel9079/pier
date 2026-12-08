@@ -2,6 +2,7 @@
 //! permission mode sit in the card. Typing `/` opens a palette of Pi's commands, `@` one
 //! of the project's files. Images come by pasting (Ctrl+V), dropping a file on the window, or Attach image….
 
+use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, RichText};
 use pier::attach::Image;
@@ -16,10 +17,15 @@ enum Pick {
     File(String),
 }
 
+/// The editor of `tab_id`'s composer, for `ui` the window's root (Escape stops a run only from there or from nowhere).
+pub fn editor_id(ui: &egui::Ui, tab_id: u64) -> egui::Id {
+    ui.make_persistent_id(("composer_editor", tab_id))
+}
+
 /// `ctrl_enter`: Ctrl+Enter sends and Enter makes a new line (setting).
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
     take_images(tab, ui);
-    let editor_id = ui.make_persistent_id(("composer_editor", tab.id));
+    let editor_id = editor_id(ui, tab.id);
 
     // One palette at a time: commands while the editor starts with `/`, files while it ends with `@partial`.
     let commands = complete::commands(tab.t.commands(), &tab.input);
@@ -114,11 +120,11 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                                         alive,
                                         egui::Button::new(RichText::new("Queue for after").small()).frame_when_inactive(false),
                                     )
-                                    .on_hover_text("Pi reads it once it is done with everything else")
+                                    .tip("Pi reads it once it is done with everything else")
                                     .clicked();
                             if running {
                                 let t = style::theme(ui);
-                                ui.add(style::image(icons::LOADER_CIRCLE, 14.0).tint(t.dim)).on_hover_text("Pi is working");
+                                ui.add(style::image(icons::LOADER_CIRCLE, 14.0).tint(t.dim)).tip("Pi is working");
                             }
                             if (send || enter) && alive {
                                 tab.submit();
@@ -201,7 +207,7 @@ fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     let mut pick = false;
     egui::containers::menu::MenuButton::from_button(plus).ui(ui, |ui| {
         let item = egui::Button::image_and_text(style::image(icons::PAPERCLIP, 14.0).tint(t.dim), "Attach images…");
-        if ui.add(item).on_hover_text("PNG, JPEG, GIF or WebP; you can also paste a screenshot or drop a file").clicked() {
+        if ui.add(item).tip("PNG, JPEG, GIF or WebP; you can also paste a screenshot or drop a file").clicked() {
             pick = true;
             ui.close();
         }
@@ -229,7 +235,7 @@ pub fn send_button(ui: &mut egui::Ui, enabled: bool, hint: &str) -> bool {
     ui.painter().rect_filled(rect, style::radius(ui), fill);
     style::paint_icon(ui, icons::ARROW_UP, rect, 16.0, if enabled { t.fg } else { t.dim });
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
-    enabled && r.on_hover_text(hint).clicked()
+    enabled && r.tip(hint).clicked()
 }
 
 /// The images waiting to be sent, each with a way to take it back.
@@ -248,7 +254,7 @@ fn attachments(tab: &mut Tab, ui: &mut egui::Ui) {
             )
             .right_text(style::image(icons::X, 12.0).tint(t.dim))
             .fill(t.tint(t.fg, 0.08));
-            if ui.add(chip).on_hover_text("Remove this image").clicked() {
+            if ui.add(chip).tip("Remove this image").clicked() {
                 remove = Some(i);
             }
         }

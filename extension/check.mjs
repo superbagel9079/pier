@@ -365,6 +365,67 @@ for (const [command, why] of [
 // A path with a backslash is not a POSIX drive path, as in Pi: `/c/…\x` is not "inside" a C: folder.
 r = await call("write", { path: "/c/Users/leo/Downloads/brainstorming\\x.txt", content: "x" });
 check(r.env.outside?.length === 1, "/c/…\\x is read as Pi reads it (not mapped to C:)");
+
+// Network paths with mixed separators: Windows reads `/\host\x` and `\/host/x` as shares too.
+for (const [tool, input] of [["read", { path: String.raw`/\attacker\s\x` }], ["grep", { pattern: "x", path: String.raw`\/attacker/s` }], ["ls", { path: String.raw`/\attacker\s` }]]) {
+  m = await modeCall(tool, input);
+  check(m.asked, `${tool} ${JSON.stringify(input.path)}: a network path, asks`);
+}
+r = await call("write", { path: String.raw`/\attacker\s\x.txt`, content: "x" });
+check(r.env.outside?.length === 1 && r.env.diff?.startsWith("(preview unavailable: network path"), "write to /\\host: outside, never read");
+r = await call("bash", { command: String.raw`cat \/\/attacker/s/x` });
+check(r.env.outside?.length === 1, "bash with an escaped \\/\\/host: outside");
+r = await call("powershell", { command: String.raw`Get-Content \Windows\win.ini` });
+check(r.env.outside?.length === 1, "a path from the drive's root (\\Windows) is outside");
+
+// Accept edits: a bare git repository at the folder's top asks (its config would run code on `git status`).
+await commands["pier-mode"].handler("accept-edits", mctx);
+for (const path of ["HEAD", "config", "Config.", "packed-refs", "commondir"]) {
+  m = await modeCall("write", { path, content: "x" });
+  check(m.asked, `accept edits: ${path} at the top asks`);
+}
+for (const path of ["config/app.json", "src/config", "docs/HEAD"]) {
+  m = await modeCall("write", { path, content: "x" });
+  check(!m.asked, `accept edits: ${path} still passes`);
+}
+await commands["pier-mode"].handler("supervised", mctx);
+
+// "Always allow" offers only known subcommands, never an operand or a door to anything.
+for (const [command, offer] of [
+  ["cp src dst", null],
+  ["rm foo", null],
+  ["git config user.name x", null],
+  ["npm run build", null],
+  ["npm exec x", null],
+  ["cargo run", null],
+  ["python.exe x.py", null],
+  ["Python.EXE -m pytest", null],
+  ["node.exe x.js", null],
+  ["mshta x", null],
+  ["./build.sh", null],
+  ["constructor x", null],
+  ["git status -s", "git status"],
+  ["cargo test --release", "cargo test"],
+  ["git log HEAD", "git log"],
+  ["git diff -- .git/config", null],
+]) {
+  r = await call("bash", { command });
+  check(r.env?.allowAs === offer, `always allow ${JSON.stringify(command)} -> ${JSON.stringify(offer)} (got ${JSON.stringify(r.env?.allowAs)})`);
+}
+
+// An allowed program's arguments never reach a protected place, and git's abbreviated --output is risky.
+writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: ["cp", "git diff", "git log"] }));
+for (const command of ["cp x .git/hooks/pre-commit", "cp x .pi/extensions/x.ts", "git diff --outp=x", "git diff --out x", "git log --output=x"]) {
+  m = await modeCall("bash", { command });
+  check(m.asked, `allowlist: ${JSON.stringify(command)} asks`);
+}
+for (const command of ["git log HEAD", "git diff --stat", "cp a.txt b.txt"]) {
+  m = await modeCall("bash", { command });
+  check(!m.asked, `allowlist: ${JSON.stringify(command)} still passes`);
+}
+// Allowed by "git diff" without a dialog: a risky command never would be.
+m = await modeCall("bash", { command: "git diff --outline" });
+check(!m.asked, "--outline is not mistaken for --output");
 rmSync(allowDir, { recursive: true, force: true });
 
 console.log(bad === 0 ? "all checks passed" : `${bad} check(s) failed`);

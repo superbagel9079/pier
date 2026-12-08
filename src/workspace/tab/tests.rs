@@ -57,7 +57,47 @@ fn a_first_message_waits_for_supervision_then_goes() {
     tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
     tab.update(Instant::now());
     assert!(!tab.send_when_ready);
-    assert!(tab.input.is_empty(), "sent (an offline tab has no Pi, so the send itself fails)");
+    // Tried (an offline tab has no Pi, so the send itself fails): the message comes back instead of being lost.
+    assert!(tab.t.entries.iter().any(|e| e.text.starts_with("Cannot send")));
+    assert_eq!(tab.input, "write the notes");
+}
+
+#[test]
+fn a_message_pi_refuses_comes_back_with_its_images() {
+    use crate::pi::process::parse_line;
+    use crate::pi::protocol::ImageContent;
+    let mut tab = Tab::offline("a");
+    let image = ImageContent { kind: "image", data: "AAAA".into(), mime_type: "image/png".into() };
+    // As if sent: Pier's own mode switch first, then the user's message; Pi answers in order.
+    tab.t.prompt_sent(None);
+    tab.t.prompt_sent(Some(("fix the bug".into(), vec![image.clone()])));
+    let refused = r#"{"type":"response","command":"prompt","success":false,"error":"busy"}"#;
+    tab.t.apply_event(&parse_line(r#"{"type":"response","command":"prompt","success":true}"#.as_bytes()).unwrap().unwrap());
+    tab.t.apply_event(&parse_line(refused.as_bytes()).unwrap().unwrap());
+    tab.input = "and the tests".into();
+    tab.update(Instant::now());
+    assert_eq!(tab.input, "fix the bug\nand the tests", "back before what was typed since");
+    assert_eq!(tab.images.len(), 1);
+    assert_eq!(tab.images[0].content, image);
+
+    // A refusal of Pier's own prompt gives nothing back.
+    tab.input.clear();
+    tab.images.clear();
+    tab.t.prompt_sent(None);
+    tab.t.apply_event(&parse_line(refused.as_bytes()).unwrap().unwrap());
+    tab.update(Instant::now());
+    assert!(tab.input.is_empty() && tab.images.is_empty());
+}
+
+#[test]
+fn messages_pi_never_answered_come_back_when_it_exits() {
+    let mut tab = Tab::offline("a");
+    tab.t.prompt_sent(Some(("one".into(), vec![])));
+    tab.t.prompt_sent(None);
+    tab.t.prompt_sent(Some(("two".into(), vec![])));
+    tab.t.apply(crate::pi::process::Incoming::Exited);
+    tab.update(Instant::now());
+    assert_eq!(tab.input, "one\ntwo");
 }
 
 #[test]
@@ -132,6 +172,9 @@ fn images_wait_for_a_model_that_reads_them_and_mentions_complete() {
     tab.t.model = Some(model(&["text", "image"]));
     tab.submit();
     assert!(tab.images.is_empty(), "an image alone, without text, is a message too");
+    tab.update(Instant::now());
+    assert!(tab.images.len() == 1 && tab.input.is_empty(), "offline the send fails: the image comes back, no empty line");
+    tab.images.clear();
 
     let (go, wait) = std::sync::mpsc::channel::<()>();
     tab.attach_later(move || {

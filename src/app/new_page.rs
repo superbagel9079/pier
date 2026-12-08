@@ -1,6 +1,7 @@
 //! The "New conversation" page, as pier-interface's: the folder, the first message, then other ways to start (a
 //! folder, a preset) and the recent folders. Also the screen with no conversation open.
 
+use super::style::Tip;
 use super::{PierApp, folder_name, icons, pick_folder, style, waker};
 use eframe::egui::{self, RichText};
 use pier::workspace::Launch;
@@ -72,7 +73,7 @@ impl PierApp {
                                     for folder in &folders {
                                         if ui
                                             .selectable_label(page.folder.as_ref() == Some(folder), folder_name(folder))
-                                            .on_hover_text(folder.display().to_string())
+                                            .tip(folder.display().to_string())
                                             .clicked()
                                         {
                                             page.folder = Some(folder.clone());
@@ -87,7 +88,7 @@ impl PierApp {
                                     }
                                 })
                                 .response
-                                .on_hover_text(
+                                .tip(
                                     page.folder
                                         .as_ref()
                                         .map_or_else(|| "Pi will work in this folder.".to_owned(), |f| f.display().to_string()),
@@ -134,7 +135,7 @@ impl PierApp {
                             for folder in folders.iter().take(6) {
                                 let parent = folder.parent().map(|p| p.display().to_string()).unwrap_or_default();
                                 if action_row(ui, icons::FOLDER, &folder_name(folder), &parent)
-                                    .on_hover_text("Start the conversation in this folder")
+                                    .tip("Start the conversation in this folder")
                                     .clicked()
                                 {
                                     page.folder = Some(folder.clone());

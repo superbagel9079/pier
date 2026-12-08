@@ -2,6 +2,7 @@
 //! (open while it works), then its answer. Only the entries on screen are laid out, so a long session costs no more
 //! than a short one. Sections open on a click of their line, a chevron before it, as in pier-interface.
 
+use super::style::Tip;
 use super::{diff_view, icons, style};
 use eframe::egui::{self, RichText};
 use pier::session::transcript::{Entry, Kind, Run, is_step, runs, step_verb, tool_summary};
@@ -74,7 +75,6 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
         let confirm_id = confirm_id(tab.id);
         let checkpoints = tab.checkpoints_by_message();
-        let mut answer = None;
         let mut act = Actions {
             can_restore: tab.can_restore(),
             can_edit: !tab.busy(),
@@ -144,7 +144,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                         if live {
                             working(ui, tab.t.run_started());
                         }
-                        answer = super::approvals::card(tab, ui);
+                        // The pending approval is pinned above the composer (approvals.rs), not drawn here.
                     });
                 });
             },
@@ -168,9 +168,6 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
         drop(checkpoints);
         if let Some(id) = restore {
             tab.restore(&id);
-        }
-        if let Some(a) = answer {
-            super::approvals::apply(tab, a);
         }
         if let Some((text, nth, with_files)) = edit {
             tab.edit_message(&text, nth, with_files);
@@ -352,7 +349,7 @@ The folder's files as they were before this message."),
                 });
             })
             .response
-            .on_hover_text(state);
+            .tip(state);
         }
         Kind::ToolResult => {
             if let Some(diff) = &e.diff {

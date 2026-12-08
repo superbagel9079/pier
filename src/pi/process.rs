@@ -60,6 +60,23 @@ fn approvals_extension() -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Git settings for every command Pi starts, above any repository's own (`GIT_CONFIG_*` has command-line scope).
+/// A bare repository found in the working folder is ignored: the agent could write one there (`HEAD`, a `config`
+/// with `core.fsmonitor=./x.sh`, `objects/`, `refs/`) and an allowed `git status` would run its script. No
+/// fsmonitor hook runs either.
+const GIT_HARDENING: [(&str, &str); 2] = [("safe.bareRepository", "explicit"), ("core.fsmonitor", "false")];
+
+/// The `GIT_CONFIG_*` variables that add `GIT_HARDENING` after the `count` entries the user's environment may set.
+fn git_hardening_env(count: Option<&str>) -> Vec<(String, String)> {
+    let first = count.and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0);
+    let mut vars = vec![("GIT_CONFIG_COUNT".to_owned(), (first + GIT_HARDENING.len()).to_string())];
+    for (i, (key, value)) in GIT_HARDENING.iter().enumerate() {
+        vars.push((format!("GIT_CONFIG_KEY_{}", first + i), (*key).to_owned()));
+        vars.push((format!("GIT_CONFIG_VALUE_{}", first + i), (*value).to_owned()));
+    }
+    vars
+}
+
 impl Process {
     /// Always loads Pier's approval extension: no launch without supervision.
     pub fn spawn(extra_args: &[impl AsRef<OsStr>], wake: impl Fn() + Send + Clone + 'static) -> std::io::Result<Self> {
@@ -76,6 +93,7 @@ impl Process {
         cmd.args(["--mode", "rpc", "-e"]).arg(approvals_extension()?).args(extra_args);
         let timeout = crate::settings::APPROVAL_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
         cmd.env("PIER_APPROVAL_TIMEOUT_MS", timeout.to_string()); // read by the approval extension
+        cmd.envs(git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -311,6 +329,21 @@ mod tests {
         let p = approvals_extension().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), APPROVALS_EXTENSION);
         assert!(p.file_name().unwrap().to_string_lossy().starts_with("pier-approvals-"));
+    }
+
+    #[test]
+    fn git_hardening_goes_after_the_users_own_entries() {
+        let vars = git_hardening_env(None);
+        assert!(vars.contains(&("GIT_CONFIG_COUNT".into(), "2".into())));
+        assert!(vars.contains(&("GIT_CONFIG_KEY_0".into(), "safe.bareRepository".into())));
+        assert!(vars.contains(&("GIT_CONFIG_VALUE_0".into(), "explicit".into())));
+        assert!(vars.contains(&("GIT_CONFIG_KEY_1".into(), "core.fsmonitor".into())));
+        // The user's environment already sets three: Pier's come fourth and fifth, the user's are kept.
+        let vars = git_hardening_env(Some("3"));
+        assert!(vars.contains(&("GIT_CONFIG_COUNT".into(), "5".into())));
+        assert!(vars.contains(&("GIT_CONFIG_KEY_3".into(), "safe.bareRepository".into())));
+        assert!(vars.contains(&("GIT_CONFIG_VALUE_4".into(), "false".into())));
+        assert_eq!(git_hardening_env(Some("not a number"))[0].1, "2");
     }
 
     #[test]

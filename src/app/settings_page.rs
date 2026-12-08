@@ -2,6 +2,7 @@
 //! by group), the page on the right: its title, one line on what it is for, its rows on a card (what a setting does
 //! on the left, its control on the right). Every change is saved at once.
 
+use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
 use pier::settings::{self, AUTO_DENY, Corners, Gradient, Look, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
@@ -62,7 +63,7 @@ impl PierApp {
                     RichText::new("Back to Pier").color(t.dim),
                 )
                 .frame_when_inactive(false);
-                close = ui.add(back).on_hover_text("Escape").clicked();
+                close = ui.add(back).tip("Escape").clicked();
                 ui.add_space(8.0);
                 style::search(ui, &mut query, "Search settings", search_id(), true);
                 // "/" goes to the search, as in pier-interface.
@@ -92,37 +93,43 @@ impl PierApp {
         let PierApp { settings: s, settings_error: error, .. } = self;
         let mut rows = rows(s, error);
         egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 32, right: 32, top: 26, bottom: 0 })).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                ui.set_max_width(WIDTH.min(ui.available_width()));
-                if let Some(e) = &error_shown {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
-                let wanted = query.trim().to_lowercase();
-                if wanted.is_empty() {
-                    let (_, title, _, _, lede) = PAGES.iter().find(|p| p.0 == page).copied().unwrap_or(PAGES[0]);
-                    ui.label(RichText::new(title).heading());
-                    ui.label(RichText::new(lede).weak());
-                    ui.add_space(16.0);
-                    groups(ui, rows.iter_mut().filter(|r| r.page == page));
-                } else {
-                    ui.label(RichText::new("Search").heading());
-                    let matches = |r: &Row| r.title.to_lowercase().contains(&wanted) || r.help.to_lowercase().contains(&wanted);
-                    let found = rows.iter().filter(|r| matches(r)).count();
-                    ui.label(
-                        RichText::new(format!("{found} setting{} for \"{}\"", if found == 1 { "" } else { "s" }, query.trim())).weak(),
-                    );
-                    for (key, title, ..) in PAGES {
-                        if !rows.iter().any(|r| r.page == key && matches(r)) {
-                            continue;
-                        }
-                        ui.add_space(16.0);
-                        ui.label(RichText::new(title).small().weak());
-                        ui.add_space(4.0);
-                        groups(ui, rows.iter_mut().filter(|r| r.page == key && matches(r)));
+            // No scrollbar (the wheel and the fades say there is more); the content fades out at the edges.
+            let mark = style::paint_mark(ui);
+            let area = egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.set_max_width(WIDTH.min(ui.available_width()));
+                    if let Some(e) = &error_shown {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
                     }
-                }
-                ui.add_space(32.0);
-            });
+                    let wanted = query.trim().to_lowercase();
+                    if wanted.is_empty() {
+                        let (_, title, _, _, lede) = PAGES.iter().find(|p| p.0 == page).copied().unwrap_or(PAGES[0]);
+                        ui.label(RichText::new(title).heading());
+                        ui.label(RichText::new(lede).weak());
+                        ui.add_space(16.0);
+                        groups(ui, rows.iter_mut().filter(|r| r.page == page));
+                    } else {
+                        ui.label(RichText::new("Search").heading());
+                        let matches = |r: &Row| r.title.to_lowercase().contains(&wanted) || r.help.to_lowercase().contains(&wanted);
+                        let found = rows.iter().filter(|r| matches(r)).count();
+                        ui.label(
+                            RichText::new(format!("{found} setting{} for \"{}\"", if found == 1 { "" } else { "s" }, query.trim())).weak(),
+                        );
+                        for (key, title, ..) in PAGES {
+                            if !rows.iter().any(|r| r.page == key && matches(r)) {
+                                continue;
+                            }
+                            ui.add_space(16.0);
+                            ui.label(RichText::new(title).small().weak());
+                            ui.add_space(4.0);
+                            groups(ui, rows.iter_mut().filter(|r| r.page == key && matches(r)));
+                        }
+                    }
+                    ui.add_space(32.0);
+                });
+            style::fade_scrolled(ui, mark, &area, 40.0);
         });
         drop(rows);
 
@@ -270,7 +277,7 @@ fn gradient_gallery(ui: &mut egui::Ui, settings: &Settings, chosen: &mut Gradien
 /// A row of colours to pick from, then any colour.
 fn swatches(ui: &mut egui::Ui, color: &mut [u8; 3]) {
     // Right to left: the "any colour" button first, at the far right.
-    ui.color_edit_button_srgb(color).on_hover_text("Any colour");
+    ui.color_edit_button_srgb(color).tip("Any colour");
     for c in ACCENTS.iter().rev() {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
         response.widget_info(|| {
@@ -440,8 +447,8 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             "The theme's (its accent and its links' colour), or two of yours.",
             Box::new(move |ui| {
                 if let Some([first, second]) = gradient_colors.as_mut() {
-                    ui.color_edit_button_srgb(second).on_hover_text("Second colour");
-                    ui.color_edit_button_srgb(first).on_hover_text("First colour");
+                    ui.color_edit_button_srgb(second).tip("Second colour");
+                    ui.color_edit_button_srgb(first).tip("First colour");
                 }
                 let mut custom = gradient_colors.is_some();
                 style::segmented(ui, &mut custom, &[(false, "Theme"), (true, "Custom")]);

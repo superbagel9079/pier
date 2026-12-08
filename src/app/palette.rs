@@ -23,6 +23,10 @@ fn field_id() -> egui::Id {
     egui::Id::NULL.with("palette_field")
 }
 
+pub fn is_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+}
+
 pub fn open(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.insert_temp(open_id(), true);
@@ -129,7 +133,7 @@ impl PierApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             open(&ctx);
         }
-        if !ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false) {
+        if !is_open(&ctx) {
             return;
         }
         let mut query: String = ctx.data(|d| d.get_temp(query_id())).unwrap_or_default();

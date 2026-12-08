@@ -211,6 +211,11 @@ impl Tab {
             let back = std::mem::take(&mut self.t.restored).join("\n");
             self.input = if self.input.is_empty() { back } else { format!("{back}\n{}", self.input) };
         }
+        // A refused message's images come back with it (their file names were not kept).
+        for content in std::mem::take(&mut self.t.restored_images) {
+            let bytes = content.data.len() / 4 * 3; // base64: about the file's size
+            self.images.push(Image { name: "image (not sent)".into(), bytes, content });
+        }
     }
 
     /// Sends queued replies to Pi and writes queued journal lines.
@@ -228,12 +233,30 @@ impl Tab {
     }
 
     fn send(&mut self, cmd: Command) {
+        self.send_as(cmd, true);
+    }
+
+    /// `users`: a prompt is the user's message, handed back to the editor if it cannot leave or Pi refuses it;
+    /// false for Pier's own prompts (`/pier-mode`).
+    fn send_as(&mut self, cmd: Command, users: bool) {
         let err = match self.proc.as_mut() {
             Some(p) => p.send(&cmd).err().map(|e| e.to_string()),
             None => Some("no Pi process".into()),
         };
-        if let Some(e) = err {
-            self.t.error(format!("Cannot send: {e}"));
+        // `Some(back)` for any prompt (Pi answers each one, Pier's own too); `back` is what the editor would get.
+        let prompt = match cmd {
+            Command::Prompt { message, images, .. } => Some(users.then_some((message, images))),
+            _ => None,
+        };
+        match (err, prompt) {
+            (Some(e), prompt) => {
+                self.t.error(format!("Cannot send: {e}"));
+                if self.t.give_back(prompt.flatten()) {
+                    self.t.notice("Your message is back in the editor.");
+                }
+            }
+            (None, Some(back)) => self.t.prompt_sent(back),
+            (None, None) => {}
         }
     }
 
@@ -296,7 +319,7 @@ impl Tab {
     /// Asks Pier's extension to switch mode (a `MODES` key). Runs at once, even during a run, and never reaches the
     /// model; the status shows the new mode once the extension has applied it.
     pub fn set_mode(&mut self, key: &str) {
-        self.send(Command::prompt(format!("/pier-mode {key}"), None));
+        self.send_as(Command::prompt(format!("/pier-mode {key}"), None), false);
     }
 
     /// Takes the waiting messages back from Pi to edit them (Pi reads none of them meanwhile).

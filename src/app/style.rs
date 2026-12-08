@@ -483,6 +483,8 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
         s.spacing.window_margin = egui::Margin::same(16);
         s.spacing.menu_margin = egui::Margin::same(4);
         s.spacing.menu_spacing = 2.0;
+        // Help comes a little sooner than egui's default; from one icon to the next it is already immediate.
+        s.interaction.tooltip_delay = 0.3;
     });
 }
 
@@ -655,7 +657,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, hint: &str, on: bool) -
         };
         paint_icon(ui, icon, rect, 16.0, color);
     }
-    response.on_hover_text(hint)
+    response.tip(hint)
 }
 
 /// A count drawn on an icon's corner (the waiting approvals on the rail).
@@ -775,8 +777,10 @@ pub fn search(ui: &mut egui::Ui, text: &mut String, hint: &str, id: egui::Id, ke
                 );
                 if key {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    ui.painter().rect_stroke(rect, 2, Stroke::new(1.0, t.tint(t.fg, 0.25)), egui::StrokeKind::Inside);
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "/", egui::FontId::proportional(11.0), t.dim);
+                    ui.painter().rect_stroke(rect, 3, Stroke::new(1.0, t.tint(t.fg, 0.25)), egui::StrokeKind::Inside);
+                    // Drawn, not typed: a glyph sits on its font's baseline, off the box's centre.
+                    let c = rect.center();
+                    ui.painter().line_segment([c + egui::vec2(2.0, -4.0), c + egui::vec2(-2.0, 4.0)], Stroke::new(1.2, t.dim));
                 }
                 edit
             })
@@ -894,6 +898,237 @@ pub fn faded(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, widt
     galley
 }
 
+/// Hover help as Pier draws it, in place of egui's tooltip: beside the widget (right of the rail's icons, under or over
+/// the rest, at the pointer along a wide row) with a point towards it; a shortcut at the end of the text, as in
+/// "New conversation (Ctrl+T)", drawn as keys; a text on two lines as a title and a grey detail.
+pub trait Tip {
+    fn tip(self, text: impl AsRef<str>) -> Self;
+}
+
+impl Tip for egui::Response {
+    fn tip(self, text: impl AsRef<str>) -> Self {
+        show_tip(&self, text.as_ref());
+        self
+    }
+}
+
+/// Where the help goes relative to the widget, and how far: room for the point.
+const TIP_GAP: f32 = 9.0;
+const TIP_POINT: f32 = 6.0;
+const TIP_WIDTH: f32 = 280.0;
+/// A first line longer than this is not a title: the help is read as plain text.
+const TIP_TITLE_MAX: usize = 48;
+
+/// The help's parts: its text, an optional detail (after the first line), the keys of a shortcut it ends with.
+fn tip_parts(text: &str) -> (String, Option<String>, Vec<String>) {
+    let (first, rest) = match text.split_once('\n') {
+        Some((a, b)) => (a, Some(b.trim().to_owned()).filter(|b| !b.is_empty())),
+        None => (text, None),
+    };
+    let first = first.trim();
+    let named = ["Enter", "Escape", "Esc", "Tab", "Space", "Backspace", "Delete", "Up", "Down", "Left", "Right", "Home", "End"];
+    let keys_of = |s: &str| -> Option<Vec<String>> {
+        let parts: Vec<&str> = if s.ends_with("++") { vec![s.trim_end_matches("++"), "+"] } else { s.split('+').collect() };
+        let modifier = |k: &str| matches!(k, "Ctrl" | "Alt" | "Shift");
+        let key = |k: &str| named.contains(&k) || k.chars().count() == 1 || (k.starts_with('F') && k[1..].parse::<u8>().is_ok());
+        let ok = match parts.as_slice() {
+            [one] => named.contains(one),
+            [mods @ .., last] => mods.iter().all(|m| modifier(m)) && key(last),
+            [] => false,
+        };
+        ok.then(|| parts.iter().map(|k| (*k).to_owned()).collect())
+    };
+    // The whole text a shortcut ("Escape"), or one in brackets at the end, before an optional full stop.
+    if let Some(keys) = keys_of(first) {
+        return (String::new(), rest, keys);
+    }
+    let trimmed = first.strip_suffix('.').unwrap_or(first);
+    if let Some(open) = trimmed.rfind(" (")
+        && let Some(inner) = trimmed[open + 2..].strip_suffix(')')
+        && let Some(keys) = keys_of(inner)
+    {
+        let stop = if trimmed.len() < first.len() { "." } else { "" };
+        return (format!("{}{stop}", &trimmed[..open]), rest, keys);
+    }
+    (first.to_owned(), rest, vec![])
+}
+
+fn show_tip(response: &egui::Response, text: &str) {
+    let ctx = &response.ctx;
+    // What egui's own on_hover_text does for screen readers: the help names an icon-only button.
+    if ctx.has_accesskit_node(response.id) {
+        ctx.accesskit_node_builder(response.id, |node| {
+            if node.description().is_none() {
+                node.set_description(text);
+            }
+            if node.role() != egui::accesskit::Role::Label && node.labelled_by().is_empty() && node.label().is_none_or(str::is_empty) {
+                node.set_label(text);
+            }
+        });
+    }
+    let mut tip = egui::containers::Tooltip::for_enabled(response).gap(TIP_GAP).width(TIP_WIDTH);
+    let rect = response.rect;
+    // In the rail, to the right; along a wide row, where the pointer is; elsewhere centred under (or over) it.
+    let anchor = match ctx.input(|i| i.pointer.hover_pos()) {
+        Some(p) if rect.width() > 160.0 => egui::Rect::from_x_y_ranges(p.x..=p.x, rect.y_range()),
+        _ => rect,
+    };
+    const BESIDE: [egui::RectAlign; 3] = [egui::RectAlign::RIGHT, egui::RectAlign::BOTTOM, egui::RectAlign::TOP];
+    const UNDER: [egui::RectAlign; 4] = [egui::RectAlign::BOTTOM, egui::RectAlign::TOP, egui::RectAlign::RIGHT, egui::RectAlign::LEFT];
+    let aligns: &'static [egui::RectAlign] = if rect.right() <= 56.0 { &BESIDE } else { &UNDER };
+    let dark = ctx.global_style().visuals.dark_mode;
+    let t = Theme::of(dark);
+    let fill = if dark { mix(t.card, t.fg, 0.08) } else { t.card };
+    let edge = Stroke::new(1.0, if dark { mix(fill, t.fg, 0.06) } else { t.line });
+    let frame = egui::Frame::new().fill(fill).stroke(edge).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).shadow(Shadow {
+        offset: [0, 6],
+        blur: 20,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 110 } else { 36 }),
+    });
+    tip.popup = tip.popup.anchor(anchor).align(aligns[0]).align_alternatives(aligns).frame(frame);
+    let (main, detail, keys) = tip_parts(text);
+    let shown = tip.show(|ui| {
+        ui.set_max_width(TIP_WIDTH);
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
+        let small = TextStyle::Small.resolve(ui.style());
+        let titled = detail.is_some() && main.chars().count() <= TIP_TITLE_MAX;
+        ui.horizontal(|ui| {
+            if !main.is_empty() {
+                let text = if titled { strong(&main) } else { RichText::new(&main) };
+                ui.add(egui::Label::new(text.font(small.clone()).color(t.fg)).wrap());
+            }
+            if !keys.is_empty() {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for k in &keys {
+                    let g = ui.painter().layout_no_wrap(k.clone(), egui::FontId::proportional(11.0), t.dim);
+                    let (r, _) = ui.allocate_exact_size(egui::vec2((g.size().x + 10.0).max(18.0), 18.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 4, mix(fill, t.fg, 0.10));
+                    ui.painter().galley(r.center() - g.size() / 2.0, g, t.dim);
+                }
+            }
+        });
+        if let Some(detail) = &detail {
+            ui.add(egui::Label::new(RichText::new(detail).font(small).color(t.dim)).wrap());
+        }
+    });
+    // The point, from whichever side the help ended up on, towards the widget.
+    if let Some(shown) = shown {
+        let b = shown.response.rect;
+        let room = 6.0 + TIP_POINT;
+        let (tip_at, base) = if b.left() >= anchor.right() - 0.5 {
+            let y = anchor.center().y.clamp(b.top() + room, b.bottom() - room);
+            (egui::pos2(b.left() - TIP_POINT, y), [egui::pos2(b.left(), y - TIP_POINT), egui::pos2(b.left(), y + TIP_POINT)])
+        } else if b.right() <= anchor.left() + 0.5 {
+            let y = anchor.center().y.clamp(b.top() + room, b.bottom() - room);
+            (egui::pos2(b.right() + TIP_POINT, y), [egui::pos2(b.right(), y - TIP_POINT), egui::pos2(b.right(), y + TIP_POINT)])
+        } else if b.top() >= anchor.bottom() - 0.5 {
+            let x = anchor.center().x.clamp(b.left() + room, b.right() - room);
+            (egui::pos2(x, b.top() - TIP_POINT), [egui::pos2(x - TIP_POINT, b.top()), egui::pos2(x + TIP_POINT, b.top())])
+        } else {
+            let x = anchor.center().x.clamp(b.left() + room, b.right() - room);
+            (egui::pos2(x, b.bottom() + TIP_POINT), [egui::pos2(x - TIP_POINT, b.bottom()), egui::pos2(x + TIP_POINT, b.bottom())])
+        };
+        let painter = ctx.layer_painter(shown.response.layer_id);
+        // Half a pixel into the box, so its border does not show across the point's base.
+        let inset = (base[0].lerp(base[1], 0.5) - tip_at).normalized();
+        painter.add(egui::Shape::convex_polygon(vec![base[0] + inset, tip_at, base[1] + inset], fill, Stroke::NONE));
+        painter.line_segment([base[0], tip_at], edge);
+        painter.line_segment([tip_at, base[1]], edge);
+    }
+}
+
+/// Where a scroll area's content starts in its layer: pass it to `fade_scrolled` once the area is shown.
+pub fn paint_mark(ui: &egui::Ui) -> egui::layers::ShapeIdx {
+    ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx())
+}
+
+/// Fades a vertical scroll area's content out over `size` px at its top and bottom edges, where there is more beyond,
+/// as `faded` does for a long title: by transparency, so the backdrop (a gradient) shows through instead of a band of
+/// flat colour. `from` is `paint_mark` taken just before the area.
+pub fn fade_scrolled<R>(ui: &egui::Ui, from: egui::layers::ShapeIdx, area: &egui::scroll_area::ScrollAreaOutput<R>, size: f32) {
+    let rect = area.inner_rect;
+    let hidden_below = (area.content_size.y - rect.height() - area.state.clamped_offset().y).max(0.0);
+    // Each edge eases in over the first `size` px scrolled, so the first line is never faded at rest.
+    let top = (area.state.clamped_offset().y / size).clamp(0.0, 1.0);
+    let bottom = (hidden_below / size).clamp(0.0, 1.0);
+    if top == 0.0 && bottom == 0.0 {
+        return;
+    }
+    // The opacity as a function of y: 1 inside, down to 1 - strength at an edge; straight between these heights.
+    let cuts = [rect.top(), rect.top() + size, rect.bottom() - size, rect.bottom()];
+    let alpha = |y: f32| {
+        let from_top = egui::remap_clamp(y, cuts[0]..=cuts[1], (1.0 - top)..=1.0);
+        let from_bottom = egui::remap_clamp(y, cuts[2]..=cuts[3], 1.0..=(1.0 - bottom));
+        from_top.min(from_bottom)
+    };
+    let ctx = ui.ctx();
+    let pixels_per_point = ctx.pixels_per_point();
+    let options = ctx.tessellation_options(|o| *o);
+    let font_size = ctx.fonts(|f| f.font_image_size());
+    ctx.graphics_mut(|g| {
+        let list = g.entry(ui.layer_id());
+        let end = list.next_idx().0;
+        for i in from.0..end {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |clipped| {
+                let bounds = clipped.shape.visual_bounding_rect();
+                let near_edge = (top > 0.0 && bounds.top() < cuts[1]) || (bottom > 0.0 && bounds.bottom() > cuts[2]);
+                if !near_edge || matches!(clipped.shape, egui::Shape::Noop | egui::Shape::Callback(_) | egui::Shape::Vec(_)) {
+                    return;
+                }
+                let shape = std::mem::replace(&mut clipped.shape, egui::Shape::Noop);
+                let mut mesh = egui::Mesh::default();
+                egui::epaint::Tessellator::new(pixels_per_point, options, font_size, vec![]).tessellate_shape(shape, &mut mesh);
+                // Cut the triangles where the opacity bends, so it is exact once set at the corners.
+                for y in cuts {
+                    mesh = cut_at(&mesh, y);
+                }
+                for v in &mut mesh.vertices {
+                    v.color = v.color.gamma_multiply(alpha(v.pos.y));
+                }
+                clipped.shape = egui::Shape::mesh(mesh);
+            });
+        }
+    });
+}
+
+/// `mesh` with every triangle that crosses the line at `y` split on it, the new corners interpolated.
+fn cut_at(mesh: &egui::Mesh, y: f32) -> egui::Mesh {
+    use egui::epaint::Vertex;
+    let mix = |a: &Vertex, b: &Vertex| {
+        let f = (y - a.pos.y) / (b.pos.y - a.pos.y);
+        let c = |x: u8, z: u8| (f32::from(x) + (f32::from(z) - f32::from(x)) * f).round() as u8;
+        let (ca, cb) = (a.color, b.color);
+        Vertex {
+            pos: egui::pos2(a.pos.x + (b.pos.x - a.pos.x) * f, y),
+            uv: a.uv + (b.uv - a.uv) * f,
+            color: Color32::from_rgba_premultiplied(c(ca.r(), cb.r()), c(ca.g(), cb.g()), c(ca.b(), cb.b()), c(ca.a(), cb.a())),
+        }
+    };
+    let mut out = egui::Mesh { texture_id: mesh.texture_id, ..Default::default() };
+    let push = |out: &mut egui::Mesh, tri: [Vertex; 3]| {
+        let at = out.vertices.len() as u32;
+        out.vertices.extend(tri);
+        out.add_triangle(at, at + 1, at + 2);
+    };
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let v = [mesh.vertices[tri[0] as usize], mesh.vertices[tri[1] as usize], mesh.vertices[tri[2] as usize]];
+        let above: Vec<usize> = (0..3).filter(|&i| v[i].pos.y < y).collect();
+        if above.is_empty() || above.len() == 3 {
+            push(&mut out, v);
+            continue;
+        }
+        // The corner alone on its side, then the other two in winding order.
+        let lone = if above.len() == 1 { above[0] } else { (0..3).find(|i| !above.contains(i)).unwrap_or(0) };
+        let (a, b, c) = (v[lone], v[(lone + 1) % 3], v[(lone + 2) % 3]);
+        let (ab, ac) = (mix(&a, &b), mix(&a, &c));
+        push(&mut out, [a, ab, ac]);
+        push(&mut out, [ab, b, c]);
+        push(&mut out, [ab, c, ac]);
+    }
+    out
+}
+
 pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let t = theme(ui);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), TextStyle::Small.resolve(ui.style()), color);
@@ -915,6 +1150,24 @@ pub fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hint_splits_into_text_detail_and_keys() {
+        let keys = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(tip_parts("New conversation (Ctrl+T)"), ("New conversation".into(), None, keys(&["Ctrl", "T"])));
+        assert_eq!(tip_parts("Settings (Ctrl+,)"), ("Settings".into(), None, keys(&["Ctrl", ","])));
+        assert_eq!(tip_parts("Escape"), (String::new(), None, keys(&["Escape"])));
+        assert_eq!(tip_parts("Stops Pi's run (Escape)"), ("Stops Pi's run".into(), None, keys(&["Escape"])));
+        // A full stop after the keys stays with the text; the second line is the detail.
+        let detail = Some("Edit the list from the mode menu.".to_owned());
+        assert_eq!(
+            tip_parts("Adds it to the list (Alt+A).\nEdit the list from the mode menu."),
+            ("Adds it to the list.".into(), detail, keys(&["Alt", "A"]))
+        );
+        // Brackets that are not keys stay as they are.
+        assert_eq!(tip_parts("Close (stops its Pi)"), ("Close (stops its Pi)".into(), None, vec![]));
+        assert_eq!(tip_parts("Model (a)"), ("Model (a)".into(), None, vec![]));
+    }
 
     #[test]
     fn a_long_title_fades_out() {

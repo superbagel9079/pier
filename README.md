@@ -18,14 +18,19 @@ it. It is not the default because it froze a whole PC on window resize with an I
   change, reorder or drop them, then sends them back (text only: images in a waiting message are lost).
 - **Project folder**: Pier starts without a folder; you open one, or a recent one.
 - **Approvals**: every tool call that is not read-only shows the whole command, a warning when the target is outside
-  the working folder, and is denied automatically after 60 s.
+  the working folder, and is denied automatically after 60 s. The card stays pinned above the editor however the
+  conversation is scrolled; Alt+Y allows, Alt+A always allows, Alt+N denies.
+- **Keys**: Ctrl+T new conversation, Ctrl+W close the tab (only when idle), Ctrl+Tab / Ctrl+Shift+Tab next / previous
+  tab, Ctrl+1…8 a tab and Ctrl+9 the last, Ctrl+, settings, Ctrl+K search, Escape stops the run.
 - **Permission modes** per tab, from the mode menu in the top bar: **Supervised** (default), **Accept edits** (`write`
   and `edit` inside the folder pass without asking; outside it and commands still ask), **Plan** (read-only: anything
   that writes or runs is refused without asking). Each automatic decision shows in the transcript and the journal.
   Every new tab, and every fork, starts Supervised.
 - **Allowlist** of shell commands that run without asking (except in Plan): a single simple command (no `;`, `&`,
   `|`, redirection, `$`, backtick, parentheses or newline) that starts with an entry word by word, with no path
-  outside the folder. "Allow + always allow" adds the command's program and subcommand. **Risky** commands (recursive
+  outside the folder, and no argument pointing into `.git`, `.pi` or the like. "Always allow" adds the command's
+  program and subcommand, only for known pairs (`git status`, `cargo test`, `npm test`…) or a lister alone (`ls`):
+  never an operand (`cp src`) nor a door to anything (`git config`, `npm run`); add those by hand if you want them. **Risky** commands (recursive
   delete, downloaded code, git history rewrite, elevation…) get a red badge and are never allowlisted.
 - **Diff**: a `write` or `edit` shows a colored preview of the added and removed lines before you approve it; after an
   `edit`, Pi's exact patch stays available in the transcript. Files changed by `bash` get no diff.
@@ -75,7 +80,7 @@ All in `%APPDATA%\pier\`:
 | `allowlist.json` | Commands that run without asking (`{"commands": [...]}`), read by the extension at each call. Until it exists, a read-only default list applies (`ls`, `pwd`, `git status`, `git diff`, `git log`…). A broken file allows nothing. |
 | `archived.json` | Sessions hidden from Resume. Deleting it brings them all back. |
 | `journal\*.jsonl` | One journal per tab. Launch arguments are never written there. |
-| `checkpoints\<fingerprint>.git` | One shadow git repository per project folder, holding its checkpoints. The project's own git is never touched; its `.gitignore` files are honored. Never cleaned up yet: delete a folder's repository to drop its checkpoints. |
+| `checkpoints\<fingerprint>.git` | One shadow git repository per project folder, holding its checkpoints. The project's own git is never touched; its `.gitignore` files and its `.git/info/exclude` are honored. A repository unused for the days set in Settings is deleted at start. |
 | `pier-approvals-<fingerprint>.ts` | The approval extension, embedded in the executable; the name follows its content, so two Pier versions never share one. |
 
 Conversations stay Pi's own, in Pi's session folders.
@@ -88,7 +93,11 @@ Conversations stay Pi's own, in Pi's session folders.
   change it. Pier shows the mode the extension reports, not the one it asked for.
 - The extension fails closed: an error, a timeout or a closed window means denied. After your approval the tool input
   is frozen, so no other extension can change it.
-- `read`, `grep`, `find` and `ls` skip approval only when they are Pi's own built-in tools.
+- `read`, `grep`, `find` and `ls` skip approval only when they are Pi's own built-in tools, and never for a network
+  path (`\\host\x`, `//host/x`, `/\host\x`…): touching one can send the user's credentials to that host.
+- Every git that Pi starts ignores a bare repository found in the folder and runs no fsmonitor hook
+  (`safe.bareRepository=explicit`, `core.fsmonitor=false`, set through `GIT_CONFIG_*`); in Accept edits, writing
+  `HEAD`, `config`, `packed-refs` at the folder's top asks.
 - The "outside the working folder" warning is reliable for `write` and `edit`, and **a hint only** for `bash` and
   `powershell` (read from the command text). It is not a sandbox.
 - Closing a tab or quitting Pier stops the tab's whole process tree (Windows Job Object).

@@ -1,6 +1,7 @@
 //! Right side, as pier-interface's: two views behind icons (Details: what waits for the user, the files this
 //! conversation changed, its context; Restore: the restore points), each section a card.
 
+use super::style::Tip;
 use super::{icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
 use pier::session::transcript::{Kind, SUPERVISION_KEY, tool_summary};
@@ -35,7 +36,8 @@ pub fn show_again(ui: &egui::Ui) {
 
 /// `new_page`: the New conversation page is shown, so no conversation is active.
 pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool) {
-    egui::Panel::right("info").resizable(false).exact_size(360.0).frame(style::clear(0)).show(ui, |ui| {
+    // Resizable from its left edge, as the conversations column is from its right one.
+    egui::Panel::right("info").resizable(true).default_size(360.0).size_range(300.0..=560.0).frame(style::clear(0)).show(ui, |ui| {
         let restore = ui.data(|d| d.get_temp::<bool>(view_id())).unwrap_or(false);
         // The views' icons, under each an underline for the chosen one; a hairline under them all, level with the head's.
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -56,7 +58,8 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool) {
             }
         });
         ui.advance_cursor_after_rect(row);
-        style::hairline(ui);
+        // Drawn as the head's is (inside its 40 px, not under them), so the two meet as one line.
+        style::hairline_under(ui, row);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
@@ -117,7 +120,7 @@ fn answer_button(ui: &mut egui::Ui, icon: icons::Icon, color: egui::Color32, hin
     ui.painter().rect_filled(rect, style::radius(ui), fill);
     style::paint_icon(ui, icon, rect, 14.0, if enabled { color } else { t.dim });
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
-    enabled && r.on_hover_text(hint).clicked()
+    enabled && r.tip(hint).clicked()
 }
 
 /// Every pending approval, the oldest of each conversation: a click on its text goes there; ✕ denies, ✓ allows.
@@ -154,7 +157,7 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
                                 .map(|d| format!(" · {} s", d.saturating_duration_since(Instant::now()).as_secs()))
                                 .unwrap_or_default();
                             ui.label(RichText::new(format!("{}{left}", tab.title())).small().weak());
-                            if title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Go to the conversation").clicked() {
+                            if title.on_hover_cursor(egui::CursorIcon::PointingHand).tip("Go to the conversation").clicked() {
                                 go = Some(i);
                             }
                         });
@@ -196,7 +199,7 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
         for (path, n) in &touched {
             ui.horizontal(|ui| {
                 let chip = egui::Button::new(RichText::new(path).small().color(t.link)).fill(t.tint(t.link, 0.10)).small();
-                if ui.add(chip).on_hover_text(format!("Open {path}")).clicked() {
+                if ui.add(chip).tip(format!("Open {path}")).clicked() {
                     open = Some(path.clone());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -242,7 +245,7 @@ fn restore_points(tab: &mut Tab, ui: &mut egui::Ui) {
                 .truncate()
                 .min_size(egui::vec2(ui.available_width(), 28.0));
             let row = ui.add_enabled(can_restore, row);
-            if row.on_hover_text(before).on_disabled_hover_text("Available once the run has ended").clicked() {
+            if row.tip(before).on_disabled_hover_text("Available once the run has ended").clicked() {
                 confirming = Some(id.clone());
             }
             if confirming.as_ref() == Some(id) {

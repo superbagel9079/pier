@@ -9,8 +9,8 @@ use super::journal::Record;
 use super::state::State;
 use crate::pi::process::Incoming;
 use crate::pi::protocol::{
-    AssistantPart, ClearedQueue, Command, Event, ForkMessage, HistoryMessage, ModelInfo, PiCommand, Queued, Role, SessionStats, StateData,
-    StreamEvent, UiRequest, patch_of,
+    AssistantPart, ClearedQueue, Command, Event, ForkMessage, HistoryMessage, ImageContent, ModelInfo, PiCommand, Queued, Role,
+    SessionStats, StateData, StreamEvent, UiRequest, patch_of,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -85,6 +85,11 @@ pub struct Transcript {
     pub(crate) queued: Vec<QueueItem>,
     /// Queued texts handed back by `clear_queue`, for the UI to put back in the editor.
     pub(crate) restored: Vec<String>,
+    /// Images of a message handed back with its text in `restored` (Pi refused it, or exited before answering).
+    pub(crate) restored_images: Vec<ImageContent>,
+    /// Prompts sent and not yet answered, oldest first (Pi answers them in order): what goes back to the editor if
+    /// Pi refuses one; `None` for Pier's own (`/pier-mode`), which the user did not write.
+    prompts_sent: VecDeque<Option<(String, Vec<ImageContent>)>>,
     /// The queue taken back from Pi to be edited; Pi reads none of it until it is sent back.
     pub(crate) queue_draft: Option<Vec<QueueItem>>,
     /// The next `clear_queue` answer is for editing, not for the editor.
@@ -355,6 +360,21 @@ impl Transcript {
         self.entries.len() - 1
     }
 
+    /// A prompt has left for Pi. `back`: the user's text and images, handed back if Pi refuses it; `None` for Pier's own.
+    pub(crate) fn prompt_sent(&mut self, back: Option<(String, Vec<ImageContent>)>) {
+        self.prompts_sent.push_back(back);
+    }
+
+    /// Puts a message the user wrote back in the editor (`restored`); false when there is none (Pier's own).
+    pub(crate) fn give_back(&mut self, sent: Option<(String, Vec<ImageContent>)>) -> bool {
+        let Some((text, images)) = sent else { return false };
+        if !text.is_empty() {
+            self.restored.push(text); // an image alone has no text: no empty line in the editor
+        }
+        self.restored_images.extend(images);
+        true
+    }
+
     /// True only once Pier's approval extension has reported in; until then tools may run unasked.
     pub fn supervised(&self) -> bool {
         self.status.contains_key(SUPERVISION_KEY)
@@ -375,6 +395,15 @@ impl Transcript {
                 self.drop_approvals(false);
                 self.journal.push(Record::PiExited);
                 self.push(Kind::Error, "The Pi process exited.");
+                // Never answered: most likely never read. Back to the editor rather than lost.
+                // Every one is given back: no `any`, which would stop at the first.
+                let mut back = false;
+                for sent in std::mem::take(&mut self.prompts_sent) {
+                    back |= self.give_back(sent);
+                }
+                if back {
+                    self.push(Kind::Notice, "Messages Pi had not answered are back in the editor.");
+                }
             }
         }
     }
@@ -440,6 +469,16 @@ impl Transcript {
                 }
                 let err = error.as_deref().unwrap_or("failed");
                 self.push(Kind::Error, format!("{command}: {err}"));
+                // The editor was emptied when it left: a refused message comes back instead of being lost.
+                if command == "prompt"
+                    && let Some(sent) = self.prompts_sent.pop_front()
+                    && self.give_back(sent)
+                {
+                    self.push(Kind::Notice, "Not sent: your message is back in the editor.");
+                }
+            }
+            Event::Response { command, .. } if command == "prompt" => {
+                self.prompts_sent.pop_front(); // accepted
             }
             Event::Response { command, data, .. } if command == "clear_queue" => {
                 let q: ClearedQueue = serde_json::from_value(data.clone()).unwrap_or_default();

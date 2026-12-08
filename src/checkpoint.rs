@@ -23,20 +23,62 @@ const GITLINK_MODE: &str = "160000";
 /// A folder's checkpoints are dropped once it has gone this long without one: they are for undoing recent work.
 pub const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 
-/// Deletes the shadow repositories under `root` whose last checkpoint is older than `max_age`; returns how many.
-/// Run at start, before any tab opens one.
+/// Touched each time Pier uses a shadow repository: what `prune` reads its age from.
+const LAST_USED: &str = "pier-last-used";
+/// A repository being deleted by `prune` is first renamed with this extension.
+const DELETING: &str = "deleting";
+
+/// When a shadow repository was last used: the newest of the files a checkpoint rewrites. Not `HEAD_REF` alone: git's
+/// cleanup (`gc --auto`, `pack-refs`) moves it into `packed-refs` and deletes the file.
+fn last_used(repo: &Path) -> Option<std::time::SystemTime> {
+    [repo.join(LAST_USED), repo.join(HEAD_REF), repo.join("packed-refs"), repo.join("index"), repo.join("HEAD")]
+        .iter()
+        .filter_map(|f| f.metadata().and_then(|m| m.modified()).ok())
+        .max()
+}
+
+/// Deletes the shadow repositories under `root` unused for longer than `max_age`; returns how many. Each is renamed
+/// first, so a tab that opens its folder meanwhile starts a new repository instead of writing into one being deleted
+/// (and a repository git holds open cannot be renamed on Windows, so it stays). Leftovers of an interrupted
+/// deletion go too.
 pub fn prune(root: &Path, max_age: Duration) -> usize {
     let Ok(dirs) = std::fs::read_dir(root) else { return 0 };
-    dirs.filter_map(Result::ok)
-        .map(|d| d.path())
-        .filter(|repo| repo.extension().is_some_and(|x| x == "git"))
-        .filter(|repo| {
-            // update-ref rewrites this file at every checkpoint; a repository that never got one falls back to HEAD.
-            let last = [repo.join(HEAD_REF), repo.join("HEAD")].iter().find_map(|f| f.metadata().and_then(|m| m.modified()).ok());
-            last.and_then(|t| t.elapsed().ok()).is_some_and(|age| age > max_age)
-        })
-        .filter(|repo| std::fs::remove_dir_all(repo).is_ok())
-        .count()
+    let stale = |repo: &Path| last_used(repo).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > max_age);
+    let mut pruned = 0;
+    for repo in dirs.filter_map(Result::ok).map(|d| d.path()) {
+        if repo.extension().is_some_and(|x| x == DELETING) {
+            let _ = std::fs::remove_dir_all(&repo);
+            continue;
+        }
+        if !repo.extension().is_some_and(|x| x == "git") || !stale(&repo) {
+            continue;
+        }
+        let mut doomed = repo.clone().into_os_string();
+        doomed.push(format!(".{DELETING}"));
+        let doomed = PathBuf::from(doomed);
+        if std::fs::rename(&repo, &doomed).is_ok() && std::fs::remove_dir_all(&doomed).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+/// The project's own `.git/info/exclude`, as patterns for the shadow repository: files the project's git ignores
+/// only through it (`.env.local`, say) must stay out of checkpoints, or a restore would delete them as "created
+/// since". From a repository above the folder, only the patterns that are not tied to a place are kept (they mean
+/// the same from the folder); `None` when there is no such file.
+fn project_excludes(work: &Path) -> Option<String> {
+    let (top, dot_git) = work.ancestors().map(|d| (d, d.join(".git"))).find(|(_, g)| g.exists())?;
+    // A `.git` file (worktree, submodule) points elsewhere: not followed.
+    let text = std::fs::read_to_string(dot_git.join("info").join("exclude")).ok()?;
+    if top == work {
+        return Some(text);
+    }
+    let unplaced = |l: &&str| {
+        let p = l.trim();
+        p.is_empty() || p.starts_with('#') || !p.trim_end_matches('/').contains('/')
+    };
+    Some(text.lines().filter(unplaced).collect::<Vec<_>>().join("\n"))
 }
 
 pub fn dir() -> PathBuf {
@@ -129,19 +171,29 @@ impl Repo {
         Ok(String::from_utf8_lossy(&self.git(args, None)?).trim().to_owned())
     }
 
+    /// Creates the repository on first use; each time, marks it as in use (see `prune`) and brings the project's own
+    /// excludes over (see `project_excludes`).
     fn init(&self) -> Result<(), String> {
-        if self.git_dir.join("HEAD").is_file() {
-            return Ok(());
+        if !self.git_dir.join("HEAD").is_file() {
+            std::fs::create_dir_all(&self.git_dir).map_err(|e| e.to_string())?;
+            let out = git_command()
+                .args(["init", "--bare", "--quiet"])
+                .arg(&self.git_dir)
+                .stdin(process::Stdio::null())
+                .output()
+                .map_err(|e| format!("cannot run git ({e}); is git installed?"))?;
+            if !out.status.success() {
+                return Err(format!("git init: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
         }
-        std::fs::create_dir_all(&self.git_dir).map_err(|e| e.to_string())?;
-        let out = git_command()
-            .args(["init", "--bare", "--quiet"])
-            .arg(&self.git_dir)
-            .stdin(process::Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run git ({e}); is git installed?"))?;
-        if !out.status.success() {
-            return Err(format!("git init: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        let _ = std::fs::write(self.git_dir.join(LAST_USED), b"");
+        let exclude = self.git_dir.join("info").join("exclude");
+        let wanted = project_excludes(&self.work).unwrap_or_default();
+        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(wanted.as_str()) {
+            // Fails closed: without them, a restore could delete what the project's git ignores.
+            std::fs::create_dir_all(self.git_dir.join("info"))
+                .and_then(|()| std::fs::write(&exclude, &wanted))
+                .map_err(|e| format!("cannot copy the project's .git/info/exclude: {e}"))?;
         }
         Ok(())
     }
@@ -225,13 +277,20 @@ impl Repo {
             .map(|p| p[..p.len() - ".gitignore".len()].to_owned())
             .collect();
         let mut kept = Vec::new();
+        // Only files really inside the folder are deleted: not through a junction or link to elsewhere.
+        let base = std::fs::canonicalize(&self.work).map_err(|e| format!("cannot find the folder: {e}"))?;
         for path in created {
             if changed_ignores.iter().any(|dir| path.starts_with(dir)) {
                 kept.push(format!("{path} (kept: a .gitignore above it changed since)"));
                 continue;
             }
             let full = self.work.join(&path);
-            if full.is_dir() {
+            if full.is_dir() || full.symlink_metadata().is_err() {
+                continue; // a folder, or already gone
+            }
+            let inside = full.parent().and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p.starts_with(&base));
+            if !inside {
+                kept.push(format!("{path} (not removed: it lies outside the folder, through a link)"));
                 continue;
             }
             if let Err(e) = std::fs::remove_file(&full) {
@@ -448,6 +507,55 @@ mod tests {
 
         assert_eq!(prune(&shadow, KEPT_FOR), 1);
         assert!(!stale.exists() && repo.git_dir.exists() && shadow.join("notes.txt").exists(), "only the stale repository goes");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_repository_whose_ref_git_packed_away_is_kept_while_used() {
+        let (root, repo) = folder("packed");
+        fs::write(repo.work.join("a.txt"), "a").unwrap();
+        repo.snapshot().unwrap();
+        // As after `gc --auto`: the ref file gone into packed-refs, HEAD as old as the repository.
+        let _ = fs::remove_file(repo.git_dir.join(HEAD_REF));
+        let old = std::time::SystemTime::now() - Duration::from_secs(40 * 24 * 3600);
+        fs::OpenOptions::new().write(true).open(repo.git_dir.join("HEAD")).unwrap().set_modified(old).unwrap();
+        let leftover = root.join("shadow").join("1111111111111111.git.deleting");
+        fs::create_dir_all(&leftover).unwrap();
+
+        assert_eq!(prune(&root.join("shadow"), KEPT_FOR), 0, "used today: kept");
+        assert!(repo.git_dir.exists());
+        assert!(!leftover.exists(), "an interrupted deletion is finished");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restore_keeps_what_the_projects_own_exclude_ignores() {
+        let (root, repo) = folder("exclude");
+        let w = repo.work.clone();
+        fs::create_dir_all(w.join(".git/info")).unwrap();
+        fs::write(w.join(".git/info/exclude"), "# local\n.env.local\n").unwrap();
+        fs::write(w.join("a.txt"), "one").unwrap();
+        let before = repo.snapshot().unwrap().id;
+
+        fs::write(w.join(".env.local"), "SECRET=1").unwrap();
+        fs::write(w.join("a.txt"), "two").unwrap();
+        let after = repo.snapshot().unwrap().id;
+        repo.restore(&before, &after).unwrap();
+        assert_eq!(fs::read_to_string(w.join(".env.local")).unwrap(), "SECRET=1", "ignored by the project: never deleted");
+        assert_eq!(fs::read_to_string(w.join("a.txt")).unwrap(), "one");
+        assert!(!repo.list_files().unwrap().contains(&".env.local".to_owned()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn excludes_from_a_repository_above_keep_only_unplaced_patterns() {
+        let (root, repo) = folder("exclude-above");
+        let top = root.join("project");
+        fs::create_dir_all(top.join(".git/info")).unwrap();
+        fs::write(top.join(".git/info/exclude"), "# note\n.env.local\nbuild/\n/out\nsrc/gen\n").unwrap();
+        assert_eq!(project_excludes(&top).unwrap(), "# note\n.env.local\nbuild/\n/out\nsrc/gen\n", "at the top: all");
+        assert_eq!(project_excludes(&top.join("src")).unwrap(), "# note\n.env.local\nbuild/", "below it: unplaced only");
+        drop(repo);
         fs::remove_dir_all(&root).unwrap();
     }
 

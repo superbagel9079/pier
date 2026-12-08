@@ -1,6 +1,7 @@
 //! The middle column's head (title, folder, Stop) and tabs (right-click renames), and the composer's pickers (mode,
 //! model, thinking).
 
+use super::style::Tip;
 use super::{PierApp, icons, style};
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{self, Color32, PopupCloseBehavior, RichText};
@@ -37,7 +38,9 @@ impl PierApp {
     pub(super) fn head(&mut self, ui: &mut egui::Ui, info_shown: bool) {
         let room_for_info = ui.ctx().content_rect().width() >= super::info::MIN_WINDOW;
         let new_page = self.new_page.is_some() || self.ws.tabs.is_empty();
-        let head = egui::Panel::top("head").exact_size(40.0).frame(style::clear(egui::Margin::symmetric(12, 0))).show(ui, |ui| {
+        // The title starts where the first tab's icon does (the strip's margin plus the tab's own), not at its tint.
+        let margin = egui::Margin { left: 12 + TAB_PAD as i8, right: 12, top: 0, bottom: 0 };
+        let head = egui::Panel::top("head").exact_size(40.0).frame(style::clear(margin)).show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if !info_shown {
@@ -59,7 +62,7 @@ impl PierApp {
                         let t = style::theme(ui);
                         let stop =
                             egui::Button::image_and_text(style::image(icons::SQUARE, 12.0).tint(t.red), "Stop").fill(t.tint(t.red, 0.16));
-                        if ui.add(stop).on_hover_text("Stops Pi's run").clicked() {
+                        if ui.add(stop).tip("Stops Pi's run (Escape)").clicked() {
                             tab.stop();
                         }
                     }
@@ -74,10 +77,10 @@ impl PierApp {
                         }
                         if tab.mode().is_none() && state != State::Crashed {
                             ui.label(RichText::new("Not supervised: sending blocked").small().color(ui.visuals().error_fg_color))
-                                .on_hover_text("Pier's approval extension has not reported in yet.");
+                                .tip("Pier's approval extension has not reported in yet.");
                         }
                         ui.add_space(8.0);
-                        ui.label(RichText::new(super::folder_name(&tab.folder)).weak()).on_hover_text(tab.folder.display().to_string());
+                        ui.label(RichText::new(super::folder_name(&tab.folder)).weak()).tip(tab.folder.display().to_string());
                     });
                 } else {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -104,7 +107,7 @@ impl PierApp {
                         let active = i == self.ws.active && !new_page;
                         let title = tab.title();
                         let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, max_title, active, true);
-                        let r = r.on_hover_text(super::folder_name(&tab.folder));
+                        let r = r.tip(super::folder_name(&tab.folder));
                         if let Some(name) = super::sidebar::conversation_menu(&r, &title, |_| {}) {
                             rename = Some((i, name));
                         }
@@ -120,7 +123,7 @@ impl PierApp {
                             tab_item(ui, u64::MAX, icons::SQUARE_PEN, "New conversation", max_title, true, !self.ws.tabs.is_empty());
                         cancel = closed;
                     }
-                    add = style::icon_button(ui, icons::PLUS, "New conversation", false).clicked();
+                    add = style::icon_button(ui, icons::PLUS, "New conversation (Ctrl+T)", false).clicked();
                 });
             });
         });
@@ -144,6 +147,9 @@ impl PierApp {
     }
 }
 
+/// From a tab's edge to its icon.
+const TAB_PAD: f32 = 10.0;
+
 /// A tab: its icon, its title (fading out past 180 px) and x when it can close; the active one tinted.
 fn tab_item(
     ui: &mut egui::Ui,
@@ -158,7 +164,7 @@ fn tab_item(
     let font = egui::TextStyle::Body.resolve(ui.style());
     let color = if active { t.fg } else { t.dim };
     let galley = style::faded(ui, title, font, color, max_title);
-    let width = 10.0 + 14.0 + 8.0 + galley.size().x.min(max_title) + if closable { 26.0 } else { 12.0 };
+    let width = TAB_PAD + 14.0 + 8.0 + galley.size().x.min(max_title) + if closable { 26.0 } else { 12.0 };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, title));
     let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(18.0, 18.0));
@@ -173,11 +179,11 @@ fn tab_item(
         style::paint_icon(
             ui,
             icon,
-            egui::Rect::from_min_size(rect.left_top() + egui::vec2(10.0, 0.0), egui::vec2(14.0, 28.0)),
+            egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, 28.0)),
             14.0,
             color,
         );
-        ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        ui.painter().galley(egui::pos2(rect.left() + TAB_PAD + 22.0, rect.center().y - galley.size().y / 2.0), galley, color);
         if let Some(close) = &close {
             if close.hovered() {
                 ui.painter().rect_filled(close_rect, r, t.tint(t.fg, 0.10));
@@ -185,7 +191,7 @@ fn tab_item(
             style::paint_icon(ui, icons::X, close_rect, 12.0, if close.hovered() { t.fg } else { t.dim });
         }
     }
-    let closed = close.is_some_and(|c| c.on_hover_text("Close (stops its Pi)").clicked());
+    let closed = close.is_some_and(|c| c.tip("Close (stops its Pi). Ctrl+W when it is idle").clicked());
     (response, closed)
 }
 
@@ -209,14 +215,14 @@ pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
             "Read-only: everything that writes or runs is refused without asking.",
         ];
         for ((key, label), help) in MODES.iter().zip(help) {
-            if ui.selectable_label(*label == current, *label).on_hover_text(help).clicked() {
+            if ui.selectable_label(*label == current, *label).tip(help).clicked() {
                 pick = Some(*key);
                 ui.close();
             }
         }
         ui.weak("Back to Supervised in every new tab and after a fork.");
         ui.separator();
-        let edit = ui.button("Edit allowed commands…").on_hover_text(
+        let edit = ui.button("Edit allowed commands…").tip(
             "Commands that run without asking (except in Plan): a single command starting with an entry, inside the folder, nothing risky.",
         );
         if edit.clicked() {
@@ -229,7 +235,7 @@ pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
         }
     })
     .response
-    .on_hover_text("Permission mode of this tab");
+    .tip("Permission mode of this tab");
     if let Some(key) = pick {
         tab.set_mode(key);
     }
@@ -249,13 +255,11 @@ fn usage(tab: &Tab, ui: &mut egui::Ui) {
             None => ("Context: ?".to_owned(), v.weak_text_color()), // right after a compaction
         };
         let tokens = c.tokens.map_or_else(|| "?".to_owned(), |t| t.to_string());
-        ui.label(RichText::new(text).color(color)).on_hover_text(format!(
-            "{tokens} of {} tokens in the model's window.\nPi compacts the session as it nears the limit.",
-            c.context_window
-        ));
+        ui.label(RichText::new(text).color(color))
+            .tip(format!("{tokens} of {} tokens in the model's window.\nPi compacts the session as it nears the limit.", c.context_window));
     }
     let cost = if stats.cost >= 0.01 { format!("${:.2}", stats.cost) } else { format!("${:.4}", stats.cost) };
-    ui.label(cost).on_hover_text("Session cost, from the model prices Pi knows.");
+    ui.label(cost).tip("Session cost, from the model prices Pi knows.");
 }
 
 /// Current model; the menu lists Pi's models (asked when it opens) with a search box, since providers can have hundreds.

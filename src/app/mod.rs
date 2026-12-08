@@ -28,6 +28,7 @@ use pier::settings::Settings;
 use pier::workspace::{Launch, Workspace};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use style::Tip;
 
 /// Opens a file with the system's default app for its type.
 fn open_in_editor(path: &Path) -> std::io::Result<()> {
@@ -75,6 +76,18 @@ fn window_background(_frame: &eframe::Frame, _color: egui::Color32) {}
 /// The folder's last component, or the whole path for a drive root.
 fn folder_name(folder: &Path) -> String {
     folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string())
+}
+
+/// The tab a key goes to among `count` (at least one): Ctrl+1…8 (`number` 0 to 7) that one or the last there is,
+/// Ctrl+9 (8) the last, otherwise the next or, `back`, the previous, round the ends.
+fn tab_after(active: usize, count: usize, number: Option<usize>, back: bool) -> usize {
+    let at = active.min(count - 1);
+    match number {
+        Some(8) => count - 1,
+        Some(n) => n.min(count - 1),
+        None if back => (at + count - 1) % count,
+        None => (at + 1) % count,
+    }
 }
 
 /// "5 min ago" style age, coarse on purpose.
@@ -181,7 +194,7 @@ impl PierApp {
             }
             Ok(list) => {
                 for (i, p) in list.iter().enumerate() {
-                    if ui.button(&p.name).on_hover_text(p.args().join(" ")).clicked() {
+                    if ui.button(&p.name).tip(p.args().join(" ")).clicked() {
                         pick = Some(i);
                         ui.close();
                     }
@@ -248,6 +261,7 @@ impl PierApp {
         let backdrop = style::backdrop(ui);
         let window = ui.ctx().content_rect();
         window::drag_area(ui);
+        self.shortcuts(ui);
         self.palette(ui);
         if self.settings_open {
             self.settings_page(ui);
@@ -276,8 +290,96 @@ impl PierApp {
         } else if let Some(tab) = self.ws.active_tab() {
             queue_view::show(tab, ui);
             composer::show(tab, ui, self.settings.send_with_ctrl_enter);
+            approvals::show(tab, ui);
             transcript_view::show(tab, ui, self.settings.fold_runs);
         }
         window::controls(ui);
+    }
+
+    /// Pier's keys, taken before any widget sees them: Ctrl+T new conversation, Ctrl+W closes the tab (not while it
+    /// works or waits for you), Ctrl+Tab / Ctrl+Shift+Tab next / previous tab, Ctrl+1…8 a tab and Ctrl+9 the last,
+    /// Ctrl+, the settings, Escape stops the run. The approval card's keys are in approvals.rs.
+    fn shortcuts(&mut self, ui: &mut egui::Ui) {
+        use egui::{Key, Modifiers};
+        let ctx = ui.ctx().clone();
+        let (settings, new, close, cycle, back, number) = ctx.input_mut(|i| {
+            let shift = i.modifiers.shift;
+            let cycle = i.consume_key(Modifiers::COMMAND, Key::Tab);
+            // Ctrl+digit by the key's place too: on AZERTY the digits need Shift, the keys are where they are.
+            const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            let mut number = None;
+            i.events.retain(|e| match e {
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt => {
+                    match DIGITS.iter().position(|d| d == key || Some(*d) == *physical_key) {
+                        Some(n) => {
+                            number = Some(n);
+                            false
+                        }
+                        None => true,
+                    }
+                }
+                _ => true,
+            });
+            (
+                i.consume_key(Modifiers::COMMAND, Key::Comma),
+                i.consume_key(Modifiers::COMMAND, Key::T),
+                i.consume_key(Modifiers::COMMAND, Key::W),
+                cycle && !shift,
+                cycle && shift,
+                number,
+            )
+        });
+        if settings {
+            self.settings_open = !self.settings_open;
+        }
+        if self.settings_open {
+            return; // the settings page has its own keys (Escape closes it)
+        }
+        if new {
+            self.new_page = Some(new_page::NewPage { folder: self.ws.active_folder(), ..Default::default() });
+        }
+        if close {
+            if self.new_page.is_some() {
+                if !self.ws.tabs.is_empty() {
+                    self.new_page = None;
+                }
+            } else if self.ws.active_tab().is_some_and(|t| !t.busy()) {
+                // A tab that works or waits for an approval closes only from its ×: a key is too easy to hit.
+                self.ws.close(self.ws.active);
+            }
+        }
+        let count = self.ws.tabs.len(); // after a close
+        if count > 0 && (cycle || back || number.is_some()) {
+            self.ws.active = tab_after(self.ws.active, count, number, back);
+            self.new_page = None;
+        }
+        // Escape stops the run, unless it is closing something else: the search, a menu, the New conversation page, or
+        // a field other than the composer's editor.
+        let free = self.new_page.is_none() && !palette::is_open(&ctx) && !egui::Popup::is_any_open(&ctx);
+        if free && let Some(tab) = self.ws.active_tab() {
+            let focus = ctx.memory(|m| m.focused());
+            if tab.t.state().is_running()
+                && (focus.is_none() || focus == Some(composer::editor_id(ui, tab.id)))
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                tab.stop();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tab_after;
+
+    #[test]
+    fn tab_keys_go_round_and_stop_at_the_last() {
+        assert_eq!(tab_after(0, 3, None, false), 1);
+        assert_eq!(tab_after(2, 3, None, false), 0); // Ctrl+Tab past the last: the first
+        assert_eq!(tab_after(0, 3, None, true), 2); // Ctrl+Shift+Tab before the first: the last
+        assert_eq!(tab_after(1, 3, Some(0), false), 0); // Ctrl+1
+        assert_eq!(tab_after(1, 3, Some(6), false), 2); // Ctrl+7 with 3 tabs: the last
+        assert_eq!(tab_after(0, 12, Some(8), false), 11); // Ctrl+9: the last, however many
+        assert_eq!(tab_after(5, 2, None, false), 0); // a stale index stays in range
     }
 }

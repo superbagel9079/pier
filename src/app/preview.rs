@@ -1,5 +1,5 @@
 //! Pier's screens drawn off screen into PNG files, to look at the interface without driving the desktop:
-//! `cargo test preview -- --ignored`, then open `target/ui-preview/*.png`.
+//! `cargo test --bin pier preview -- --ignored`, then open `target/ui-preview/*.png`.
 
 use super::PierApp;
 use eframe::egui;
@@ -7,6 +7,16 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use pier::pi::process::parse_line;
 use pier::workspace::{Tab, Workspace};
+use std::sync::Mutex;
+
+/// The tests that render take turns: two DirectX 12 devices made at once crashed the test process
+/// (STATUS_ACCESS_VIOLATION) on a laptop with NVIDIA and Intel Arc GPUs; each test alone passed.
+static GPU: Mutex<()> = Mutex::new(());
+
+fn gpu() -> std::sync::MutexGuard<'static, ()> {
+    // A test that failed while holding it must not fail the others.
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A conversation with every kind of entry: a question, thinking, tool calls (done, failed, running), a Markdown
 /// answer with an edit's patch, a notice, a pending approval.
@@ -154,9 +164,10 @@ fn tabs(live: bool) -> impl FnOnce(&mut PierApp) {
 }
 
 #[test]
-#[ignore = "draws previews for a person to look at: cargo test preview -- --ignored"]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
 fn looks() {
     use pier::settings::{Corners, Look};
+    let _gpu = gpu();
     for (look, name, corners) in [
         (Look::Pier, "pier", Corners::Square),
         (Look::Graphite, "graphite", Corners::Slight),
@@ -182,8 +193,9 @@ fn looks() {
 }
 
 #[test]
-#[ignore = "draws previews for a person to look at: cargo test preview -- --ignored"]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
 fn preview() {
+    let _gpu = gpu();
     shoot("conversation-dark", egui::vec2(1200.0, 820.0), true, tabs(true));
     shoot("conversation-done", egui::vec2(1200.0, 820.0), true, tabs(false));
     // pier-interface's captures' size, to set the two side by side.
@@ -248,6 +260,26 @@ fn preview() {
     open.get_by_label("1 min").click();
     open.run_steps(3);
     save(&mut open, "dropdown-open");
+    // Hover help: beside a rail icon with its keys, under a button with its key, at the pointer along a row.
+    for (name, at) in [("tip-rail", egui::pos2(30.0, 28.0)), ("tip-allow", egui::pos2(370.0, 610.0)), ("tip-row", egui::pos2(150.0, 66.0))]
+    {
+        let mut hovered = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(true));
+        hovered.hover_at(at);
+        hovered.run_steps(40);
+        save(&mut hovered, name);
+    }
+    // Settings scrolled half way: the page fades out at both edges, with no scrollbar.
+    let mut scrolled = harness(egui::vec2(1200.0, 700.0), true, page("appearance"), |app| app.settings_open = true);
+    scrolled.hover_at(egui::pos2(700.0, 400.0));
+    scrolled.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -420.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    scrolled.run_steps(30);
+    save(&mut scrolled, "settings-scrolled");
     // Right-click on a conversation: Rename, its field in the menu.
     let mut menu = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(false));
     let title = "Write the release notes for 2.0, from the changelog. Keep them short.";

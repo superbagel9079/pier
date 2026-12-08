@@ -1,5 +1,6 @@
 //! Messages waiting for Pi to read them, under the top bar; Edit queue… takes them back to change, reorder or drop.
 
+use super::style::Tip;
 use eframe::egui;
 use pier::workspace::Tab;
 
@@ -22,9 +23,9 @@ fn waiting(tab: &mut Tab, ui: &mut egui::Ui) {
             let pending = tab.t.queue_edit_pending();
             let mut edit = ui.add_enabled(!pending, egui::Button::new("Edit queue…").small());
             edit = if tab.queued_images {
-                edit.on_hover_text("A waiting message has images: editing keeps its text only, the images are lost.")
+                edit.tip("A waiting message has images: editing keeps its text only, the images are lost.")
             } else {
-                edit.on_hover_text("Takes them back from Pi: it reads none of them until you send them back.")
+                edit.tip("Takes them back from Pi: it reads none of them until you send them back.")
             };
             if edit.clicked() {
                 tab.edit_queue();
@@ -32,7 +33,7 @@ fn waiting(tab: &mut Tab, ui: &mut egui::Ui) {
         });
         for item in tab.t.queued() {
             let line = item.text.lines().next().unwrap_or_default();
-            ui.add(egui::Label::new(format!("{} · {line}", kind(item.after))).truncate()).on_hover_text(&item.text);
+            ui.add(egui::Label::new(format!("{} · {line}", kind(item.after))).truncate()).tip(&item.text);
         }
     });
 }
@@ -54,7 +55,7 @@ fn editor(tab: &mut Tab, ui: &mut egui::Ui) {
                     if ui.add_enabled(i < last, egui::Button::new("Down").small()).clicked() {
                         up = Some(i + 1);
                     }
-                    if ui.small_button("×").on_hover_text("Drop this message").clicked() {
+                    if ui.small_button("×").tip("Drop this message").clicked() {
                         remove = Some(i);
                     }
                     ui.selectable_value(&mut item.after, false, "steer");

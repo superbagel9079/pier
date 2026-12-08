@@ -41,7 +41,8 @@ const RISKS: [RegExp, string][] = [
 	[/\bgit\s+push\b[^\n]*(--force\b|\s-f\b|--force-with-lease\b|\s\+\S)|\bgit\s+reset\s+--hard\b|\bgit\s+clean\b[^\n]*-[a-zA-Z]*f/i, "rewrites or discards git history"],
 	[/[​-‏‪-‮⁠-⁤⁦-⁩﻿]/, "hidden or direction-changing characters: what runs may differ from what you read"],
 	[/\b(sudo|runas|doas)\b|\bStart-Process\b[^\n]*-Verb\s+RunAs/i, "elevated"],
-	[/--output\b|\bdd\s+[^\n]*\bof=|\b(mkfs|format)\b/i, "writes to a file or a disk"],
+	// git takes any unambiguous start of a long option: `--outp=x` is `--output=x`.
+	[/--output\b|(?:^|\s)--ou(?:t(?:p(?:ut?)?)?)?(?=[=\s]|$)|\bdd\s+[^\n]*\bof=|\b(mkfs|format)\b/i, "writes to a file or a disk"],
 	[/\b(shutdown|Restart-Computer|Stop-Computer|reboot)\b/i, "stops the machine"],
 ];
 // Same set as Pi's own path normalization.
@@ -66,10 +67,11 @@ function detail(toolName: string, input: Record<string, unknown>, hasDiff: boole
 	return JSON.stringify(input, null, 2);
 }
 
-/** UNC shares and device paths (`\\server\x`, `\\.\pipe\x`, `//server/x`). Never touched on disk: probing one
- *  makes Windows connect to the share (and may send the user's credentials) before the user has decided. */
+/** UNC shares and device paths (`\\server\x`, `\\.\pipe\x`, `//server/x`, and the mixed `/\server\x`, `\/server/x`
+ *  Windows reads the same way). Never touched on disk: probing one makes Windows connect to the share (and may send
+ *  the user's credentials) before the user has decided. */
 function isNetworkPath(p: string): boolean {
-	return p.startsWith("\\\\") || p.startsWith("//");
+	return /^[\\/]{2}/.test(p);
 }
 
 /** Mirrors Pi's normalizePath (dist/utils/paths.js), plus home variables used in shells. */
@@ -90,8 +92,10 @@ function normalize(p: string): string {
 const present = (p: string) => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
 
 /** Real location, following junctions and links through the part of the path that exists. Throws when a link
- *  there cannot be resolved (dangling): where it would write is unknown. */
+ *  there cannot be resolved (dangling): where it would write is unknown. Throws for a network path, checked again
+ *  here once resolved, before anything touches the disk. */
 function real(p: string): string {
+	if (isNetworkPath(p)) throw new Error("network path, not probed");
 	let head = p;
 	const tail: string[] = [];
 	while (!present(head)) {
@@ -123,7 +127,7 @@ function shellPaths(command: string): string[] {
 		.filter(
 			(w) =>
 				w.startsWith("/") ||
-				w.startsWith("\\\\") ||
+				w.startsWith("\\") ||
 				w.startsWith("~") ||
 				w.startsWith("@") ||
 				w.startsWith("file://") ||
@@ -155,18 +159,29 @@ function risks(command: string): string[] {
 // and Pier's own lists: a write there always asks, even in Accept edits.
 const PROTECTED_DIRS = new Set([".git", ".pi", ".agents"]);
 const PROTECTED_FILES = new Set([".gitattributes", ".gitmodules", ".gitconfig"]);
+// At the folder's top, these would make it a bare git repository (HEAD and config are what git looks for), whose
+// config runs code on the next `git status`. Pier also starts Pi with `safe.bareRepository=explicit`; this is the
+// second lock. Files only: a `config/` folder is ordinary.
+const ROOT_GIT_FILES = new Set(["head", "config", "packed-refs", "commondir", "gitdir"]);
 
 /** Whether `path` (as the agent wrote it) lands in a protected place. Windows ignores case, trailing dots and
- *  spaces, and `:stream` suffixes in names, so `.GIT.`, `.git::$INDEX_ALLOCATION` are `.git` too. */
-function isProtected(cwd: string, path: string): boolean {
+ *  spaces, and `:stream` suffixes in names, so `.GIT.`, `.git::$INDEX_ALLOCATION` are `.git` too. `rootFiles`: also
+ *  the names that make the folder's top a bare repository; false for a command's arguments, where `HEAD` is a
+ *  revision far more often than a file. */
+function isProtected(cwd: string, path: string, rootFiles = true): boolean {
 	let target: string;
+	let base: string;
 	try {
+		base = real(resolve(cwd));
 		target = real(resolve(cwd, normalize(path)));
 	} catch {
 		return true; // a link that cannot be followed: where it writes is unknown
 	}
-	const names = target.split(/[\\/]/).map((n) => n.split(":")[0].replace(/[. ]+$/, "").toLowerCase());
+	const clean = (n: string) => n.split(":")[0].replace(/[. ]+$/, "").toLowerCase();
+	const names = target.split(/[\\/]/).map(clean);
 	if (names.some((n) => PROTECTED_DIRS.has(n)) || PROTECTED_FILES.has(names.at(-1) ?? "")) return true;
+	const rel = relative(base, target).split(/[\\/]/);
+	if (rootFiles && rel.length === 1 && ROOT_GIT_FILES.has(clean(rel[0]))) return true;
 	const pierDir = dirname(allowlistPath()).toLowerCase();
 	return target.toLowerCase().startsWith(pierDir + "\\") || target.toLowerCase().startsWith(pierDir + "/");
 }
@@ -207,24 +222,49 @@ function allowedBy(command: string, cwd: string): string | null {
 	if (!simpleAndInside(command, cwd)) return null;
 	const have = words(command);
 	const entry = allowlist().find((e) => words(e).every((w, i) => have[i] === w));
-	return entry !== undefined && have.slice(words(entry).length).every(plainArgument) ? entry : null;
+	// Arguments land nowhere protected either: an entry `cp` must not let `cp x .git/hooks/pre-commit` through.
+	const rest = entry === undefined ? [] : have.slice(words(entry).length);
+	return entry !== undefined && rest.every((a) => plainArgument(a) && !isProtected(cwd, a, false)) ? entry : null;
+}
+
+/** A program's name as Windows finds it: `Python.EXE` is `python`. */
+function programName(word: string): string {
+	return word.toLowerCase().replace(/\.(exe|com|cmd|bat|ps1)$/, "");
 }
 
 // Programs that run whatever their arguments say: never offered for the allowlist, alone or with a subcommand.
-const RUNNERS = new Set(["cmd", "powershell", "pwsh", "bash", "sh", "zsh", "wsl", "python", "python3", "py", "node", "deno",
-	"bun", "npx", "ruby", "perl", "php", "env", "xargs", "start", "invoke-expression", "iex", "sudo", "runas"]);
+const RUNNERS = new Set(["cmd", "powershell", "pwsh", "bash", "sh", "zsh", "wsl", "python", "python3", "py", "pythonw",
+	"node", "deno", "bun", "bunx", "npx", "pnpx", "uv", "uvx", "pipx", "ruby", "perl", "php", "env", "xargs", "start",
+	"invoke-expression", "iex", "invoke-item", "ii", "start-process", "saps", "invoke-command", "icm", "sudo", "runas",
+	"cscript", "wscript", "mshta", "rundll32", "regsvr32", "msiexec", "forfiles", "schtasks", "at"]);
 // Programs that only list, offered alone even with flags (`ls -la` → `ls`).
 const LISTERS = new Set(["ls", "dir", "pwd", "get-childitem", "gci", "get-location"]);
+// The only "program subcommand" pairs "always allow" offers. Any other first word may be an operand (`cp src`
+// would allow `cp src -rT .git/hooks`) or a door to anything (`git config` sets `diff.external`, `npm run` runs
+// any script of package.json): those are not offered, the user can still add them to the list by hand.
+// Building and testing run the project's own code: offering them is the user's choice of trust in that code.
+const SUBCOMMANDS: Record<string, string[]> = {
+	git: ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog", "grep"],
+	cargo: ["build", "check", "test", "clippy", "fmt", "doc", "bench", "tree", "metadata"],
+	npm: ["test", "ls", "outdated"],
+	pnpm: ["test", "ls", "outdated"],
+	yarn: ["test"],
+	go: ["build", "test", "vet"],
+	dotnet: ["build", "test"],
+};
 
-/** What "always allow" would add: program and subcommand (`cargo build`), a lister alone, or nothing when the
- *  program alone would allow too much (`git` would also allow `git -c core.fsmonitor=… status`). */
+/** What "always allow" would add: a known program and subcommand (`cargo build`), a lister alone, or nothing. */
 function allowAs(command: string, cwd: string): string | null {
 	if (!simpleAndInside(command, cwd)) return null;
 	const all = words(command);
 	const [program, sub] = all;
-	if (!program || RUNNERS.has(program.toLowerCase()) || !all.slice(1).every(plainArgument)) return null;
-	if (LISTERS.has(program.toLowerCase())) return program;
-	return sub && /^[a-zA-Z][\w-]*$/.test(sub) ? `${program} ${sub}` : null;
+	// A path to a program (`./x`, `C:\x\y`) runs whatever is there.
+	if (!program || /[\\/:]/.test(program)) return null;
+	const name = programName(program);
+	if (RUNNERS.has(name) || !all.slice(1).every((a) => plainArgument(a) && !isProtected(cwd, a, false))) return null;
+	if (LISTERS.has(name)) return program;
+	// Own keys only: `constructor` is not a program with subcommands.
+	return sub && Object.hasOwn(SUBCOMMANDS, name) && SUBCOMMANDS[name].includes(sub) ? `${program} ${sub}` : null;
 }
 
 type Patcher =(path: string, oldContent: string, newContent: string) => string;
@@ -245,6 +285,7 @@ function currentContent(cwd: string, path: string): string {
 	const target = normalize(path);
 	if (isNetworkPath(target)) throw new Error("network path, not read before your decision");
 	const abs = resolve(cwd, target);
+	if (isNetworkPath(abs)) throw new Error("network path, not read before your decision");
 	if (!existsSync(abs)) return "";
 	const stat = statSync(abs);
 	if (!stat.isFile()) throw new Error("not a regular file");
