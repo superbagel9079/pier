@@ -613,29 +613,34 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
     ctx.layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
 }
 
-/// Under the reading column `rect`, a veil of the theme's background, fading out at its sides, when the backdrop
-/// would make text hard to read: the picture always, a vivid gradient (Intensity past 30) a little. Painted after the
-/// panels beside it, on the background layer, so under the conversation's text.
+/// Over the conversation's `rect`, a veil of the theme's background when the backdrop would make text hard to read:
+/// the picture, a vivid gradient (Intensity past 30) a little. Strongest in the middle where the text is, it thins out
+/// smoothly to nothing at the sides, so it shows no edge. Painted after the panels beside it, on the background layer,
+/// so under the conversation's text.
 pub fn paint_veil(ui: &egui::Ui, s: &Settings, rect: egui::Rect) {
     let amount = match s.backdrop {
-        Backdrop::Picture => 0.55,
-        Backdrop::Gradient if s.gradient != Gradient::Off => ((f32::from(s.gradient_intensity) - 30.0) / 30.0).clamp(0.0, 1.0) * 0.4,
+        Backdrop::Picture => 0.4,
+        Backdrop::Gradient if s.gradient != Gradient::Off => ((f32::from(s.gradient_intensity) - 30.0) / 30.0).clamp(0.0, 1.0) * 0.3,
         Backdrop::Gradient => 0.0,
     };
     if amount <= 0.0 {
         return;
     }
     let t = theme(ui);
-    let (solid, clear) = (t.bg.gamma_multiply(amount), Color32::TRANSPARENT);
-    let fade = 64.0_f32.min(rect.width() / 4.0);
-    let xs = [rect.left(), rect.left() + fade, rect.right() - fade, rect.right()];
-    let colors = [clear, solid, solid, clear];
+    // Across the rect, a bell: full over the reading column's width, smoothstep down to nothing at the edges.
+    const STEPS: usize = 24;
+    let half = (super::transcript_view::COLUMN / 2.0).min(rect.width() / 2.0);
     let mut mesh = egui::Mesh::default();
-    for (x, c) in xs.iter().zip(colors) {
-        mesh.colored_vertex(egui::pos2(*x, rect.top()), c);
-        mesh.colored_vertex(egui::pos2(*x, rect.bottom()), c);
+    for k in 0..=STEPS {
+        let x = rect.left() + rect.width() * k as f32 / STEPS as f32;
+        let off = ((x - rect.center().x).abs() - half * 0.6) / (rect.width() / 2.0 - half * 0.6).max(1.0);
+        let e = 1.0 - off.clamp(0.0, 1.0);
+        let share = e * e * (3.0 - 2.0 * e);
+        let c = t.bg.gamma_multiply(amount * share);
+        mesh.colored_vertex(egui::pos2(x, rect.top()), c);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), c);
     }
-    for k in 0..3 {
+    for k in 0..STEPS as u32 {
         let i = 2 * k;
         mesh.add_triangle(i, i + 1, i + 2);
         mesh.add_triangle(i + 1, i + 3, i + 2);

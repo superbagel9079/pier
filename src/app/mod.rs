@@ -317,14 +317,13 @@ impl PierApp {
         // What the panels left: the conversation, lit alone when the gradient does not go around the window.
         let lit = if self.settings.gradient_around { window } else { ui.available_rect_before_wrap() };
         style::paint_background(ui, backdrop, &self.settings, lit, self.see_through);
-        // A veil of the theme's colour under the reading column, over a busy backdrop: text stays legible.
-        let middle = ui.available_rect_before_wrap();
-        let column = egui::Rect::from_center_size(
-            middle.center(),
-            egui::vec2((transcript_view::COLUMN + 96.0).min(middle.width()), middle.height()),
-        );
-        style::paint_veil(ui, &self.settings, column);
-        if self.new_page.is_some() || self.ws.tabs.is_empty() {
+        let new_page = self.new_page.is_some() || self.ws.tabs.is_empty();
+        // A veil of the theme's colour under a conversation, over a busy backdrop: its text stays legible. Not on the
+        // New conversation page, whose few lines sit on cards.
+        if !new_page {
+            style::paint_veil(ui, &self.settings, ui.available_rect_before_wrap());
+        }
+        if new_page {
             self.new_page(ui);
         } else if let Some(tab) = self.ws.active_tab() {
             let conversation = ui.available_rect_before_wrap();
