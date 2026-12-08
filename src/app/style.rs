@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// The theme's colors and how boxes are drawn; everything else is mixed from them.
+#[derive(Clone, PartialEq)]
 pub struct Theme {
     pub bg: Color32,
     /// Cards: the composer, settings groups, the right column's sections.
@@ -60,8 +61,70 @@ fn look() -> Look {
     LOOKS.get(usize::from(LOOK.load(Ordering::Relaxed))).map_or(Look::Pier, |l| l.0)
 }
 
+/// A change of theme under way: the colours it started from, and when.
+struct Fade {
+    from: Theme,
+    start: std::time::Instant,
+}
+
+/// The theme's change, a quarter of a second: every colour goes from the old theme's to the new one's.
+static FADE: std::sync::Mutex<Option<Fade>> = std::sync::Mutex::new(None);
+const THEME_FADE: f32 = 0.25;
+/// A new gradient comes in over the old one.
+const GRADIENT_FADE: f32 = 0.4;
+
+/// The gradient being replaced (the settings it was drawn with), and since when.
+static GRADIENT_FROM: std::sync::Mutex<Option<(Settings, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// How far a change begun at `start` has come over `secs`, eased; `None` once over.
+fn progress(start: std::time::Instant, secs: f32) -> Option<f32> {
+    let p = start.elapsed().as_secs_f32() / super::motion::length(secs).max(f32::EPSILON);
+    (p < 1.0).then(|| super::motion::ease_out(p))
+}
+
 impl Theme {
+    /// The theme being drawn: the settings', or on its way there from the last one.
     pub fn of(dark: bool) -> Self {
+        let t = Self::settled(dark);
+        let fade = FADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match fade.as_ref().and_then(|f| Some((&f.from, progress(f.start, THEME_FADE)?))) {
+            Some((from, k)) => from.blend(&t, k),
+            None => t,
+        }
+    }
+
+    /// `self` on its way to `to`, `k` of the way (0 to 1).
+    fn blend(&self, to: &Self, k: f32) -> Self {
+        let m = |a: Color32, b: Color32| mix(a, b, k);
+        let button = match (self.button, to.button) {
+            (None, None) => None,
+            (a, b) => {
+                let (ac, aa) = a.unwrap_or((self.fg, 0.0));
+                let (bc, ba) = b.unwrap_or((to.fg, 0.0));
+                Some((m(ac, bc), aa + (ba - aa) * k))
+            }
+        };
+        Self {
+            bg: m(self.bg, to.bg),
+            card: m(self.card, to.card),
+            bubble: m(self.bubble, to.bubble),
+            fg: m(self.fg, to.fg),
+            dim: m(self.dim, to.dim),
+            line: m(self.line, to.line),
+            accent: m(self.accent, to.accent),
+            primary: m(self.primary, to.primary),
+            primary_fg: m(self.primary_fg, to.primary_fg),
+            green: m(self.green, to.green),
+            red: m(self.red, to.red),
+            yellow: m(self.yellow, to.yellow),
+            borders: if k < 0.5 { self.borders } else { to.borders },
+            link: m(self.link, to.link),
+            button,
+        }
+    }
+
+    /// The settings' theme, as it will be once a change has finished.
+    pub fn settled(dark: bool) -> Self {
         let mut t = Self::of_look(look(), dark);
         let accent = ACCENT.load(Ordering::Relaxed);
         if accent != 0 {
@@ -376,6 +439,8 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     // Thin text came out greyer than titles of the same colour: a glyph's edges are drawn a little fuller (egui's own
     // curves are about 0.5 in dark and 1.0 in light).
     v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if dark { TEXT_GAMMA.0 } else { TEXT_GAMMA.1 });
+    // Over what answers a click, Pier's pointer in the accent (cursor.rs draws it).
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = false;
     v.striped = false;
@@ -510,14 +575,27 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
     let window = ui.ctx().content_rect();
     // Over a material, the background and its gradient keep the Opacity setting's share; the cards stay opaque.
     let keep = if see_through && s.material.see_through() { f32::from(s.opacity.clamp(20, 100)) / 100.0 } else { 1.0 };
-    let mut gradient = gradient_mesh(&t, s, lit, 48, 0.0);
-    for v in &mut gradient.vertices {
-        v.color = v.color.gamma_multiply(keep);
+    // A new gradient comes in over the one it replaces.
+    let old = GRADIENT_FROM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|(old, start)| Some((old.clone(), progress(*start, GRADIENT_FADE)?)));
+    let mut shapes = vec![egui::Shape::rect_filled(window, 0, t.bg.gamma_multiply(keep))];
+    let layers = match &old {
+        Some((old, k)) => vec![(old, keep * (1.0 - k)), (s, keep * k)],
+        None => vec![(s, keep)],
+    };
+    for (s, share) in layers {
+        let mut gradient = gradient_mesh(&t, s, lit, 48, 0.0);
+        for v in &mut gradient.vertices {
+            v.color = v.color.gamma_multiply(share);
+        }
+        if s.dither && s.gradient != Gradient::Off {
+            dither(ui.ctx(), &mut gradient, &t);
+        }
+        shapes.push(gradient.into());
     }
-    if s.dither && s.gradient != Gradient::Off {
-        dither(ui.ctx(), &mut gradient, &t);
-    }
-    let shapes = vec![egui::Shape::rect_filled(window, 0, t.bg.gamma_multiply(keep)), gradient.into()];
     ui.ctx().layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
 }
 
@@ -672,21 +750,28 @@ pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, hint: &str, on: bool) -
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
+    let response = if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response };
     if ui.is_rect_visible(rect) {
         let t = theme(ui);
-        if response.hovered() && enabled {
-            ui.painter().rect_filled(rect, radius(ui), t.tint(t.fg, 0.08));
+        let lit = hover_fade(ui, &response, enabled && response.hovered());
+        if lit > 0.0 {
+            ui.painter().rect_filled(rect, radius(ui), t.tint(t.fg, 0.08).gamma_multiply(lit));
         }
         let color = if !enabled {
             t.tint(t.dim, 0.5)
-        } else if on || response.hovered() {
+        } else if on {
             t.fg
         } else {
-            t.dim
+            mix(t.dim, t.fg, lit)
         };
         paint_icon(ui, icon, rect, 16.0, color);
     }
     response.tip(hint)
+}
+
+/// How lit a control is under the pointer, 0 to 1: a hover's tint comes in over 80 ms instead of at once.
+pub fn hover_fade(ui: &egui::Ui, response: &egui::Response, on: bool) -> f32 {
+    super::motion::toggle(ui.ctx(), response.id.with("pier_hover"), on, 0.08, super::motion::ease_out)
 }
 
 /// A count drawn on an icon's corner (the waiting approvals on the rail).
@@ -748,15 +833,26 @@ pub fn dropdown_described<T: PartialEq + Copy>(
 ) -> egui::Response {
     let current = options.iter().find(|(v, _)| v == value).map_or("", |(_, l)| *l);
     let t = theme(ui);
-    let button = egui::Button::new((current, egui::Atom::grow(), image(icons::CHEVRON_DOWN, 14.0).tint(t.dim)))
-        .min_size(egui::vec2(184.0, 32.0))
-        .fill(t.tint(t.accent, 0.10));
+    // The button takes the next id: its menu's is known before it is drawn, so the chevron turns as the menu opens.
+    let id = ui.next_auto_id();
+    let chevron = turned_chevron(ui, id, 14.0).tint(t.dim);
+    let button = egui::Button::new((current, egui::Atom::grow(), chevron)).min_size(egui::vec2(184.0, 32.0)).fill(t.tint(t.accent, 0.10));
     super::menu::choose(ui, button, value, options, details)
 }
 
+/// The chevron of the button with id `id`: it turns over (160 ms) while that button's menu is open.
+pub fn turned_chevron(ui: &egui::Ui, id: egui::Id, size: f32) -> egui::Image<'static> {
+    let open = egui::Popup::is_id_open(ui.ctx(), id.with("popup"));
+    let turn = super::motion::toggle(ui.ctx(), id.with("pier_chevron"), open, 0.16, super::motion::ease_out);
+    let chevron = image(icons::CHEVRON_DOWN, size);
+    if turn > 0.0 { chevron.rotate(turn * std::f32::consts::PI, egui::Vec2::splat(0.5)) } else { chevron }
+}
+
 /// A slider as pier-interface's: a thin line, the part up to the value lit, a round knob; arrows move it by one.
+/// The knob grows under the pointer and more while held, with a halo; its value shows over it while it is dragged.
 pub fn slider(ui: &mut egui::Ui, value: &mut u8, range: std::ops::RangeInclusive<u8>, name: &str) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(184.0, 28.0), egui::Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(184.0, 28.0), egui::Sense::click_and_drag());
+    let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let (low, high) = (f32::from(*range.start()), f32::from(*range.end()));
     let track = rect.shrink2(egui::vec2(8.0, 0.0));
     let before = *value;
@@ -774,13 +870,46 @@ pub fn slider(ui: &mut egui::Ui, value: &mut u8, range: std::ops::RangeInclusive
     let shown = f64::from(*value);
     response.widget_info(|| egui::WidgetInfo::slider(true, shown, name));
     let t = theme(ui);
-    let x = track.left() + (f32::from(*value) - low) / (high - low) * track.width();
+    let ctx = ui.ctx().clone();
+    let held = response.dragged() || response.is_pointer_button_down_on();
+    // Under the hand the knob follows it; a click or an arrow moves it there in 100 ms. Measured from the track, so a
+    // scrolled page does not drag it behind.
+    let along = (f32::from(*value) - low) / (high - low) * track.width();
+    let along = if held { along } else { super::motion::glide(&ctx, response.id.with("pier_knob_x"), along, 0.1) };
+    if held {
+        super::motion::glide(&ctx, response.id.with("pier_knob_x"), along, 0.0);
+    }
+    let x = track.left() + along;
     let y = rect.center().y;
     let painter = ui.painter();
     painter.line_segment([egui::pos2(track.left(), y), egui::pos2(track.right(), y)], Stroke::new(2.0, t.tint(t.fg, 0.18)));
     painter.line_segment([egui::pos2(track.left(), y), egui::pos2(x, y)], Stroke::new(2.0, t.tint(t.fg, 0.55)));
-    let knob = if response.hovered() || response.dragged() || response.has_focus() { 8.0 } else { 7.0 };
+    let size = if held {
+        9.0
+    } else if response.hovered() || response.has_focus() {
+        8.0
+    } else {
+        7.0
+    };
+    let knob = super::motion::glide(&ctx, response.id.with("pier_knob"), size, 0.1);
+    let halo = super::motion::toggle(&ctx, response.id.with("pier_halo"), held, 0.1, super::motion::ease_out);
+    if halo > 0.0 {
+        painter.circle_filled(egui::pos2(x, y), knob + 5.0 * halo, t.accent.gamma_multiply(0.25 * halo));
+    }
     painter.circle_filled(egui::pos2(x, y), knob, t.fg);
+    // The value over the knob while it is dragged, on top of everything (it reaches over the row above).
+    let shown = super::motion::toggle(&ctx, response.id.with("pier_value"), held, 0.12, super::motion::ease_out);
+    if shown > 0.0 {
+        let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, response.id.with("pier_value")));
+        painter.multiply_opacity(shown);
+        let galley = painter.layout_no_wrap(value.to_string(), egui::FontId::proportional(11.0), t.fg);
+        let size = egui::vec2(galley.size().x + 12.0, 18.0);
+        let bottom = y - 13.0 + 4.0 * (1.0 - shown);
+        let bubble = egui::Rect::from_min_size(egui::pos2(x - size.x / 2.0, bottom - size.y), size);
+        let fill = mix(mix(t.card, t.fg, 0.05), t.accent, 0.14);
+        painter.rect_filled(bubble, radius(ui).min(4), fill);
+        painter.galley(bubble.center() - galley.size() / 2.0, galley, t.fg);
+    }
     response
 }
 
@@ -829,6 +958,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
     const INSET: f32 = 3.0;
     let outer = radius(ui);
     let inner = super::menu::inner_radius(outer, INSET as u8);
+    // The chosen one's tint, painted once the options are placed: it slides to a new choice instead of jumping.
+    let pill = ui.painter().add(egui::Shape::Noop);
+    let id = ui.next_auto_id().with("pier_segmented");
+    let ctx = ui.ctx().clone();
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
@@ -845,31 +978,44 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
             order.reverse();
         }
         let mut span = egui::Rect::NOTHING;
-        for &&(v, label) in &order {
+        let mut chosen = None;
+        for (i, &&(v, label)) in order.iter().enumerate() {
             let on = *value == v;
-            let text = RichText::new(label).color(if on { t.fg } else { t.dim });
-            // As strong as a main button: a light tint was lost on some themes' fields.
-            let fill = if on { t.primary } else { Color32::TRANSPARENT };
-            let r = ui.add(egui::Button::new(text).fill(fill).min_size(egui::vec2(0.0, 26.0)));
+            // The text brightens as its option is chosen, as the tint arrives.
+            let lit = super::motion::toggle(&ctx, id.with(i), on, 0.2, super::motion::ease_out);
+            let text = RichText::new(label).color(mix(t.dim, t.fg, lit));
+            let r = ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).min_size(egui::vec2(0.0, 26.0)));
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
             span = span.union(r.rect);
+            if on {
+                chosen = Some(r.rect);
+            }
             if r.clicked() {
                 *value = v;
             }
         }
         ui.add_space(edge);
-        span
+        (span, chosen)
     });
+    let (span, chosen) = row.inner;
     // The tint from the options themselves, INSET out on every side: the same room above, below and at the ends.
-    let rect = row.inner.expand(INSET);
-    ui.painter().set(behind, egui::Shape::rect_filled(rect, outer, t.tint(t.accent, 0.08)));
+    ui.painter().set(behind, egui::Shape::rect_filled(span.expand(INSET), outer, t.tint(t.accent, 0.08)));
+    if let Some(on) = chosen {
+        // Measured from the row's start, so scrolling the page does not make it trail.
+        let left = super::motion::glide(&ctx, id.with("left"), on.left() - span.left(), 0.2);
+        let right = super::motion::glide(&ctx, id.with("right"), on.right() - span.left(), 0.2);
+        let rect = egui::Rect::from_x_y_ranges(span.left() + left..=span.left() + right, on.y_range());
+        // As strong as a main button: a light tint was lost on some themes' fields.
+        ui.painter().set(pill, egui::Shape::rect_filled(rect, inner, t.primary));
+    }
     row.response
 }
 
 /// A yes / no switch (S5): an outlined track with a knob; on, the outline and knob take the accent and the track its
 /// tint. `name` is what screen readers say.
 pub fn switch(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), egui::Sense::click());
+    let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -878,17 +1024,20 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), value, name));
     if ui.is_rect_visible(rect) {
         let t = theme(ui);
-        let how_on = ui.ctx().animate_bool_responsive(response.id, value);
-        let hover = if response.hovered() { 0.1 } else { 0.0 };
-        let edge = if value { t.accent } else { t.tint(t.fg, 0.35 + hover) };
-        let fill = if value { t.tint(t.accent, 0.20 + hover) } else { Color32::TRANSPARENT };
+        let ctx = ui.ctx();
+        // The knob slides over 180 ms and a little past, back; the colours change over the same time.
+        let how_on = super::motion::toggle(ctx, response.id, value, 0.18, super::motion::spring);
+        let tint = super::motion::toggle(ctx, response.id.with("pier_tint"), value, 0.18, super::motion::ease_out);
+        let hover = 0.1 * hover_fade(ui, &response, response.hovered());
+        let edge = mix(t.tint(t.fg, 0.35 + hover), t.accent, tint);
+        let fill = t.tint(t.accent, 0.20 + hover).gamma_multiply(tint);
         let r = (f32::from(radius(ui)) * 1.25).min(10.0);
         ui.painter().rect(rect, r, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         let knob = egui::Rect::from_center_size(
             egui::pos2(egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), how_on), rect.center().y),
             egui::vec2(12.0, 12.0),
         );
-        let knob_color = if value { t.accent } else { t.tint(t.fg, 0.5) };
+        let knob_color = mix(t.tint(t.fg, 0.5), t.accent, tint);
         ui.painter().rect_filled(knob, (r - 4.0).max(0.0), knob_color);
     }
     response
@@ -920,6 +1069,52 @@ pub fn apply_settings(ctx: &egui::Context, s: &Settings) {
         settings::Theme::Light => egui::ThemePreference::Light,
     });
     ctx.set_zoom_factor(f32::from(s.text_size.clamp(50, 300)) / 100.0);
+}
+
+/// As `apply_settings`, for a change made in the settings: a new theme or accent comes in over the old one, a new
+/// gradient over the last.
+pub fn change_settings(ctx: &egui::Context, before: &Settings, s: &Settings) {
+    let from = Theme::of(ctx.global_style().visuals.dark_mode);
+    apply_settings(ctx, s);
+    if super::motion::reduced() {
+        return;
+    }
+    let to = Theme::settled(ctx.theme() == egui::Theme::Dark);
+    if from != to {
+        *FADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Fade { from, start: std::time::Instant::now() });
+    }
+    if (before.gradient, before.gradient_colors) != (s.gradient, s.gradient_colors) {
+        *GRADIENT_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((before.clone(), std::time::Instant::now()));
+    }
+}
+
+/// Once a frame: while a theme or gradient change is under way, its next step. `true` when a theme change has just
+/// ended (what was set once from the theme, the window's own background, is set again).
+pub fn tick(ctx: &egui::Context, s: &Settings) -> bool {
+    let fading = GRADIENT_FROM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|g| progress(g.1, GRADIENT_FADE).is_some());
+    let mut fade = FADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(f) = fade.as_ref() else {
+        if fading {
+            ctx.request_repaint();
+        }
+        return false;
+    };
+    let over = progress(f.start, THEME_FADE).is_none();
+    if over {
+        *fade = None;
+    }
+    drop(fade);
+    let radius = s.corners.radius();
+    ctx.set_visuals_of(egui::Theme::Dark, visuals(true, radius));
+    ctx.set_visuals_of(egui::Theme::Light, visuals(false, radius));
+    if !over || fading {
+        ctx.request_repaint();
+    }
+    over
 }
 
 /// A state as a chip (Failed, Blocked): the word on a tint of its colour, as tall as the word.
@@ -997,6 +1192,20 @@ fn tip_parts(text: &str) -> (String, Option<String>, Vec<String>) {
     (first.to_owned(), rest, vec![])
 }
 
+/// The help last shown: for which widget, on which pass, since when, when last, and whether it slid in.
+#[derive(Clone, Copy)]
+struct TipSeen {
+    id: egui::Id,
+    pass: u64,
+    since: f64,
+    at: f64,
+    slides: bool,
+}
+
+fn tip_key() -> egui::Id {
+    egui::Id::NULL.with("pier_tip_seen")
+}
+
 fn show_tip(response: &egui::Response, text: &str) {
     let ctx = &response.ctx;
     // What egui's own on_hover_text does for screen readers: the help names an icon-only button.
@@ -1010,7 +1219,19 @@ fn show_tip(response: &egui::Response, text: &str) {
             }
         });
     }
-    let mut tip = egui::containers::Tooltip::for_enabled(response).gap(TIP_GAP).width(TIP_WIDTH);
+    // It comes in from 4 px further out (with egui's fade); from one icon to the next it is simply there.
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let seen = ctx.data(|d| d.get_temp::<TipSeen>(tip_key()));
+    let (since, slides) = match seen {
+        Some(s) if s.id == response.id && s.pass + 1 >= pass => (s.since, s.slides),
+        Some(s) if now - s.at < 0.5 => (now, false),
+        _ => (now, true),
+    };
+    // Every widget with help asks on every frame: only a help that shows asks for the next frame.
+    let length = super::motion::length(0.12);
+    let arrived = if slides && length > 0.0 { super::motion::ease_out((now - since) as f32 / length) } else { 1.0 };
+    let mut tip = egui::containers::Tooltip::for_enabled(response).gap(TIP_GAP + 4.0 * (1.0 - arrived)).width(TIP_WIDTH);
     let rect = response.rect;
     // In the rail, to the right; along a wide row, where the pointer is; elsewhere centred under (or over) it.
     let anchor = match ctx.input(|i| i.pointer.hover_pos()) {
@@ -1060,6 +1281,12 @@ fn show_tip(response: &egui::Response, text: &str) {
             ui.add(egui::Label::new(RichText::new(detail).font(small).color(t.dim)).wrap());
         }
     });
+    if shown.is_some() {
+        ctx.data_mut(|d| d.insert_temp(tip_key(), TipSeen { id: response.id, pass, since, at: now, slides }));
+        if arrived < 1.0 {
+            ctx.request_repaint();
+        }
+    }
     // The point, from whichever side the help ended up on, towards the widget.
     if let Some(shown) = shown {
         let b = shown.response.rect;

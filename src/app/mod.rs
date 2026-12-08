@@ -3,11 +3,13 @@
 
 mod approvals;
 mod composer;
+mod cursor;
 mod diff_view;
 mod icons;
 mod info;
 mod markdown;
 mod menu;
+mod motion;
 mod new_page;
 mod palette;
 #[cfg(test)]
@@ -251,6 +253,10 @@ impl eframe::App for PierApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        motion::refresh(ui.ctx());
+        if style::tick(ui.ctx(), &self.settings) {
+            self.background_set = false; // the theme's change has ended: the window's own background follows it
+        }
         if !self.background_set {
             self.background_set = true;
             // A see-through window gets no class brush: it would show as a solid band while resizing.
@@ -262,6 +268,8 @@ impl eframe::App for PierApp {
         self.draw(ui);
         // After the panels, so a click's answer leaves in the same frame.
         self.ws.flush();
+        // Last: the pointer the frame asked for, drawn as Pier's.
+        cursor::take(ui.ctx(), frame);
     }
 }
 
@@ -300,10 +308,16 @@ impl PierApp {
         if self.new_page.is_some() || self.ws.tabs.is_empty() {
             self.new_page(ui);
         } else if let Some(tab) = self.ws.active_tab() {
+            let conversation = ui.available_rect_before_wrap();
+            // Working, not waiting on you: the pointer says so over the conversation (everything still answers).
+            let working = tab.t.state() == pier::session::state::State::Running;
             queue_view::show(tab, ui);
             composer::show(tab, ui, self.settings.send_with_ctrl_enter);
             approvals::show(tab, ui);
             transcript_view::show(tab, ui, self.settings.fold_runs);
+            if working && ui.rect_contains_pointer(conversation) && ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Progress);
+            }
         }
         window::controls(ui);
     }

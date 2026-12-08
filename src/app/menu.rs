@@ -56,16 +56,24 @@ pub fn show<R>(ui: &mut egui::Ui, button: egui::Button<'_>, content: impl FnOnce
 /// The menu under a trigger Pier draws itself (`response` must sense clicks): as `show`.
 pub fn under<R>(ui: &egui::Ui, response: egui::Response, content: impl FnOnce(&mut egui::Ui) -> R) -> (egui::Response, Option<R>) {
     let least = response.rect.width() - 2.0 * f32::from(MARGIN);
+    let mut opened = 0.0;
     let inner =
         egui::Popup::menu(&response).gap(GAP).frame(frame(ui)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             // As wide as its widest row was on the last pass (the first is measured, not shown), never under the
             // button's width: left alone, the rows would take egui's default width for a floating area, 600 points.
             let key = width_key(ui);
             let pass = ui.ctx().cumulative_pass_nr();
+            let now = ui.input(|i| i.time);
             let width = ui.data_mut(|d| {
                 let w = d.get_temp_mut_or_default::<Width>(key);
-                w.used = if w.pass + 1 == pass { w.next } else { 0.0 };
+                let shown = w.pass + 1 == pass;
+                w.used = if shown { w.next } else { 0.0 };
+                if !shown {
+                    w.opened = now;
+                }
+                opened = w.opened;
                 w.next = 0.0;
+                w.rows = 0;
                 w.pass = pass;
                 w.used
             });
@@ -74,15 +82,41 @@ pub fn under<R>(ui: &egui::Ui, response: egui::Response, content: impl FnOnce(&m
             ui.spacing_mut().item_spacing.y = 1.0;
             content(ui)
         });
+    // It opens from its button: from a little smaller and 4 px up, over 140 ms (egui fades it in meanwhile).
+    if let Some(inner) = &inner {
+        let ctx = &response.ctx;
+        let k = super::motion::entrance(ctx, opened, 0.0, 0.14);
+        let rect = inner.response.rect;
+        let origin = egui::pos2(rect.center().x, rect.top()).to_vec2();
+        let s = 0.96 + 0.04 * k;
+        let transform = egui::emath::TSTransform::from_translation(origin + egui::vec2(0.0, -4.0 * (1.0 - k)))
+            * egui::emath::TSTransform::from_scaling(s)
+            * egui::emath::TSTransform::from_translation(-origin);
+        ctx.set_transform_layer(inner.response.layer_id, if k < 1.0 { transform } else { egui::emath::TSTransform::IDENTITY });
+    }
     (response, inner.map(|r| r.inner))
 }
 
-/// A menu's width: what its rows measured on the last pass, what they measure on this one.
+/// A menu's width: what its rows measured on the last pass, what they measure on this one; and when it opened, and
+/// how many rows came in so far this pass (each comes 15 ms after the one above).
 #[derive(Clone, Copy, Default)]
 struct Width {
     used: f32,
     next: f32,
     pass: u64,
+    opened: f64,
+    rows: u32,
+}
+
+/// How far the next row of the menu `ui` is in has come in: 0 to 1.
+fn row_entrance(ui: &egui::Ui) -> f32 {
+    let key = width_key(ui);
+    let (opened, row) = ui.data_mut(|d| {
+        let w = d.get_temp_mut_or_default::<Width>(key);
+        w.rows += 1;
+        (w.opened, w.rows - 1)
+    });
+    super::motion::entrance(ui.ctx(), opened, 0.03 + 0.015 * row.min(8) as f32, 0.12)
 }
 
 /// Where the menu `ui` is in keeps its width.
@@ -188,18 +222,24 @@ impl<'a> Item<'a> {
         let desired = egui::vec2(PAD + check + lead + text_width + right + PAD, height);
         want_width(ui, desired.x);
         let (rect, response) = ui.allocate_at_least(desired, egui::Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         let label = self.text.to_owned();
         let chosen = self.chosen;
         response.widget_info(|| match chosen {
             Some(on) => egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &label),
             None => egui::WidgetInfo::labeled(egui::Role::MenuItem, true, &label),
         });
+        let arrived = row_entrance(ui);
         if !ui.is_rect_visible(rect) {
             return response;
         }
+        let lit = style::hover_fade(ui, &response, response.hovered() || self.lit || response.has_focus());
+        // The rows come in one after the other as the menu opens.
+        let before = ui.opacity();
+        ui.multiply_opacity(arrived);
         let painter = ui.painter();
-        if response.hovered() || self.lit || response.has_focus() {
-            painter.rect_filled(rect, row_radius(ui), mix(t.card, t.accent, 0.18));
+        if lit > 0.0 {
+            painter.rect_filled(rect, row_radius(ui), mix(t.card, t.accent, 0.18).gamma_multiply(lit));
         }
         let mut x = rect.left() + PAD;
         // The first line's middle: the text, the check, the mark sit on it; the detail goes under.
@@ -231,6 +271,7 @@ impl<'a> Item<'a> {
         if let Some(n) = note {
             painter.galley(egui::pos2(end - n.size().x, line - n.size().y / 2.0), n, t.dim);
         }
+        ui.set_opacity(before);
         response
     }
 }

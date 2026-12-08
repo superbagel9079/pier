@@ -172,15 +172,17 @@ fn tab_item(
     let galley = style::faded(ui, title, font, color, max_title);
     let width = TAB_PAD + 14.0 + 8.0 + galley.size().x.min(max_title) + if closable { 26.0 } else { 12.0 };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TAB_H), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, title));
     let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(18.0, 18.0));
     let close = closable.then(|| ui.interact(close_rect, ui.make_persistent_id(("tab_close", id)), egui::Sense::click()));
     if ui.is_rect_visible(rect) {
         let r = style::radius(ui);
+        let lit = style::hover_fade(ui, &response, response.hovered());
         if active {
             ui.painter().rect_filled(rect, r, t.tint(t.accent, 0.12));
-        } else if response.hovered() {
-            ui.painter().rect_filled(rect, r, t.tint(t.fg, 0.05));
+        } else if lit > 0.0 {
+            ui.painter().rect_filled(rect, r, t.tint(t.fg, 0.05).gamma_multiply(lit));
         }
         style::paint_icon(
             ui,

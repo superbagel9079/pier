@@ -109,6 +109,8 @@ fn shoot_on(name: &str, size: egui::Vec2, dark: bool, first: impl Fn(&egui::Cont
 
 /// Pier in an off-screen window, its first frames drawn.
 fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a, setup: impl FnOnce(&mut PierApp)) -> Harness<'a> {
+    // Each shot as its animations end.
+    super::motion::still();
     let recent = std::env::temp_dir().join("pier-preview-recent.json");
     // Not PierApp::new: that also prunes the real checkpoints.
     let mut app = PierApp {

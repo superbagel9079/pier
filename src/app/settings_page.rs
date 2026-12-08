@@ -147,7 +147,7 @@ impl PierApp {
             }
             self.settings_error = settings::save(&settings::path(), &self.settings).err();
             self.settings.publish();
-            style::apply_settings(ui.ctx(), &self.settings);
+            style::change_settings(ui.ctx(), &before, &self.settings);
             self.background_set = false; // the window's own background follows the theme
         }
     }

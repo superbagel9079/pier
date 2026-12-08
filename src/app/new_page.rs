@@ -26,10 +26,11 @@ fn folder_button(ui: &mut egui::Ui, name: &str, chosen: bool) -> egui::Response 
     let lead = if chosen { MARK + 8.0 } else { 0.0 };
     let size = egui::vec2(PAD + lead + galley.size().x + 8.0 + 14.0 + PAD, 32.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     if ui.is_rect_visible(rect) {
         let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-        let lit = if response.hovered() || open { 0.18 } else { 0.10 };
+        let lit = 0.10 + 0.08 * style::hover_fade(ui, &response, response.hovered() || open);
         ui.painter().rect_filled(rect, style::radius(ui), t.tint(t.accent, lit));
         let mut x = rect.left() + PAD;
         if chosen {
@@ -41,7 +42,7 @@ fn folder_button(ui: &mut egui::Ui, name: &str, chosen: bool) -> egui::Response 
         let text_w = galley.size().x;
         ui.painter().galley(egui::pos2(x, text_y), galley, t.fg);
         let chevron = egui::Rect::from_center_size(egui::pos2(x + text_w + 8.0 + 7.0, rect.center().y), egui::vec2(14.0, 14.0));
-        style::paint_icon(ui, icons::CHEVRON_DOWN, chevron, 14.0, t.dim);
+        style::turned_chevron(ui, response.id, 14.0).tint(t.dim).paint_at(ui, chevron);
     }
     response
 }
@@ -60,8 +61,9 @@ fn home_relative(folder: &std::path::Path) -> String {
 fn action_row(ui: &mut egui::Ui, icon: icons::Icon, title: &str, note: &str) -> egui::Response {
     let t = style::theme(ui);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        let fill = if response.hovered() { t.tint(t.fg, 0.07) } else { t.card };
+        let fill = style::mix(t.card, t.tint(t.fg, 0.07), style::hover_fade(ui, &response, response.hovered()));
         ui.painter().rect(rect, style::radius(ui), fill, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
         let icon_rect = egui::Rect::from_min_size(rect.left_top() + egui::vec2(14.0, 0.0), egui::vec2(16.0, rect.height()));
         style::paint_icon(ui, icon, icon_rect, 16.0, t.dim);

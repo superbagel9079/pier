@@ -55,16 +55,18 @@ fn row(
 ) -> (egui::Response, bool) {
     let t = style::theme(ui);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, title));
     let hovered = ui.rect_contains_pointer(rect);
+    let lit = style::hover_fade(ui, &response, hovered);
     let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(22.0, 22.0));
     let close = (closable && hovered).then(|| ui.interact(close_rect, ui.make_persistent_id(("close", id)), egui::Sense::click()));
     if ui.is_rect_visible(rect) {
         let r = style::radius(ui);
         if selected {
             ui.painter().rect_filled(rect, r, t.tint(t.accent, 0.10));
-        } else if hovered {
-            ui.painter().rect_filled(rect, r, t.tint(t.fg, 0.05));
+        } else if lit > 0.0 {
+            ui.painter().rect_filled(rect, r, t.tint(t.fg, 0.05).gamma_multiply(lit));
         }
         let font = egui::TextStyle::Body.resolve(ui.style());
         let small = egui::TextStyle::Small.resolve(ui.style());
