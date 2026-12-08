@@ -268,6 +268,44 @@ fn preview() {
     open.get_by_label("1 min").click();
     open.run_steps(3);
     save(&mut open, "dropdown-open");
+    // Pier's menus open: options that say what they do (Material), the permission mode with its help and action.
+    let mut material = harness(egui::vec2(1200.0, 1900.0), true, page("appearance"), |app| app.settings_open = true);
+    material.get_by_label("Solid").click();
+    material.run_steps(3);
+    save(&mut material, "menu-material");
+    let mut mode = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(true));
+    mode.get_all_by_label("Supervised").last().expect("the mode picker").click();
+    mode.run_steps(3);
+    save(&mut mode, "menu-mode");
+    // The folder picker: marks, paths, the action with its keys; past eight folders, a filter, here with "pi" typed.
+    for (name, count, typed) in [("menu-folder", 3, ""), ("menu-folder-filter", 11, "pi")] {
+        let mut folders = harness(
+            egui::vec2(1200.0, 820.0),
+            true,
+            |_| {},
+            move |app| {
+                let names = ["blog", "pier", "pi-mono", "dotfiles", "notes", "api", "pi-skills", "site", "infra", "scripts", "website"];
+                app.ws.recent = names.iter().take(count).map(|n| std::path::PathBuf::from(format!("C:/work/{n}"))).collect();
+            },
+        );
+        // The picker under the page's title (the sidebar and the page's list have a "blog" too).
+        let at = egui::pos2(350.0, 273.0);
+        folders.hover_at(at);
+        for pressed in [true, false] {
+            folders.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        folders.run_steps(3);
+        if !typed.is_empty() {
+            folders.event(egui::Event::Text(typed.to_owned()));
+            folders.run_steps(3);
+        }
+        save(&mut folders, name);
+    }
     // Hover help: beside a rail icon with its keys, under a button with its key, at the pointer along a row.
     for (name, at) in [("tip-rail", egui::pos2(30.0, 28.0)), ("tip-allow", egui::pos2(370.0, 610.0)), ("tip-row", egui::pos2(150.0, 66.0))]
     {

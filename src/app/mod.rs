@@ -7,6 +7,7 @@ mod diff_view;
 mod icons;
 mod info;
 mod markdown;
+mod menu;
 mod new_page;
 mod palette;
 #[cfg(test)]

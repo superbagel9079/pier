@@ -2,7 +2,7 @@
 //! folder, a preset) and the recent folders. Also the screen with no conversation open.
 
 use super::style::Tip;
-use super::{PierApp, folder_name, icons, pick_folder, style, waker};
+use super::{PierApp, folder_name, icons, menu, pick_folder, style, waker};
 use eframe::egui::{self, RichText};
 use pier::workspace::Launch;
 use std::path::PathBuf;
@@ -14,6 +14,16 @@ pub struct NewPage {
 }
 
 const WIDTH: f32 = 560.0;
+
+/// A folder's path with the user's home as `~`: short enough for a menu's note.
+fn home_relative(folder: &std::path::Path) -> String {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    match home.as_deref().and_then(|h| folder.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => folder.display().to_string(),
+    }
+}
 
 /// A row of the page: an icon, its title, a dim note at the right, on a card.
 fn action_row(ui: &mut egui::Ui, icon: icons::Icon, title: &str, note: &str) -> egui::Response {
@@ -66,29 +76,65 @@ impl PierApp {
                             if page.folder.is_some() {
                                 style::mark(ui, &current);
                             }
+                            // Ctrl+O: the menu's last row, from anywhere on the page.
+                            let other = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
+                            if other && let Some(f) = pick_folder() {
+                                page.folder = Some(f);
+                            }
                             ui.scope(|ui| {
                                 style::quiet(ui);
                                 ui.visuals_mut().widgets.inactive.fg_stroke.color = t.fg;
-                                ui.menu_button(style::picked(current.clone(), ui), |ui| {
-                                    for folder in &folders {
-                                        if ui
-                                            .selectable_label(page.folder.as_ref() == Some(folder), folder_name(folder))
-                                            .tip(folder.display().to_string())
-                                            .clicked()
-                                        {
-                                            page.folder = Some(folder.clone());
-                                            ui.close();
-                                        }
+                                let filter_id = egui::Id::NULL.with("new_page_folder_filter");
+                                let (response, _) = menu::show(ui, egui::Button::new(style::picked(current.clone(), ui)), |ui| {
+                                    let names: Vec<(String, String)> = folders.iter().map(|f| (folder_name(f), home_relative(f))).collect();
+                                    let mut filter =
+                                        (folders.len() > menu::FILTER_OVER).then(|| menu::Filter::show(ui, filter_id, "Filter folders"));
+                                    let matching: Vec<_> = names
+                                        .iter()
+                                        .zip(&folders)
+                                        .filter_map(|((name, path), folder)| match &filter {
+                                            Some(f) => f.find(name).map(|found| (name, path, folder, found)),
+                                            None => Some((name, path, folder, None)),
+                                        })
+                                        .collect();
+                                    let (lit, entered) = filter.as_mut().map_or((usize::MAX, None), |f| f.rows(ui, matching.len()));
+                                    let mut pick = entered.map(|n| matching[n].2.clone());
+                                    if !folders.is_empty() {
+                                        menu::heading(ui, "Recent");
                                     }
-                                    if ui.button("Other folder…").clicked() {
+                                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                        for (n, (name, path, folder, found)) in matching.iter().enumerate() {
+                                            let item = menu::Item::new(name)
+                                                .chosen(page.folder.as_ref() == Some(*folder))
+                                                .mark(name)
+                                                .note(path)
+                                                .lit(n == lit)
+                                                .found(found.clone());
+                                            if item.show(ui).clicked() {
+                                                pick = Some((*folder).clone());
+                                            }
+                                        }
+                                    });
+                                    if pick.is_some() {
+                                        page.folder = pick;
+                                        ui.close();
+                                    }
+                                    if !folders.is_empty() {
+                                        menu::separator(ui);
+                                    }
+                                    let other =
+                                        menu::Item::new("Other folder…").chosen(false).icon(icons::FOLDER_PLUS).keys(&["Ctrl", "O"]);
+                                    if other.show(ui).clicked() {
                                         if let Some(f) = pick_folder() {
                                             page.folder = Some(f);
                                         }
                                         ui.close();
                                     }
-                                })
-                                .response
-                                .tip(
+                                    if filter.is_some() {
+                                        menu::Filter::footer(ui);
+                                    }
+                                });
+                                response.tip(
                                     page.folder
                                         .as_ref()
                                         .map_or_else(|| "Pi will work in this folder.".to_owned(), |f| f.display().to_string()),
@@ -107,7 +153,8 @@ impl PierApp {
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY);
                             let r = ui.add(edit);
-                            if !r.has_focus() && page.text.is_empty() {
+                            // Not while a menu is open: its filter field has the keys.
+                            if !r.has_focus() && page.text.is_empty() && !ui.ctx().any_popup_open() {
                                 r.request_focus();
                             }
                             ui.add_space(6.0);

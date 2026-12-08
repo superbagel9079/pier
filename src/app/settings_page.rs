@@ -515,7 +515,14 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
                     (Material::MicaAlt, "Mica Alt"),
                     (Material::Acrylic, "Acrylic"),
                 ];
-                style::dropdown(ui, material, &options);
+                let details = [
+                    "The theme's colour, nothing behind.",
+                    "The desktop shows through.",
+                    "Tinted by the wallpaper, quiet.",
+                    "Mica, more of the wallpaper's colour.",
+                    "The windows behind, blurred.",
+                ];
+                style::dropdown_described(ui, material, &options, &details);
             }),
         ),
     ]);

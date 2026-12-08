@@ -2,9 +2,8 @@
 //! model, thinking).
 
 use super::style::Tip;
-use super::{PierApp, icons, style};
-use eframe::egui::containers::menu::{MenuButton, MenuConfig};
-use eframe::egui::{self, Color32, PopupCloseBehavior, RichText};
+use super::{PierApp, icons, menu, style};
+use eframe::egui::{self, Color32, RichText};
 use pier::session::state::State;
 use pier::session::transcript::MODES;
 use pier::workspace::Tab;
@@ -208,21 +207,22 @@ pub(super) fn context_color(percent: Option<f64>, v: &egui::Visuals) -> Color32 
 pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
     let color = if current == MODES[0].1 { ui.visuals().weak_text_color() } else { ui.visuals().warn_fg_color };
     let mut pick = None;
-    ui.menu_button(style::picked(RichText::new(current).color(color), ui), |ui| {
+    let button = egui::Button::new(style::picked(RichText::new(current).color(color), ui));
+    let (response, _) = menu::show(ui, button, |ui| {
         let help = [
             "Every tool that writes or runs waits for your approval.",
-            "write and edit inside the folder pass without asking; outside it, and commands, still ask.",
-            "Read-only: everything that writes or runs is refused without asking.",
+            "Writes inside the folder pass; outside it, and commands, ask.",
+            "Read-only: whatever writes or runs is refused.",
         ];
         for ((key, label), help) in MODES.iter().zip(help) {
-            if ui.selectable_label(*label == current, *label).tip(help).clicked() {
+            if menu::Item::new(label).chosen(*label == current).detail(help).show(ui).clicked() {
                 pick = Some(*key);
                 ui.close();
             }
         }
-        ui.weak("Back to Supervised in every new tab and after a fork.");
-        ui.separator();
-        let edit = ui.button("Edit allowed commands…").tip(
+        menu::note(ui, "Back to Supervised in every new tab and after a fork.");
+        menu::separator(ui);
+        let edit = menu::Item::new("Edit allowed commands…").icon(icons::PENCIL).show(ui).tip(
             "Commands that run without asking (except in Plan): a single command starting with an entry, inside the folder, nothing risky.",
         );
         if edit.clicked() {
@@ -233,9 +233,8 @@ pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
             }
             ui.close();
         }
-    })
-    .response
-    .tip("Permission mode of this tab");
+    });
+    response.tip("Permission mode of this tab");
     if let Some(key) = pick {
         tab.set_mode(key);
     }
@@ -265,39 +264,47 @@ fn usage(tab: &Tab, ui: &mut egui::Ui) {
 /// Current model; the menu lists Pi's models (asked when it opens) with a search box, since providers can have hundreds.
 pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     let current = tab.t.model().map(|m| m.name.clone().unwrap_or_else(|| m.id.clone())).unwrap_or_else(|| "?".into());
-    // Default menus close on any click inside, which would make the search box unusable.
-    let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-    // The search text is pure UI state: kept in egui's memory, not in the tab.
+    // The filter's text is pure UI state: kept in egui's memory, not in the tab.
     let filter_id = ui.make_persistent_id(("model_filter", tab.id));
-    let (response, inner) = MenuButton::new(style::picked(current, ui)).config(config).ui(ui, |ui| {
-        let mut text: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
-        let search = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Search models"));
-        if text.is_empty() && !search.has_focus() {
-            search.request_focus(); // type right away after opening
-        }
-        let filter = text.to_lowercase();
-        ui.data_mut(|d| d.insert_temp(filter_id, text));
-        let mut pick = None;
+    let (response, picked) = menu::show(ui, egui::Button::new(style::picked(current, ui)), |ui| {
+        ui.set_min_width(320.0);
+        let mut filter = menu::Filter::show(ui, filter_id, "Search models");
+        let current = tab.t.model().map(|m| m.key());
+        let matching: Vec<_> = tab
+            .t
+            .models()
+            .iter()
+            .filter_map(|m| {
+                let key = m.key();
+                filter.find(&key).map(|found| (m, key, found))
+            })
+            .take(MODEL_LIST_MAX)
+            .collect();
+        let (lit, entered) = filter.rows(ui, matching.len());
+        let mut pick = entered.map(|n| matching[n].0.clone());
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             if tab.t.models().is_empty() {
-                ui.weak("Loading the list…");
+                menu::note(ui, "Loading the list…");
+            } else if matching.is_empty() {
+                menu::note(ui, "No model matches.");
             }
-            let current = tab.t.model().map(|m| m.key());
-            let matching = tab.t.models().iter().zip(tab.t.model_keys()).filter(|(_, k)| k.contains(&filter));
-            for (m, _) in matching.take(MODEL_LIST_MAX) {
-                let key = m.key();
-                if ui.selectable_label(current.as_deref() == Some(&key), key).clicked() {
-                    pick = Some(m.clone());
-                    ui.close();
+            for (n, (m, key, found)) in matching.iter().enumerate() {
+                let item = menu::Item::new(key).chosen(current.as_deref() == Some(key.as_str())).lit(n == lit).found(found.clone());
+                if item.show(ui).clicked() {
+                    pick = Some((*m).clone());
                 }
             }
         });
+        menu::Filter::footer(ui);
+        if pick.is_some() {
+            ui.close();
+        }
         pick
     });
     if response.clicked() {
         tab.refresh_models();
     }
-    if let Some(Some(m)) = inner.map(|r| r.inner) {
+    if let Some(Some(m)) = picked {
         tab.set_model(&m);
     }
 }
@@ -309,9 +316,9 @@ pub(super) fn thinking_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     }
     let current = tab.t.thinking().map(str::to_owned).unwrap_or_else(|| "?".into());
     let mut pick = None;
-    ui.menu_button(style::picked(format!("thinking: {current}"), ui), |ui| {
+    menu::show(ui, egui::Button::new(style::picked(format!("thinking: {current}"), ui)), |ui| {
         for level in tab.t.thinking_levels() {
-            if ui.selectable_label(*level == current, level).clicked() {
+            if menu::Item::new(level).chosen(*level == current).show(ui).clicked() {
                 pick = Some(level.clone());
                 ui.close();
             }

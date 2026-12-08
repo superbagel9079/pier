@@ -335,7 +335,7 @@ impl Theme {
 }
 
 /// `b` laid over `a` at `amount`.
-fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
+pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
     let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * amount).round() as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
@@ -357,7 +357,8 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     v.window_fill = t.card;
     v.window_stroke = Stroke::new(1.0, t.line);
     v.window_corner_radius = corner;
-    v.menu_corner_radius = corner;
+    // Menus float over the page: a little rounder than the rest (app/menu.rs draws Pier's own the same way).
+    v.menu_corner_radius = CornerRadius::same(radius.saturating_add(4).min(10));
     v.window_shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 40 }) };
     v.popup_shadow = Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 100 } else { 30 }) };
     v.faint_bg_color = t.card;
@@ -705,14 +706,19 @@ pub fn badge(ui: &egui::Ui, rect: egui::Rect, count: usize) {
 
 /// A project's mark: a small colored square with its first letter, the color picked from its name.
 pub fn mark(ui: &mut egui::Ui, name: &str) -> egui::Response {
-    const COLORS: [(u8, u8, u8); 6] = [(124, 92, 255), (64, 140, 230), (40, 160, 120), (220, 130, 50), (210, 80, 120), (120, 120, 140)];
     let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    paint_project_mark(ui.painter(), rect, name, radius(ui).min(3));
+    response
+}
+
+/// A project's mark painted in `rect` (16 px), with corners of `corner`.
+pub fn paint_project_mark(painter: &egui::Painter, rect: egui::Rect, name: &str, corner: u8) {
+    const COLORS: [(u8, u8, u8); 6] = [(124, 92, 255), (64, 140, 230), (40, 160, 120), (220, 130, 50), (210, 80, 120), (120, 120, 140)];
     let hash = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
     let (r, g, b) = COLORS[hash % COLORS.len()];
-    ui.painter().rect_filled(rect, radius(ui).min(3), Color32::from_rgb(r, g, b));
+    painter.rect_filled(rect, corner, Color32::from_rgb(r, g, b));
     let letter = name.trim_start_matches(['~', '/', '\\', '.']).chars().next().unwrap_or('?').to_uppercase().to_string();
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::new(10.0, bold()), Color32::WHITE);
-    response
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::new(10.0, bold()), Color32::WHITE);
 }
 
 /// Quiet controls for a row of small pickers (the composer's model, thinking, mode): text only until hovered.
@@ -728,29 +734,25 @@ pub fn picked(text: impl Into<egui::WidgetText>, ui: &egui::Ui) -> (egui::Widget
     (text.into(), image(icons::CARET_DOWN, 10.0).tint(theme(ui).dim))
 }
 
-/// A dropdown (L1): a tinted box with the current choice and a chevron, its menu marks the current one (M2).
+/// A dropdown (L1): a tinted box with the current choice and a chevron; its menu (`menu::choose`) checks the current
+/// one, and has a filter when the list is long.
 pub fn dropdown<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> egui::Response {
+    dropdown_described(ui, value, options, &[])
+}
+
+/// A dropdown whose options each say what they do, in a line under them (same order as `options`).
+pub fn dropdown_described<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    details: &[&str],
+) -> egui::Response {
     let current = options.iter().find(|(v, _)| v == value).map_or("", |(_, l)| *l);
     let t = theme(ui);
     let button = egui::Button::new((current, egui::Atom::grow(), image(icons::CHEVRON_DOWN, 14.0).tint(t.dim)))
         .min_size(egui::vec2(184.0, 32.0))
         .fill(t.tint(t.accent, 0.10));
-    let mut pick = None;
-    let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
-        // As wide as the button: the menu's available width is the screen's.
-        let width = 184.0 - 8.0;
-        ui.set_width(width);
-        for (v, label) in options {
-            if ui.add(egui::Button::selectable(v == value, *label).min_size(egui::vec2(width, 28.0))).clicked() {
-                pick = Some(*v);
-                ui.close();
-            }
-        }
-    });
-    if let Some(v) = pick {
-        *value = v;
-    }
-    response
+    super::menu::choose(ui, button, value, options, details)
 }
 
 /// A slider as pier-interface's: a thin line, the part up to the value lit, a round knob; arrows move it by one.
