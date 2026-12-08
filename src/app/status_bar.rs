@@ -95,7 +95,11 @@ impl PierApp {
     /// The open conversations as tabs; + opens the New conversation page.
     fn tab_strip(&mut self, ui: &mut egui::Ui, new_page: bool) {
         let (mut select, mut close, mut cancel, mut add, mut rename) = (None, None, false, false, None);
-        let strip = egui::Panel::top("tabs").exact_size(36.0).frame(style::clear(egui::Margin::symmetric(12, 0))).show(ui, |ui| {
+        // The hairline under the strip takes its last pixel: a bottom margin of one keeps the tabs centred between the
+        // two lines, TAB_GAP above and below.
+        let height = TAB_H + 2.0 * TAB_GAP + 1.0;
+        let margin = egui::Margin { left: 12, right: 12, top: 0, bottom: 1 };
+        let strip = egui::Panel::top("tabs").exact_size(height).frame(style::clear(margin)).show(ui, |ui| {
             // The tabs share the strip, so + stays in sight: 180 px of title at most, 60 at least.
             let count = self.ws.tabs.len() + usize::from(new_page);
             let max_title = ((ui.available_width() - 40.0) / count.max(1) as f32 - 64.0).clamp(60.0, 180.0);
@@ -148,6 +152,9 @@ impl PierApp {
 
 /// From a tab's edge to its icon.
 const TAB_PAD: f32 = 10.0;
+/// A tab's height, and the room above and below it in the strip.
+const TAB_H: f32 = 30.0;
+const TAB_GAP: f32 = 6.0;
 
 /// A tab: its icon, its title (fading out past 180 px) and x when it can close; the active one tinted.
 fn tab_item(
@@ -164,7 +171,7 @@ fn tab_item(
     let color = if active { t.fg } else { t.dim };
     let galley = style::faded(ui, title, font, color, max_title);
     let width = TAB_PAD + 14.0 + 8.0 + galley.size().x.min(max_title) + if closable { 26.0 } else { 12.0 };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TAB_H), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, title));
     let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(18.0, 18.0));
     let close = closable.then(|| ui.interact(close_rect, ui.make_persistent_id(("tab_close", id)), egui::Sense::click()));
@@ -178,7 +185,7 @@ fn tab_item(
         style::paint_icon(
             ui,
             icon,
-            egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, 28.0)),
+            egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, TAB_H)),
             14.0,
             color,
         );

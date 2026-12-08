@@ -836,12 +836,15 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
         for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
             state.corner_radius = CornerRadius::same(inner);
         }
-        ui.add_space(INSET);
+        // With the spacing that follows it, INSET from the edge to the first option (and from the last).
+        let edge = INSET - ui.spacing().item_spacing.x;
+        ui.add_space(edge);
         let mut order: Vec<_> = options.iter().collect();
         // A right-to-left row (a setting's control) lays out the last first.
         if ui.layout().prefer_right_to_left() {
             order.reverse();
         }
+        let mut span = egui::Rect::NOTHING;
         for &&(v, label) in &order {
             let on = *value == v;
             let text = RichText::new(label).color(if on { t.fg } else { t.dim });
@@ -849,13 +852,16 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
             let fill = if on { t.primary } else { Color32::TRANSPARENT };
             let r = ui.add(egui::Button::new(text).fill(fill).min_size(egui::vec2(0.0, 26.0)));
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+            span = span.union(r.rect);
             if r.clicked() {
                 *value = v;
             }
         }
-        ui.add_space(INSET);
+        ui.add_space(edge);
+        span
     });
-    let rect = row.response.rect.expand2(egui::vec2(0.0, INSET));
+    // The tint from the options themselves, INSET out on every side: the same room above, below and at the ends.
+    let rect = row.inner.expand(INSET);
     ui.painter().set(behind, egui::Shape::rect_filled(rect, outer, t.tint(t.accent, 0.08)));
     row.response
 }

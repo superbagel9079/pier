@@ -50,6 +50,11 @@ pub fn inner_radius(outer: u8, inset: u8) -> u8 {
 /// `ui.close()` once something is picked; a click outside closes it too.
 pub fn show<R>(ui: &mut egui::Ui, button: egui::Button<'_>, content: impl FnOnce(&mut egui::Ui) -> R) -> (egui::Response, Option<R>) {
     let response = ui.add(button);
+    under(ui, response, content)
+}
+
+/// The menu under a trigger Pier draws itself (`response` must sense clicks): as `show`.
+pub fn under<R>(ui: &egui::Ui, response: egui::Response, content: impl FnOnce(&mut egui::Ui) -> R) -> (egui::Response, Option<R>) {
     let least = response.rect.width() - 2.0 * f32::from(MARGIN);
     let inner =
         egui::Popup::menu(&response).gap(GAP).frame(frame(ui)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {

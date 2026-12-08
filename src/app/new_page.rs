@@ -15,6 +15,37 @@ pub struct NewPage {
 
 const WIDTH: f32 = 560.0;
 
+/// The folder picker's button: tinted as the settings' dropdowns are, a project's mark (once one is chosen), its name
+/// and a chevron; lit more under the pointer and while its menu is open.
+fn folder_button(ui: &mut egui::Ui, name: &str, chosen: bool) -> egui::Response {
+    const PAD: f32 = 10.0;
+    const MARK: f32 = 16.0;
+    let t = style::theme(ui);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), font, t.fg);
+    let lead = if chosen { MARK + 8.0 } else { 0.0 };
+    let size = egui::vec2(PAD + lead + galley.size().x + 8.0 + 14.0 + PAD, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    if ui.is_rect_visible(rect) {
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        let lit = if response.hovered() || open { 0.18 } else { 0.10 };
+        ui.painter().rect_filled(rect, style::radius(ui), t.tint(t.accent, lit));
+        let mut x = rect.left() + PAD;
+        if chosen {
+            let spot = egui::Rect::from_min_size(egui::pos2(x, rect.center().y - MARK / 2.0), egui::vec2(MARK, MARK));
+            style::paint_project_mark(ui.painter(), spot, name, style::radius(ui).min(3));
+            x += lead;
+        }
+        let text_y = rect.center().y - galley.size().y / 2.0;
+        let text_w = galley.size().x;
+        ui.painter().galley(egui::pos2(x, text_y), galley, t.fg);
+        let chevron = egui::Rect::from_center_size(egui::pos2(x + text_w + 8.0 + 7.0, rect.center().y), egui::vec2(14.0, 14.0));
+        style::paint_icon(ui, icons::CHEVRON_DOWN, chevron, 14.0, t.dim);
+    }
+    response
+}
+
 /// A folder's path with the user's home as `~`: short enough for a menu's note.
 fn home_relative(folder: &std::path::Path) -> String {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
@@ -69,23 +100,18 @@ impl PierApp {
                         ui.label(RichText::new("New conversation").heading());
                         ui.add_space(10.0);
 
-                        // The folder: its mark, its name and a chevron; the menu offers the others.
+                        // The folder: a tinted button with its mark, its name and a chevron; the menu offers the others.
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
                             let current = page.folder.as_deref().map_or_else(|| "Choose a folder".to_owned(), folder_name);
-                            if page.folder.is_some() {
-                                style::mark(ui, &current);
-                            }
                             // Ctrl+O: the menu's last row, from anywhere on the page.
                             let other = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
                             if other && let Some(f) = pick_folder() {
                                 page.folder = Some(f);
                             }
                             ui.scope(|ui| {
-                                style::quiet(ui);
-                                ui.visuals_mut().widgets.inactive.fg_stroke.color = t.fg;
                                 let filter_id = egui::Id::NULL.with("new_page_folder_filter");
-                                let (response, _) = menu::show(ui, egui::Button::new(style::picked(current.clone(), ui)), |ui| {
+                                let trigger = folder_button(ui, &current, page.folder.is_some());
+                                let (response, _) = menu::under(ui, trigger, |ui| {
                                     let names: Vec<(String, String)> = folders.iter().map(|f| (folder_name(f), home_relative(f))).collect();
                                     let mut filter =
                                         (folders.len() > menu::FILTER_OVER).then(|| menu::Filter::show(ui, filter_id, "Filter folders"));
