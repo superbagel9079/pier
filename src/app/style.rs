@@ -498,12 +498,19 @@ pub fn backdrop(ui: &egui::Ui) -> egui::layers::ShapeIdx {
 
 /// The window's backdrop: the background colour, and the gradient (pier-interface's) over `lit`, the whole window or
 /// only the conversation when it does not go around; the grain over it.
-pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings, lit: egui::Rect) {
+/// `see_through`: the window was made see-through when it opened, so the material shows under what is not opaque.
+pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings, lit: egui::Rect, see_through: bool) {
     let t = theme(ui);
     let window = ui.ctx().content_rect();
-    let mut shapes = vec![egui::Shape::rect_filled(window, 0, t.bg), gradient_mesh(&t, s, lit, 48, 0.0).into()];
+    // Over a material, the background and its gradient keep the Opacity setting's share; the cards stay opaque.
+    let keep = if see_through && s.material.see_through() { f32::from(s.opacity.clamp(20, 100)) / 100.0 } else { 1.0 };
+    let mut gradient = gradient_mesh(&t, s, lit, 48, 0.0);
+    for v in &mut gradient.vertices {
+        v.color = v.color.gamma_multiply(keep);
+    }
+    let mut shapes = vec![egui::Shape::rect_filled(window, 0, t.bg.gamma_multiply(keep)), gradient.into()];
     if s.grain {
-        shapes.push(grain(ui.ctx(), lit));
+        shapes.push(grain(ui.ctx(), lit, s.grain_strength, s.grain_size.scale()));
     }
     ui.ctx().layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
 }
@@ -571,10 +578,11 @@ pub fn gradient_mesh(t: &Theme, s: &Settings, rect: egui::Rect, n: usize, least:
     mesh
 }
 
-/// A fine noise over `rect`, as on paper: a small tile of light and dark specks, repeated.
-fn grain(ctx: &egui::Context, rect: egui::Rect) -> egui::Shape {
+/// A noise over `rect`, as on paper: a small tile of light and dark specks, repeated. `strength` in percent, `scale`
+/// the points each speck covers.
+fn grain(ctx: &egui::Context, rect: egui::Rect, strength: u8, scale: f32) -> egui::Shape {
     const SIZE: usize = 128;
-    let id = egui::Id::NULL.with("grain");
+    let id = egui::Id::NULL.with("grain_v2");
     let texture = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
         let mut seed = 0x2545_F491_u32;
         let pixels = (0..SIZE * SIZE)
@@ -582,7 +590,8 @@ fn grain(ctx: &egui::Context, rect: egui::Rect) -> egui::Shape {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
-                let alpha = (seed >> 24) as u8 / 18;
+                // Up to 42 of 255 at full strength; the old fixed grain was about a third of that.
+                let alpha = (seed >> 24) as u8 / 6;
                 if seed & 1 == 0 { Color32::from_black_alpha(alpha) } else { Color32::from_white_alpha(alpha) }
             })
             .collect();
@@ -592,8 +601,8 @@ fn grain(ctx: &egui::Context, rect: egui::Rect) -> egui::Shape {
         texture
     });
     let mut mesh = egui::Mesh::with_texture(texture.id());
-    let uv = egui::Rect::from_min_size(egui::Pos2::ZERO, rect.size() / SIZE as f32);
-    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    let uv = egui::Rect::from_min_size(egui::Pos2::ZERO, rect.size() / (SIZE as f32 * scale.max(1.0)));
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE.gamma_multiply(f32::from(strength.min(100)) / 100.0));
     mesh.into()
 }
 
@@ -982,7 +991,8 @@ fn show_tip(response: &egui::Response, text: &str) {
     let t = Theme::of(dark);
     // The theme's card lit with its accent, as what is chosen is: every theme shows in it, the neutral ones too.
     let fill = mix(if dark { mix(t.card, t.fg, 0.05) } else { t.card }, t.accent, if dark { 0.14 } else { 0.08 });
-    let edge = Stroke::new(1.0, mix(fill, t.accent, if dark { 0.35 } else { 0.30 }));
+    // A neutral edge: the colour is in the fill only.
+    let edge = Stroke::new(1.0, if dark { mix(fill, t.fg, 0.07) } else { t.line });
     let frame = egui::Frame::new().fill(fill).stroke(edge).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).shadow(Shadow {
         offset: [0, 6],
         blur: 20,

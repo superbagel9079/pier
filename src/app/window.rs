@@ -122,10 +122,12 @@ impl Glyph {
     }
 }
 
-/// On the first frame: the window's rounded corners and shadow (it has no frame of its own), and dark or light
-/// for what Windows still draws of it.
+/// On the first frame, and again when the look changes: the window's rounded corners and shadow (it has no frame of
+/// its own), dark or light for what Windows still draws of it, and the material behind it. `material` is `None` for a
+/// window that was not made see-through: Windows' backdrop would not show through it.
 #[cfg(windows)]
-pub fn frame(frame: &eframe::Frame, dark: bool) {
+pub fn frame(frame: &eframe::Frame, dark: bool, material: Option<pier::settings::Material>) {
+    use pier::settings::Material;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -140,14 +142,30 @@ pub fn frame(frame: &eframe::Frame, dark: bool) {
     };
     set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
     set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
-    // A frame of one pixel gives the window its shadow back.
-    let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
+    // DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2 and later; ignored before): 1 none, 2 Mica, 3 Acrylic, 4 Mica Alt.
+    const SYSTEMBACKDROP_TYPE: i32 = 38;
+    if let Some(material) = material {
+        let backdrop = match material {
+            Material::Solid | Material::Clear => 1,
+            Material::Mica => 2,
+            Material::Acrylic => 3,
+            Material::MicaAlt => 4,
+        };
+        set(SYSTEMBACKDROP_TYPE, backdrop);
+    }
+    // A see-through window gets Windows' frame across all of it, where the backdrop is drawn; otherwise a frame of one
+    // pixel gives the window its shadow back.
+    let margins = if material.is_some() {
+        MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+    } else {
+        MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }
+    };
     // SAFETY: a DWM call on Pier's own live window, with a pointer to a local that outlives it.
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
 }
 
 #[cfg(not(windows))]
-pub fn frame(_frame: &eframe::Frame, _dark: bool) {}
+pub fn frame(_frame: &eframe::Frame, _dark: bool, _material: Option<pier::settings::Material>) {}
 
 #[cfg(test)]
 mod tests {

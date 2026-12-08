@@ -124,6 +124,7 @@ fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a
         settings: Default::default(),
         settings_error: None,
         settings_open: false,
+        see_through: false,
     };
     setup(&mut app);
     let settings = app.settings.clone();
@@ -288,6 +289,12 @@ fn preview() {
         hovered.run_steps(40);
         save(&mut hovered, name);
     }
+    // Appearance with the grain on and Mica chosen: their own rows show (strength, size, opacity).
+    shoot_on("settings-appearance-glass", egui::vec2(1200.0, 1900.0), true, page("appearance"), |app| {
+        app.settings_open = true;
+        app.settings.grain = true;
+        app.settings.material = pier::settings::Material::Mica;
+    });
     // Settings scrolled half way: the page fades out at both edges, with no scrollbar.
     let mut scrolled = harness(egui::vec2(1200.0, 700.0), true, page("appearance"), |app| app.settings_open = true);
     scrolled.hover_at(egui::pos2(700.0, 400.0));

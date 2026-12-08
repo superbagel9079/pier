@@ -72,6 +72,49 @@ impl Corners {
     }
 }
 
+/// What lies behind Pier's window: its own colour, or (Windows 11) the desktop or Windows' materials through it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Material {
+    /// Opaque: the theme's background.
+    Solid,
+    /// The desktop shows through, at the window's opacity.
+    Clear,
+    /// Windows 11's Mica: the wallpaper's colours, blurred.
+    Mica,
+    /// Mica with more of the wallpaper's tint.
+    MicaAlt,
+    /// Frosted glass over whatever lies behind.
+    Acrylic,
+}
+
+impl Material {
+    /// The window must be made see-through when it opens: every material but Solid.
+    pub fn see_through(self) -> bool {
+        self != Material::Solid
+    }
+}
+
+/// How coarse the grain is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GrainSize {
+    Fine,
+    Medium,
+    Coarse,
+}
+
+impl GrainSize {
+    /// Screen points per speck.
+    pub fn scale(self) -> f32 {
+        match self {
+            GrainSize::Fine => 1.0,
+            GrainSize::Medium => 2.0,
+            GrainSize::Coarse => 3.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Renderer {
@@ -110,6 +153,13 @@ pub struct Settings {
     pub gradient_colors: Option<[[u8; 3]; 2]>,
     /// A fine texture over the gradient.
     pub grain: bool,
+    /// Percent: from barely there to strong.
+    pub grain_strength: u8,
+    pub grain_size: GrainSize,
+    /// What shows behind the window; anything but Solid needs a restart to take effect from Solid, or back.
+    pub material: Material,
+    /// Percent of the window's background kept over the material (Solid ignores it).
+    pub opacity: u8,
     /// The gradient behind the rail, the conversations, Details and the bars too, not only the conversation.
     pub gradient_around: bool,
     pub ui_font: String,
@@ -136,6 +186,10 @@ impl Default for Settings {
             gradient_intensity: 21,
             gradient_colors: None,
             grain: false,
+            grain_strength: 40,
+            grain_size: GrainSize::Fine,
+            material: Material::Solid,
+            opacity: 80,
             gradient_around: true,
             ui_font: "Segoe UI".into(),
             code_font: "Cascadia Mono".into(),

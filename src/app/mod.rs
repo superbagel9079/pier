@@ -122,10 +122,12 @@ pub struct PierApp {
     settings_error: Option<String>,
     /// The Settings page replaces the middle column while open.
     settings_open: bool,
+    /// The window was made see-through when it opened (a material other than Solid, with DirectX 12).
+    see_through: bool,
 }
 
 impl PierApp {
-    pub fn new(pi_args: Vec<String>, settings: Settings, settings_error: Option<String>) -> Self {
+    pub fn new(pi_args: Vec<String>, settings: Settings, settings_error: Option<String>, see_through: bool) -> Self {
         let kept = Duration::from_secs(settings.restore_points_days.max(1) * 24 * 3600);
         std::thread::spawn(move || pier::checkpoint::prune(&pier::checkpoint::dir(), kept));
         Self {
@@ -141,6 +143,7 @@ impl PierApp {
             settings,
             settings_error,
             settings_open: false,
+            see_through,
         }
     }
 
@@ -222,6 +225,11 @@ impl PierApp {
 }
 
 impl eframe::App for PierApp {
+    /// Cleared to nothing: Pier paints its own background, and a see-through window must let the material show.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     /// Runs before every frame and also while the window is minimized or covered, when `ui` does not run:
     /// Pi's events, deadlines, taskbar alerts, keep-awake and replies to Pi must not wait for the window.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -244,8 +252,11 @@ impl eframe::App for PierApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if !self.background_set {
             self.background_set = true;
-            window_background(frame, ui.visuals().panel_fill);
-            window::frame(frame, ui.visuals().dark_mode);
+            // A see-through window gets no class brush: it would show as a solid band while resizing.
+            if !self.see_through {
+                window_background(frame, ui.visuals().panel_fill);
+            }
+            window::frame(frame, ui.visuals().dark_mode, self.see_through.then_some(self.settings.material));
         }
         self.draw(ui);
         // After the panels, so a click's answer leaves in the same frame.
@@ -265,7 +276,7 @@ impl PierApp {
         self.palette(ui);
         if self.settings_open {
             self.settings_page(ui);
-            style::paint_background(ui, backdrop, &self.settings, window);
+            style::paint_background(ui, backdrop, &self.settings, window, self.see_through);
             window::controls(ui);
             return;
         }
@@ -284,7 +295,7 @@ impl PierApp {
         self.head(ui, info_shown);
         // What the panels left: the conversation, lit alone when the gradient does not go around the window.
         let lit = if self.settings.gradient_around { window } else { ui.available_rect_before_wrap() };
-        style::paint_background(ui, backdrop, &self.settings, lit);
+        style::paint_background(ui, backdrop, &self.settings, lit, self.see_through);
         if self.new_page.is_some() || self.ws.tabs.is_empty() {
             self.new_page(ui);
         } else if let Some(tab) = self.ws.active_tab() {

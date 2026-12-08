@@ -14,8 +14,14 @@ fn main() -> eframe::Result {
     let run = |renderer| {
         // run_and_return: the event loop survives a failed start, so another renderer can be tried.
         // Pier draws its own title bar (app/window.rs).
-        let viewport = eframe::egui::ViewportBuilder::default().with_decorations(false);
-        let options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
+        // A see-through window (Mica, Acrylic, the desktop) is DirectX 12's only: presented through DirectComposition,
+        // the one DXGI swap chain with an alpha channel. Solid keeps the plain one, as before.
+        let see_through = settings.material.see_through() && renderer == Renderer::Wgpu;
+        let viewport = eframe::egui::ViewportBuilder::default().with_decorations(false).with_transparent(see_through);
+        let mut options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
+        if see_through && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+            setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        }
         let args = pi_args.clone();
         let (settings, error) = (settings.clone(), settings_error.clone());
         eframe::run_native(
@@ -23,7 +29,7 @@ fn main() -> eframe::Result {
             options,
             Box::new(move |cc| {
                 app::style::apply(&cc.egui_ctx, &settings);
-                Ok(Box::new(app::PierApp::new(args, settings, error)))
+                Ok(Box::new(app::PierApp::new(args, settings, error, see_through)))
             }),
         )
     };

@@ -5,7 +5,7 @@
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
-use pier::settings::{self, AUTO_DENY, Corners, Gradient, Look, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
+use pier::settings::{self, AUTO_DENY, Corners, Gradient, GrainSize, Look, Material, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
 
 /// The pages: key, title, icon, group, what it is for.
 const PAGES: [(&str, &str, icons::Icon, &str, &str); 6] = [
@@ -344,6 +344,8 @@ fn dropdown_of<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, values: &[
 /// Every setting, page by page.
 fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> {
     let snapshot = s.clone();
+    // Rows shown only while another setting is on.
+    let (grain_on, see_through) = (snapshot.grain, snapshot.material.see_through());
     let row = |page, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row { page, section: "", wide: false, title, help, control };
     let under = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
         page: "appearance",
@@ -379,6 +381,10 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         gradient_intensity,
         gradient_colors,
         grain,
+        grain_strength,
+        grain_size,
+        material,
+        opacity,
         gradient_around,
         ui_font,
         code_font,
@@ -465,6 +471,33 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
                 style::switch(ui, grain, "Grain");
             }),
         ),
+    ]);
+    // The grain's own settings, while it is on.
+    if grain_on {
+        rows.extend([
+            under(
+                "Gradient",
+                "Grain strength",
+                "From barely there to strong.",
+                Box::new(move |ui| {
+                    style::slider(ui, grain_strength, 5..=100, "Grain strength");
+                }),
+            ),
+            under(
+                "Gradient",
+                "Grain size",
+                "Fine as paper, or coarser as film.",
+                Box::new(move |ui| {
+                    style::segmented(
+                        ui,
+                        grain_size,
+                        &[(GrainSize::Fine, "Fine"), (GrainSize::Medium, "Medium"), (GrainSize::Coarse, "Coarse")],
+                    );
+                }),
+            ),
+        ]);
+    }
+    rows.extend([
         under(
             "Gradient",
             "Around the window",
@@ -496,6 +529,34 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
                 style::segmented(ui, corners, &[(Corners::Square, "Square"), (Corners::Slight, "Slight"), (Corners::Round, "Round")]);
             }),
         ),
+        under(
+            "Window",
+            "Material",
+            "What shows behind Pier: its own colour, the desktop, or Windows 11's Mica or Acrylic. From Solid, or back to it, \
+             at the next start; with DirectX 12 only.",
+            Box::new(move |ui| {
+                let options = [
+                    (Material::Solid, "Solid"),
+                    (Material::Clear, "Clear"),
+                    (Material::Mica, "Mica"),
+                    (Material::MicaAlt, "Mica Alt"),
+                    (Material::Acrylic, "Acrylic"),
+                ];
+                style::dropdown(ui, material, &options);
+            }),
+        ),
+    ]);
+    if see_through {
+        rows.push(under(
+            "Window",
+            "Opacity",
+            "How much of Pier's own background stays over the material.",
+            Box::new(move |ui| {
+                style::slider(ui, opacity, 20..=100, "Opacity");
+            }),
+        ));
+    }
+    rows.extend([
         row(
             "conversations",
             "When Pi finishes",
