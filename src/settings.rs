@@ -95,6 +95,30 @@ impl Material {
     }
 }
 
+/// How the gradient is dithered. The patterns draw it as lit pixels or dots on the background, as many as its light:
+/// the same brightness, seen as a texture.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Dithering {
+    /// The gradient as it is drawn: bands may show.
+    Off,
+    /// A faint noise, a colour level either way: no bands, and nothing else seen.
+    Smooth,
+    /// An ordered grid (Bayer 8 × 8), as old screens drew greys.
+    Pixels,
+    /// Dots on a slanted grid that grow with the light, as in print.
+    Halftone,
+    /// Scattered pixels: a fine sand.
+    Grain,
+}
+
+impl Dithering {
+    /// A pattern the eye sees (its size matters).
+    pub fn visible(self) -> bool {
+        matches!(self, Dithering::Pixels | Dithering::Halftone | Dithering::Grain)
+    }
+}
+
 /// Whether Pier's controls, menus and theme changes move.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,8 +166,10 @@ pub struct Settings {
     pub gradient_intensity: u8,
     /// The gradient's two colours; `None`: the accent's.
     pub gradient_colors: Option<[[u8; 3]; 2]>,
-    /// The gradient is drawn through a faint noise, a colour level either way, so it shows no bands.
-    pub dither: bool,
+    /// How the gradient is dithered: not at all, invisibly (no bands), or as a pattern of pixels or dots.
+    pub dithering: Dithering,
+    /// The pattern's pixel, in screen pixels (a halftone's dots are spaced four of these apart).
+    pub dither_size: u8,
     /// What shows behind the window; anything but Solid needs a restart to take effect from Solid, or back.
     pub material: Material,
     /// Percent of the window's background kept over the material (Solid ignores it).
@@ -174,7 +200,8 @@ impl Default for Settings {
             gradient: Gradient::Aurora,
             gradient_intensity: 21,
             gradient_colors: None,
-            dither: true,
+            dithering: Dithering::Smooth,
+            dither_size: 2,
             material: Material::Solid,
             opacity: 80,
             gradient_around: true,

@@ -5,7 +5,9 @@
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
-use pier::settings::{self, AUTO_DENY, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
+use pier::settings::{
+    self, AUTO_DENY, Corners, Dithering, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme,
+};
 
 /// The pages: key, title, icon, group, what it is for.
 const PAGES: [(&str, &str, icons::Icon, &str, &str); 6] = [
@@ -346,6 +348,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
     let snapshot = s.clone();
     // Rows shown only while another setting is on.
     let see_through = snapshot.material.see_through();
+    let dithered = snapshot.dithering.visible();
     let row = |page, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row { page, section: "", wide: false, title, help, control };
     let under = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
         page: "appearance",
@@ -381,7 +384,8 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         gradient,
         gradient_intensity,
         gradient_colors,
-        dither,
+        dithering,
+        dither_size,
         material,
         opacity,
         gradient_around,
@@ -465,12 +469,36 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         under(
             "Gradient",
             "Dithering",
-            "Smooths the gradient: no visible bands between its shades. Invisible otherwise.",
+            "Smooth hides the bands between the gradient's shades. The others draw it as a pattern of pixels or dots.",
             Box::new(move |ui| {
-                style::switch(ui, dither, "Dithering");
+                let options = [
+                    (Dithering::Off, "Off"),
+                    (Dithering::Smooth, "Smooth"),
+                    (Dithering::Pixels, "Pixels"),
+                    (Dithering::Halftone, "Halftone"),
+                    (Dithering::Grain, "Grain"),
+                ];
+                let details = [
+                    "The gradient as drawn: bands may show.",
+                    "A faint noise: no bands, nothing else seen.",
+                    "An ordered grid, as old screens drew greys.",
+                    "Dots that grow with the light, as in print.",
+                    "Scattered pixels, a fine sand.",
+                ];
+                style::dropdown_described(ui, dithering, &options, &details);
             }),
         ),
     ]);
+    if dithered {
+        rows.push(under(
+            "Gradient",
+            "Pattern size",
+            "How large its pixels are; a halftone's dots are four of them apart.",
+            Box::new(move |ui| {
+                style::slider(ui, dither_size, 1..=6, "Pattern size");
+            }),
+        ));
+    }
     rows.extend([
         under(
             "Gradient",

@@ -257,12 +257,21 @@ fn preview() {
         app.settings.gradient_intensity = 40;
         app.settings.gradient_around = false;
     });
-    // A vivid gradient with and without dithering: the bands between its shades, then none.
-    for (name, dither) in [("gradient-banded", false), ("gradient-dithered", true)] {
+    // A vivid gradient with and without dithering: the bands between its shades, then none; then the patterns.
+    use pier::settings::{Dithering, Gradient};
+    for (name, dithering, gradient, size) in [
+        ("gradient-banded", Dithering::Off, Gradient::Glow, 2),
+        ("gradient-dithered", Dithering::Smooth, Gradient::Glow, 2),
+        ("gradient-pixels", Dithering::Pixels, Gradient::Aurora, 2),
+        ("gradient-halftone", Dithering::Halftone, Gradient::Mesh, 2),
+        ("gradient-grain", Dithering::Grain, Gradient::Glow, 2),
+        ("gradient-pixels-large", Dithering::Pixels, Gradient::Prism, 4),
+    ] {
         shoot(name, egui::vec2(1200.0, 820.0), true, move |app| {
-            app.settings.gradient = pier::settings::Gradient::Glow;
-            app.settings.gradient_intensity = 60;
-            app.settings.dither = dither;
+            app.settings.gradient = gradient;
+            app.settings.gradient_intensity = if dithering.visible() { 30 } else { 60 };
+            app.settings.dithering = dithering;
+            app.settings.dither_size = size;
         });
     }
     // A dropdown open: its menu as wide as its button.
