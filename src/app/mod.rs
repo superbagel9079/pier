@@ -21,7 +21,7 @@ mod sidebar;
 mod status_bar;
 pub mod style;
 mod transcript_view;
-mod window;
+pub mod window;
 
 use eframe::egui;
 use pier::awake::KeepAwake;

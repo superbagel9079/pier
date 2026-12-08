@@ -313,7 +313,10 @@ fn card<'r, 'a: 'r>(ui: &mut egui::Ui, rows: impl Iterator<Item = &'r mut Row<'a
             }
             ui.horizontal(|ui| {
                 ui.set_min_height(60.0);
-                let room = (ui.available_width() - 220.0).max(160.0);
+                // The text keeps clear of the control: 220 points, more for a wide one (as wide as last frame).
+                let id = egui::Id::NULL.with(("settings control", row.title));
+                let control = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+                let room = (ui.available_width() - (control + 32.0).max(220.0)).max(160.0);
                 ui.vertical(|ui| {
                     ui.set_width(room);
                     ui.add_space(12.0);
@@ -322,7 +325,11 @@ fn card<'r, 'a: 'r>(ui: &mut egui::Ui, rows: impl Iterator<Item = &'r mut Row<'a
                     ui.add(egui::Label::new(RichText::new(row.help).small().weak()).wrap());
                     ui.add_space(12.0);
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| (row.control)(ui));
+                let drawn = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| (row.control)(ui)).response.rect.width();
+                if (drawn - control).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(id, drawn));
+                    ui.ctx().request_repaint();
+                }
             });
         }
     });
@@ -347,7 +354,7 @@ fn dropdown_of<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, values: &[
 fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> {
     let snapshot = s.clone();
     // Rows shown only while another setting is on.
-    let see_through = snapshot.material.see_through();
+    let see_through = snapshot.material.see_through() && super::window::transparency_effects();
     let picture = snapshot.backdrop == Backdrop::Picture;
     let row = |page, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row { page, section: "", wide: false, title, help, control };
     let under = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
@@ -567,8 +574,13 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         under(
             "Window",
             "Material",
-            "What shows behind Pier: its own colour, the desktop, or Windows 11's Mica or Acrylic. From Solid, or back to it, \
-             at the next start; with DirectX 12 only.",
+            if super::window::transparency_effects() {
+                "What shows behind Pier: its own colour, the desktop, or Windows 11's Mica or Acrylic. From Solid, or back to \
+                 it, at the next start; with DirectX 12 only."
+            } else {
+                "Windows' transparency effects are off (Settings, Personalisation, Colours): Pier stays opaque. Turn them on, \
+                 then restart Pier, for the desktop, Mica or Acrylic to show behind it."
+            },
             Box::new(move |ui| {
                 let options = [
                     (Material::Solid, "Solid"),

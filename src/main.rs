@@ -16,7 +16,8 @@ fn main() -> eframe::Result {
         // Pier draws its own title bar (app/window.rs).
         // A see-through window (Mica, Acrylic, the desktop) is DirectX 12's only: presented through DirectComposition,
         // the one DXGI swap chain with an alpha channel. Solid keeps the plain one, as before.
-        let see_through = settings.material.see_through() && renderer == Renderer::Wgpu;
+        // Without Windows' transparency effects, Windows would fill it with grey: opaque.
+        let see_through = settings.material.see_through() && renderer == Renderer::Wgpu && app::window::transparency_effects();
         let viewport = eframe::egui::ViewportBuilder::default().with_decorations(false).with_transparent(see_through);
         let mut options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
         if see_through && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {

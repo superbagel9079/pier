@@ -155,13 +155,42 @@ pub fn frame(frame: &eframe::Frame, dark: bool, material: Option<pier::settings:
     }
     // A see-through window gets Windows' frame across all of it, where the backdrop is drawn; otherwise a frame of one
     // pixel gives the window its shadow back.
-    let margins = if material.is_some() {
+    let margins = if material.is_some_and(|m| m != Material::Clear) {
         MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
     } else {
         MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }
     };
     // SAFETY: a DWM call on Pier's own live window, with a pointer to a local that outlives it.
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+}
+
+/// Windows' "Transparency effects" (Personalisation, Colours). Off, Windows fills what a window leaves see-through
+/// with a plain colour, and draws Mica and Acrylic as one too: Pier's window stays opaque.
+#[cfg(windows)]
+pub fn transparency_effects() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("EnableTransparency"));
+    let (mut value, mut size) = (1u32, 4u32);
+    // SAFETY: reads one DWORD into a local, its size given; the names are NUL-terminated and outlive the call.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    // No value: Windows' default, on.
+    status != 0 || value != 0
+}
+
+#[cfg(not(windows))]
+pub fn transparency_effects() -> bool {
+    true
 }
 
 #[cfg(not(windows))]
