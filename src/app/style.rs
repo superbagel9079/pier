@@ -613,6 +613,36 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
     ctx.layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
 }
 
+/// Under the reading column `rect`, a veil of the theme's background, fading out at its sides, when the backdrop
+/// would make text hard to read: the picture always, a vivid gradient (Intensity past 30) a little. Painted after the
+/// panels beside it, on the background layer, so under the conversation's text.
+pub fn paint_veil(ui: &egui::Ui, s: &Settings, rect: egui::Rect) {
+    let amount = match s.backdrop {
+        Backdrop::Picture => 0.55,
+        Backdrop::Gradient if s.gradient != Gradient::Off => ((f32::from(s.gradient_intensity) - 30.0) / 30.0).clamp(0.0, 1.0) * 0.4,
+        Backdrop::Gradient => 0.0,
+    };
+    if amount <= 0.0 {
+        return;
+    }
+    let t = theme(ui);
+    let (solid, clear) = (t.bg.gamma_multiply(amount), Color32::TRANSPARENT);
+    let fade = 64.0_f32.min(rect.width() / 4.0);
+    let xs = [rect.left(), rect.left() + fade, rect.right() - fade, rect.right()];
+    let colors = [clear, solid, solid, clear];
+    let mut mesh = egui::Mesh::default();
+    for (x, c) in xs.iter().zip(colors) {
+        mesh.colored_vertex(egui::pos2(*x, rect.top()), c);
+        mesh.colored_vertex(egui::pos2(*x, rect.bottom()), c);
+    }
+    for k in 0..3 {
+        let i = 2 * k;
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 3, i + 2);
+    }
+    ui.ctx().layer_painter(egui::LayerId::background()).add(mesh);
+}
+
 /// How much of the picture shows through the theme's veil: from the Intensity setting, less over a light background
 /// (a picture lit up to white turns grey).
 fn picture_share(t: &Theme, s: &Settings) -> f32 {
@@ -798,6 +828,28 @@ pub fn image(icon: icons::Icon, size: f32) -> egui::Image<'static> {
 /// Paints an icon centered in `rect`.
 pub fn paint_icon(ui: &egui::Ui, icon: icons::Icon, rect: egui::Rect, size: f32, color: Color32) {
     image(icon, size).tint(color).paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(size, size)));
+}
+
+/// Pi at work: the loader icon turning in `rect` (still when Animations are off), a turn a second, drawn twelve
+/// times a second.
+pub fn spinner(ui: &egui::Ui, rect: egui::Rect, size: f32, color: Color32) {
+    let turn = if super::motion::reduced() {
+        0.0
+    } else {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(83));
+        (ui.input(|i| i.time).fract() * std::f64::consts::TAU) as f32
+    };
+    image(icons::LOADER_CIRCLE, size)
+        .tint(color)
+        .rotate(turn, egui::Vec2::splat(0.5))
+        .paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(size, size)));
+}
+
+/// `spinner` as a widget of its own, `size` square.
+pub fn spinning(ui: &mut egui::Ui, size: f32, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    spinner(ui, rect, size, color);
+    response
 }
 
 /// A square icon button (28 px, a 16 px icon), quiet until hovered; `on` keeps it lit (a chosen view).

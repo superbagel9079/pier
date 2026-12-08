@@ -92,7 +92,7 @@ fn row(
                 }
                 End::Working => {
                     let spot = egui::Rect::from_center_size(egui::pos2(right - 6.0, rect.center().y), egui::vec2(14.0, 14.0));
-                    style::paint_icon(ui, icons::LOADER_CIRCLE, spot, 13.0, t.dim);
+                    style::spinner(ui, spot, 13.0, t.dim);
                     right -= 20.0;
                 }
             }

@@ -308,7 +308,8 @@ impl PierApp {
         if sidebar_shown {
             self.sidebar(ui);
         }
-        let info_shown = width >= info::MIN_WINDOW && !info::hidden(ui);
+        // Folded away while it would only say there is nothing to show: no conversation, nothing waiting.
+        let info_shown = width >= info::MIN_WINDOW && !info::hidden(ui) && self.info_has_content();
         if info_shown {
             info::show(&mut self.ws, ui, self.new_page.is_some());
         }
@@ -316,6 +317,13 @@ impl PierApp {
         // What the panels left: the conversation, lit alone when the gradient does not go around the window.
         let lit = if self.settings.gradient_around { window } else { ui.available_rect_before_wrap() };
         style::paint_background(ui, backdrop, &self.settings, lit, self.see_through);
+        // A veil of the theme's colour under the reading column, over a busy backdrop: text stays legible.
+        let middle = ui.available_rect_before_wrap();
+        let column = egui::Rect::from_center_size(
+            middle.center(),
+            egui::vec2((transcript_view::COLUMN + 96.0).min(middle.width()), middle.height()),
+        );
+        style::paint_veil(ui, &self.settings, column);
         if self.new_page.is_some() || self.ws.tabs.is_empty() {
             self.new_page(ui);
         } else if let Some(tab) = self.ws.active_tab() {
@@ -331,6 +339,11 @@ impl PierApp {
             }
         }
         window::controls(ui);
+    }
+
+    /// The right column has something to show: a conversation's details, or an approval waiting.
+    fn info_has_content(&self) -> bool {
+        (self.new_page.is_none() && !self.ws.tabs.is_empty()) || self.ws.any_approval_pending()
     }
 
     /// Pier's keys, taken before any widget sees them: Ctrl+T new conversation, Ctrl+W closes the tab (not while it

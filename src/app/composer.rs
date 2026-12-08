@@ -124,7 +124,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                                     .clicked();
                             if running {
                                 let t = style::theme(ui);
-                                ui.add(style::image(icons::LOADER_CIRCLE, 14.0).tint(t.dim)).tip("Pi is working");
+                                style::spinning(ui, 14.0, t.dim).tip("Pi is working");
                             }
                             if (send || enter) && alive {
                                 tab.submit();

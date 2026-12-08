@@ -35,7 +35,7 @@ impl PierApp {
     /// The head of the middle column (the conversation's title and folder, its actions, the right column's toggle),
     /// then the tabs of the open conversations, as in pier-interface.
     pub(super) fn head(&mut self, ui: &mut egui::Ui, info_shown: bool) {
-        let room_for_info = ui.ctx().content_rect().width() >= super::info::MIN_WINDOW;
+        let room_for_info = ui.ctx().content_rect().width() >= super::info::MIN_WINDOW && self.info_has_content();
         let new_page = self.new_page.is_some() || self.ws.tabs.is_empty();
         // The title starts where the first tab's icon does (the strip's margin plus the tab's own), not at its tint.
         let margin = egui::Margin { left: 12 + TAB_PAD as i8, right: 12, top: 0, bottom: 0 };
@@ -109,8 +109,18 @@ impl PierApp {
                     for (i, tab) in self.ws.tabs.iter().enumerate() {
                         let active = i == self.ws.active && !new_page;
                         let title = tab.title();
-                        let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, max_title, active, true);
-                        let r = r.tip(super::folder_name(&tab.folder));
+                        let state = tab.t.state();
+                        let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, max_title, active, true, Some(state));
+                        // The whole title (the tab may cut it), its folder, and what Pi is doing there.
+                        let mut tip = format!("{title}\n{}", super::folder_name(&tab.folder));
+                        if state != State::Ready {
+                            let doing = match state {
+                                State::Running => super::transcript_view::current_step(tab.t.entries()),
+                                _ => None,
+                            };
+                            tip = format!("{tip} · {}", doing.unwrap_or_else(|| state_style(state, ui.visuals()).0.to_owned()));
+                        }
+                        let r = r.tip(tip);
                         if let Some(name) = super::sidebar::conversation_menu(&r, &title, |_| {}) {
                             rename = Some((i, name));
                         }
@@ -123,7 +133,7 @@ impl PierApp {
                     }
                     if new_page {
                         let (_, closed) =
-                            tab_item(ui, u64::MAX, icons::SQUARE_PEN, "New conversation", max_title, true, !self.ws.tabs.is_empty());
+                            tab_item(ui, u64::MAX, icons::SQUARE_PEN, "New conversation", max_title, true, !self.ws.tabs.is_empty(), None);
                         cancel = closed;
                     }
                     add = style::icon_button(ui, icons::PLUS, "New conversation (Ctrl+T)", false).clicked();
@@ -157,6 +167,9 @@ const TAB_H: f32 = 30.0;
 const TAB_GAP: f32 = 6.0;
 
 /// A tab: its icon, its title (fading out past 180 px) and x when it can close; the active one tinted.
+/// `state`, a conversation's: the icon turns while Pi works, and takes a dot when it waits on you (orange) or failed
+/// (red).
+#[allow(clippy::too_many_arguments)]
 fn tab_item(
     ui: &mut egui::Ui,
     id: u64,
@@ -165,6 +178,7 @@ fn tab_item(
     max_title: f32,
     active: bool,
     closable: bool,
+    state: Option<State>,
 ) -> (egui::Response, bool) {
     let t = style::theme(ui);
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -184,13 +198,23 @@ fn tab_item(
         } else if lit > 0.0 {
             ui.painter().rect_filled(rect, r, t.tint(t.fg, 0.05).gamma_multiply(lit));
         }
-        style::paint_icon(
-            ui,
-            icon,
-            egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, TAB_H)),
-            14.0,
-            color,
-        );
+        let spot = egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, TAB_H));
+        if state == Some(State::Running) {
+            style::spinner(ui, spot, 14.0, color);
+        } else {
+            style::paint_icon(ui, icon, spot, 14.0, color);
+        }
+        let dot = match state {
+            Some(State::Blocked) => Some(ui.visuals().warn_fg_color),
+            Some(State::Failed | State::Crashed) => Some(ui.visuals().error_fg_color),
+            _ => None,
+        };
+        if let Some(dot) = dot {
+            // On the icon's top right corner, ringed by the tab's own colour.
+            let at = spot.center() + egui::vec2(6.0, -5.0);
+            let ring = if active { t.tint(t.accent, 0.12) } else { t.bg };
+            ui.painter().circle(at, 3.5, dot, egui::Stroke::new(1.5, ring));
+        }
         ui.painter().galley(egui::pos2(rect.left() + TAB_PAD + 22.0, rect.center().y - galley.size().y / 2.0), galley, color);
         if let Some(close) = &close {
             if close.hovered() {

@@ -177,16 +177,45 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
 }
 
 /// Files this conversation wrote or edited, with how many times; a click opens one.
+/// A file Pi changed in the session.
+#[derive(Default)]
+struct Touched {
+    path: String,
+    edits: usize,
+    added: usize,
+    removed: usize,
+    diffs: Vec<String>,
+}
+
 fn files(tab: &mut Tab, ui: &mut egui::Ui) {
-    let mut touched: Vec<(String, usize)> = Vec::new();
-    for e in tab.t.entries().iter().filter(|e| e.kind == Kind::Tool && e.ok == Some(true)) {
-        let (name, target) = tool_summary(&e.text);
-        if !matches!(name, "edit" | "write") || target.is_empty() {
-            continue;
-        }
-        match touched.iter_mut().find(|(p, _)| *p == target) {
-            Some((_, n)) => *n += 1,
-            None => touched.push((target, 1)),
+    // Each file once: how many edits, lines added and removed, and the edits' diffs (a result's diff goes with the call
+    // just before it).
+    let mut touched: Vec<Touched> = Vec::new();
+    let mut last: Option<usize> = None;
+    for e in tab.t.entries() {
+        match e.kind {
+            Kind::Tool => {
+                last = None;
+                let (name, target) = tool_summary(&e.text);
+                if e.ok != Some(true) || !matches!(name, "edit" | "write") || target.is_empty() {
+                    continue;
+                }
+                let at = touched.iter().position(|f| f.path == target).unwrap_or_else(|| {
+                    touched.push(Touched { path: target, ..Default::default() });
+                    touched.len() - 1
+                });
+                touched[at].edits += 1;
+                last = Some(at);
+            }
+            Kind::ToolResult => {
+                if let (Some(at), Some(diff)) = (last.take(), &e.diff) {
+                    let f = &mut touched[at];
+                    f.added += e.diff_counts.0;
+                    f.removed += e.diff_counts.1;
+                    f.diffs.push(diff.clone());
+                }
+            }
+            _ => {}
         }
     }
     let mut open = None;
@@ -196,16 +225,44 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
         if touched.is_empty() {
             ui.weak("No file changed yet.");
         }
-        for (path, n) in &touched {
+        for f in &touched {
+            let id = egui::Id::NULL.with(("changes_open", tab.id, &f.path));
+            let mut shown = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
             ui.horizontal(|ui| {
+                let path = &f.path;
                 let chip = egui::Button::new(RichText::new(path).small().color(t.link)).fill(t.tint(t.link, 0.10)).small();
                 if ui.add(chip).tip(format!("Open {path}")).clicked() {
                     open = Some(path.clone());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(if *n > 1 { format!("{n} edits") } else { "edited".to_owned() }).small().weak());
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let edits = if f.edits > 1 { format!("{} edits", f.edits) } else { "edited".to_owned() };
+                    if f.diffs.is_empty() {
+                        ui.label(RichText::new(edits).small().weak());
+                        return;
+                    }
+                    // +added −removed, a click shows or hides the changes under the file.
+                    let mut counts = egui::text::LayoutJob::default();
+                    let small = egui::TextStyle::Small.resolve(ui.style());
+                    counts.append(&format!("+{}", f.added), 0.0, egui::TextFormat::simple(small.clone(), t.green));
+                    counts.append(&format!("−{}", f.removed), 4.0, egui::TextFormat::simple(small, t.red));
+                    let hint = if shown { "Hide the changes".to_owned() } else { format!("Show the changes ({edits})") };
+                    let toggle = ui.add(egui::Button::new(counts).frame_when_inactive(false).small()).tip(hint);
+                    // Right while folded, turning down as the changes open.
+                    let turn = super::motion::toggle(ui.ctx(), id.with("chevron"), shown, 0.16, super::motion::ease_out);
+                    let half = std::f32::consts::FRAC_PI_2;
+                    ui.add(style::image(icons::CHEVRON_RIGHT, 12.0).tint(t.dim).rotate(turn * half, egui::Vec2::splat(0.5)));
+                    if toggle.clicked() {
+                        shown = !shown;
+                        ui.data_mut(|d| d.insert_temp(id, shown));
+                    }
                 });
             });
+            if shown {
+                for (n, diff) in f.diffs.iter().enumerate() {
+                    super::diff_view::show(ui, ("changes_diff", tab.id, &f.path, n), diff, 240.0);
+                }
+            }
         }
         let has_points = tab.t.entries().iter().any(|e| e.checkpoint.is_some());
         if has_points {

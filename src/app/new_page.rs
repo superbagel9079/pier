@@ -78,6 +78,41 @@ fn action_row(ui: &mut egui::Ui, icon: icons::Icon, title: &str, note: &str) -> 
     response
 }
 
+/// First messages offered under the box.
+const IDEAS: [&str; 4] = [
+    "Explain how this project is organised",
+    "Find a failing test and fix it",
+    "Review my uncommitted changes",
+    "Write a README for this folder",
+];
+
+/// A recent folder as a card: its project mark, its name, where it is (home as ~).
+fn folder_card(ui: &mut egui::Ui, folder: &std::path::Path, width: f32, chosen: bool) -> egui::Response {
+    let t = style::theme(ui);
+    let name = folder_name(folder);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, &name));
+    if ui.is_rect_visible(rect) {
+        let lit = style::hover_fade(ui, &response, response.hovered());
+        let fill = if chosen { t.tint(t.accent, 0.12) } else { style::mix(t.card, t.tint(t.fg, 0.07), lit) };
+        let stroke = egui::Stroke::new(1.0, if chosen { t.tint(t.accent, 0.5) } else { t.line });
+        ui.painter().rect(rect, style::radius(ui), fill, stroke, egui::StrokeKind::Inside);
+        let mark = egui::Rect::from_min_size(egui::pos2(rect.left() + 12.0, rect.center().y - 10.0), egui::vec2(20.0, 20.0));
+        style::paint_project_mark(ui.painter(), mark, &name, style::radius(ui).min(4));
+        let left = mark.right() + 10.0;
+        let room = rect.right() - 10.0 - left;
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let title = style::faded(ui, &name, body, t.fg, room);
+        let parent = folder.parent().map(home_relative).unwrap_or_default();
+        let place = style::faded(ui, &parent, small, t.dim, room);
+        ui.painter().galley(egui::pos2(left, rect.center().y - title.size().y + 1.0), title, t.fg);
+        ui.painter().galley(egui::pos2(left, rect.center().y + 2.0), place, t.dim);
+    }
+    response
+}
+
 impl PierApp {
     /// Draws the page in the middle column; it closes once a conversation starts (or on Escape, or the tab's ×).
     pub(super) fn new_page(&mut self, ui: &mut egui::Ui) {
@@ -91,7 +126,9 @@ impl PierApp {
         let mut show_presets = false;
         let page = self.new_page.get_or_insert_with(|| NewPage { folder: first, text: String::new() });
         egui::CentralPanel::default().frame(style::clear(egui::Margin::symmetric(16, 0))).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // No scrollbar, as on the settings page: over a material it showed as a line down the page's right.
+            let hidden = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
+            egui::ScrollArea::vertical().auto_shrink(false).scroll_bar_visibility(hidden).show(ui, |ui| {
                 let pad = ((ui.available_width() - WIDTH) / 2.0).max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.add_space(pad);
@@ -197,6 +234,21 @@ impl PierApp {
                             });
                         });
                         cancel |= can_cancel && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        // While nothing is typed: a few first messages to start from; a click puts one in the box.
+                        if page.text.is_empty() {
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for idea in IDEAS {
+                                    let chip = egui::Button::new(RichText::new(idea).small().color(t.dim))
+                                        .fill(t.fg.gamma_multiply(0.05))
+                                        .stroke(egui::Stroke::NONE);
+                                    if ui.add(chip).tip("Puts it in the box, to send or change").clicked() {
+                                        page.text = idea.to_owned();
+                                    }
+                                }
+                            });
+                        }
                         ui.add_space(10.0);
                         ui.spacing_mut().item_spacing.y = 8.0;
                         open_folder = action_row(ui, icons::FOLDER_PLUS, "Open a folder…", "any folder of this PC").clicked();
@@ -208,14 +260,19 @@ impl PierApp {
                         if !folders.is_empty() {
                             ui.add_space(14.0);
                             ui.label(RichText::new("Recent folders").small().weak());
-                            for folder in folders.iter().take(6) {
-                                let parent = folder.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                                if action_row(ui, icons::FOLDER, &folder_name(folder), &parent)
-                                    .tip("Start the conversation in this folder")
-                                    .clicked()
-                                {
-                                    page.folder = Some(folder.clone());
-                                }
+                            // Two by two, as cards with the project's mark; the chosen one lit.
+                            let gap = 8.0;
+                            let width = ((ui.available_width() - gap) / 2.0).floor();
+                            for pair in folders.chunks(2).take(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for folder in pair {
+                                        let chosen = page.folder.as_ref() == Some(folder);
+                                        if folder_card(ui, folder, width, chosen).tip(folder.display().to_string()).clicked() {
+                                            page.folder = Some(folder.clone());
+                                        }
+                                    }
+                                });
                             }
                         }
                         ui.add_space(24.0);

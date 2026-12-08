@@ -142,7 +142,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                         }
                         ui.add_space(heights.rows[i..].iter().sum());
                         if live {
-                            working(ui, tab.t.run_started());
+                            working(ui, tab.t.run_started(), current_step(entries));
                         }
                         // The pending approval is pinned above the composer (approvals.rs), not drawn here.
                     });
@@ -175,15 +175,41 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
     });
 }
 
-/// "Working · 0:42" under a live run; repaints once a second for the clock.
-fn working(ui: &mut egui::Ui, since: Option<Instant>) {
+/// "Working · 0:42 · Reading src/main.rs" under a live run: the time it has taken, and the step under way if any;
+/// repaints once a second for the clock.
+fn working(ui: &mut egui::Ui, since: Option<Instant>, step: Option<String>) {
     let secs = since.map_or(0, |t| t.elapsed().as_secs());
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.add(style::image(icons::LOADER_CIRCLE, 14.0).tint(style::theme(ui).dim));
-        ui.label(RichText::new(format!("Working · {}:{:02}", secs / 60, secs % 60)).weak());
+        style::spinning(ui, 14.0, style::theme(ui).dim);
+        let mut text = format!("Working · {}:{:02}", secs / 60, secs % 60);
+        if let Some(step) = step {
+            text = format!("{text} · {step}");
+        }
+        ui.add(egui::Label::new(RichText::new(text).weak()).truncate());
     });
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+}
+
+/// The step Pi is on: its last tool call still running ("Reading src/main.rs").
+pub(super) fn current_step(entries: &[Entry]) -> Option<String> {
+    let e = entries.iter().rev().find(|e| e.kind == Kind::Tool)?;
+    if e.ok.is_some() {
+        return None;
+    }
+    let (name, target) = tool_summary(&e.text);
+    // Under way, so not step_verb's past.
+    let verb = match name {
+        "read" => "Reading",
+        "write" => "Writing",
+        "edit" => "Editing",
+        "bash" | "powershell" => "Running",
+        "grep" => "Searching",
+        "find" => "Looking for",
+        "ls" => "Listing",
+        other => other,
+    };
+    Some(format!("{verb} {target}").trim().to_owned())
 }
 
 /// Where a run's open or folded state is kept: the same wherever it is read from.

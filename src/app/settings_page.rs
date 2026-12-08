@@ -4,7 +4,7 @@
 
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText};
 use pier::settings::{
     self, AUTO_DENY, Backdrop, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme,
 };
@@ -233,6 +233,80 @@ fn theme_gallery(ui: &mut egui::Ui, look: &mut Look) {
     }
 }
 
+/// A small Pier, drawn with the theme, accent, corners and backdrop chosen: the rail, the conversations (one
+/// chosen), a message, an answer with a link and a block of code, the composer.
+fn preview(ui: &mut egui::Ui, s: &Settings) {
+    let t = style::theme(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 200.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let r = f32::from(s.corners.radius()) * 0.6;
+    painter.rect_filled(rect, 0, t.bg);
+    let picture =
+        (s.backdrop == pier::settings::Backdrop::Picture).then(|| super::picture::texture(ui.ctx(), s.backdrop_image.as_deref())).flatten();
+    match picture {
+        Some(texture) => {
+            let [w, h] = texture.size();
+            let (image, area) = (w as f32 / h.max(1) as f32, rect.aspect_ratio());
+            let part = (area / image).min(1.0);
+            let uv = egui::Rect::from_min_max(egui::pos2((1.0 - part) / 2.0, 0.0), egui::pos2((1.0 + part) / 2.0, 1.0));
+            painter.image(texture.id(), rect, uv, Color32::WHITE.gamma_multiply(0.35));
+        }
+        None => {
+            painter.add(style::gradient_mesh(&t, s, rect, 16, 0.0));
+        }
+    }
+    painter.rect_stroke(rect, 0, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+    let bar = |x: f32, y: f32, w: f32, c: Color32| {
+        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, 6.0)), 3, c);
+    };
+    // The rail: four icons as dots; the conversations: a folder and its conversations, the second chosen.
+    for k in 0..4 {
+        painter.circle_filled(egui::pos2(rect.left() + 14.0, rect.top() + 18.0 + 22.0 * k as f32), 4.0, t.dim.gamma_multiply(0.7));
+    }
+    painter.vline(rect.left() + 28.5, rect.y_range(), egui::Stroke::new(1.0, t.line));
+    let list = rect.left() + 28.0;
+    painter.vline(list + 130.5, rect.y_range(), egui::Stroke::new(1.0, t.line));
+    bar(list + 12.0, rect.top() + 16.0, 60.0, t.fg.gamma_multiply(0.8));
+    for k in 0..4 {
+        let y = rect.top() + 40.0 + 24.0 * k as f32;
+        if k == 1 {
+            let row = egui::Rect::from_min_size(egui::pos2(list + 6.0, y - 8.0), egui::vec2(118.0, 22.0));
+            painter.rect_filled(row, r, t.tint(t.accent, 0.12));
+        }
+        bar(list + 14.0, y, [84.0, 96.0, 70.0, 88.0][k], if k == 1 { t.fg } else { t.dim.gamma_multiply(0.8) });
+    }
+    // The conversation: your message on the right, Pi's answer, a link, a block of code.
+    let left = list + 150.0;
+    let right = rect.right() - 20.0;
+    let width = (right - left).max(60.0);
+    let message = egui::Rect::from_min_size(egui::pos2(right - width * 0.45, rect.top() + 16.0), egui::vec2(width * 0.45, 26.0));
+    painter.rect_filled(message, r, t.card);
+    bar(message.left() + 10.0, message.center().y - 3.0, message.width() - 40.0, t.fg.gamma_multiply(0.85));
+    let mut y = message.bottom() + 14.0;
+    for (k, share) in [0.9, 0.75, 0.6].into_iter().enumerate() {
+        bar(left, y, width * share, t.fg.gamma_multiply(0.55));
+        if k == 1 {
+            bar(left + width * share + 6.0, y, 40.0, t.link);
+        }
+        y += 13.0;
+    }
+    let code = egui::Rect::from_min_size(egui::pos2(left, y + 2.0), egui::vec2(width * 0.7, 40.0));
+    painter.rect(code, r, t.card, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+    bar(code.left() + 10.0, code.top() + 10.0, 30.0, t.accent);
+    bar(code.left() + 46.0, code.top() + 10.0, 70.0, t.fg.gamma_multiply(0.6));
+    bar(code.left() + 10.0, code.top() + 24.0, 50.0, t.green);
+    bar(code.left() + 66.0, code.top() + 24.0, 40.0, t.fg.gamma_multiply(0.6));
+    // The composer, at the bottom.
+    let composer = egui::Rect::from_min_max(egui::pos2(left, rect.bottom() - 40.0), egui::pos2(right, rect.bottom() - 12.0));
+    painter.rect(composer, r, t.card, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+    bar(composer.left() + 10.0, composer.center().y - 3.0, 120.0, t.dim.gamma_multiply(0.6));
+    let send = egui::Rect::from_center_size(egui::pos2(composer.right() - 14.0, composer.center().y), egui::vec2(18.0, 18.0));
+    painter.rect_filled(send, r, t.tint(t.fg, 0.3));
+}
+
 /// The gradient styles as tiles, each drawn as it would be behind the window.
 fn gradient_gallery(ui: &mut egui::Ui, settings: &Settings, chosen: &mut Gradient) {
     const STYLES: [(Gradient, &str); 12] = [
@@ -408,7 +482,9 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
     let error = std::cell::RefCell::new(error);
     let error = std::rc::Rc::new(error);
     let (e1, e2) = (error.clone(), error);
+    let shown = snapshot.clone();
     let mut rows = vec![
+        wide("Preview", "Preview", "Pier with these settings: changes show here at once.", Box::new(move |ui| preview(ui, &shown))),
         wide("Theme", "Theme", "Each in its dark or light version, as chosen below.", Box::new(move |ui| theme_gallery(ui, look))),
         under(
             "Theme",

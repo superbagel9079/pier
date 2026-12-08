@@ -3,7 +3,7 @@
 //! only lays the pieces out.
 
 use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob};
-use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 
 /// A run of text with one style.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -23,7 +23,8 @@ pub enum Block {
     Quote(Vec<Span>),
     /// A list item: its nesting (1 = top level), its marker ("•", "3."), its text.
     Item(usize, String, Vec<Span>),
-    Code(String),
+    /// A block of code: its language as the answer names it (may be empty), its text.
+    Code(String, String),
     Rule,
 }
 
@@ -34,6 +35,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
     let (mut strong, mut em, mut link, mut quote) = (0, 0, 0, 0);
     let mut heading: Option<u8> = None;
     let mut code: Option<String> = None;
+    let mut language = String::new();
     // One entry per open list: the next number of an ordered list, None for bullets.
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut item: Option<(usize, String)> = None;
@@ -82,8 +84,18 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     out.push(Block::Item(depth, marker, trimmed(std::mem::take(&mut spans))));
                 }
             }
-            Event::Start(Tag::CodeBlock(_)) => code = Some(String::new()),
-            Event::End(TagEnd::CodeBlock) => out.push(Block::Code(code.take().unwrap_or_default().trim_end_matches('\n').to_owned())),
+            Event::Start(Tag::CodeBlock(kind)) => {
+                code = Some(String::new());
+                // "```rust,ignore" names rust.
+                language = match kind {
+                    CodeBlockKind::Fenced(info) => info.split([',', ' ']).next().unwrap_or_default().to_owned(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                let text = code.take().unwrap_or_default().trim_end_matches('\n').to_owned();
+                out.push(Block::Code(std::mem::take(&mut language), text));
+            }
             Event::Start(Tag::Strong) => strong += 1,
             Event::End(TagEnd::Strong) => strong -= 1,
             Event::Start(Tag::Emphasis) => em += 1,
@@ -103,7 +115,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
     }
     // A streamed answer stops anywhere: keep what is still open.
     if let Some(c) = code {
-        out.push(Block::Code(c.trim_end_matches('\n').to_owned()));
+        out.push(Block::Code(language, c.trim_end_matches('\n').to_owned()));
     } else if let Some((depth, marker)) = item {
         out.push(Block::Item(depth, marker, trimmed(spans)));
     } else if !spans.is_empty() {
@@ -193,19 +205,59 @@ pub fn show(ui: &mut egui::Ui, text: &str) {
                     ui.label(job);
                 });
             }
-            Block::Code(code) => {
-                let t = super::style::theme(ui);
-                let frame = egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(super::style::radius(ui));
-                frame.inner_margin(12.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(code).monospace());
-                });
-            }
+            Block::Code(language, code) => code_block(ui, language, code),
             Block::Rule => {
                 ui.separator();
             }
         }
     }
+}
+
+/// A block of code on a card: its language and a Copy button on a bar above it, its text coloured by kind of word for
+/// the languages egui knows (Rust, Python, JavaScript and TypeScript, shell, JSON, TOML, YAML, SQL, C and C++).
+fn code_block(ui: &mut egui::Ui, language: &str, code: &str) {
+    use egui_extras::syntax_highlighting::{CodeTheme, highlight};
+    let t = super::style::theme(ui);
+    let radius = super::style::radius(ui);
+    let frame = egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(radius);
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // The bar: the language, and Copy (Copied for a moment once clicked).
+        let top = egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 };
+        let bar = egui::Frame::new().fill(t.fg.gamma_multiply(0.04)).corner_radius(top).inner_margin(egui::Margin {
+            left: 12,
+            right: 4,
+            top: 2,
+            bottom: 2,
+        });
+        bar.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let name = if language.is_empty() { "text" } else { language };
+                ui.label(RichText::new(name).small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let id = egui::Id::NULL.with(("copied", code));
+                    let now = ui.input(|i| i.time);
+                    let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.5);
+                    let (icon, hint) = if copied { (super::icons::CHECK, "Copied") } else { (super::icons::COPY, "Copy") };
+                    if super::style::icon_button(ui, icon, hint, false).clicked() {
+                        ui.ctx().copy_text(code.to_owned());
+                        ui.data_mut(|d| d.insert_temp(id, now));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+                    }
+                });
+            });
+        });
+        let separator = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), separator, egui::Stroke::new(1.0, t.line));
+        egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let theme = CodeTheme::from_style(ui.style());
+            let mut job = highlight(ui.ctx(), ui.style(), &theme, code, language);
+            job.wrap.max_width = ui.available_width();
+            ui.add(egui::Label::new(job).selectable(true));
+        });
+    });
 }
 
 #[cfg(test)]
@@ -228,14 +280,14 @@ mod tests {
         assert!(matches!(&b[2], Block::Item(1, m, s) if m == "•" && plain(s) == "one"));
         assert!(matches!(&b[3], Block::Item(1, m, s) if m == "•" && plain(s) == "two"));
         assert!(matches!(&b[4], Block::Item(2, m, s) if m == "1." && plain(s) == "nested"));
-        assert_eq!(b[5], Block::Code("cargo test".into()));
+        assert_eq!(b[5], Block::Code("sh".into(), "cargo test".into()));
         assert!(matches!(&b[6], Block::Quote(s) if plain(s) == "careful"));
         assert_eq!(b[7], Block::Rule);
     }
 
     #[test]
     fn a_streamed_answer_cut_anywhere_keeps_its_text() {
-        assert!(matches!(&blocks("```rust\nfn main")[..], [Block::Code(c)] if c == "fn main"));
+        assert!(matches!(&blocks("```rust,ignore\nfn main")[..], [Block::Code(l, c)] if l == "rust" && c == "fn main"));
         assert!(matches!(&blocks("- first\n- sec")[..], [_, Block::Item(1, _, s)] if plain(s) == "sec"));
         assert!(matches!(&blocks("Hello **wor")[..], [Block::Paragraph(s)] if plain(s) == "Hello **wor"));
         assert!(blocks("").is_empty());
