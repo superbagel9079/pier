@@ -5,7 +5,7 @@
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
-use pier::settings::{self, AUTO_DENY, Corners, Gradient, Look, Material, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
+use pier::settings::{self, AUTO_DENY, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
 
 /// The pages: key, title, icon, group, what it is for.
 const PAGES: [(&str, &str, icons::Icon, &str, &str); 6] = [
@@ -368,6 +368,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         theme,
         text_size,
         corners,
+        motion,
         fold_runs,
         send_with_ctrl_enter,
         flash_when_done,
@@ -500,6 +501,14 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             "Buttons, menus, cards and fields.",
             Box::new(move |ui| {
                 style::segmented(ui, corners, &[(Corners::Square, "Square"), (Corners::Slight, "Slight"), (Corners::Round, "Round")]);
+            }),
+        ),
+        under(
+            "Window",
+            "Animations",
+            "Switches, menus, help and theme changes move briefly. Same as Windows follows its Animation effects setting.",
+            Box::new(move |ui| {
+                style::segmented(ui, motion, &[(Motion::System, "Same as Windows"), (Motion::On, "On"), (Motion::Off, "Off")]);
             }),
         ),
         under(

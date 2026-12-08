@@ -253,7 +253,7 @@ impl eframe::App for PierApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        motion::refresh(ui.ctx());
+        motion::refresh(ui.ctx(), self.settings.motion);
         if style::tick(ui.ctx(), &self.settings) {
             self.background_set = false; // the theme's change has ended: the window's own background follows it
         }

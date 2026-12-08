@@ -1,17 +1,23 @@
 //! Pier's motion: short and eased (80 to 200 ms, a quarter of a second for the theme), never in the way (a click acts
-//! at once, mid-animation), and none at all when Windows' "Animation effects" is off.
+//! at once, mid-animation), and none at all when the Animations setting says so (by default, as Windows' "Animation
+//! effects" does).
 
 use eframe::egui;
+use pier::settings::Motion;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Windows asks for no animation: everything lands at once.
-static REDUCED: AtomicBool = AtomicBool::new(false);
+/// Windows asks for no animation.
+static WINDOWS_STILL: AtomicBool = AtomicBool::new(false);
+/// The Animations setting: On, Off, or Windows' (neither).
+static ON: AtomicBool = AtomicBool::new(false);
+static OFF: AtomicBool = AtomicBool::new(false);
 /// Off-screen previews and tests: every frame drawn as it ends.
 static STILL: AtomicBool = AtomicBool::new(false);
 
-/// Whether Pier draws without motion.
+/// Whether Pier draws without motion: everything lands at once.
 pub fn reduced() -> bool {
-    REDUCED.load(Ordering::Relaxed) || STILL.load(Ordering::Relaxed)
+    let wanted_still = OFF.load(Ordering::Relaxed) || (!ON.load(Ordering::Relaxed) && WINDOWS_STILL.load(Ordering::Relaxed));
+    wanted_still || STILL.load(Ordering::Relaxed)
 }
 
 /// Previews and tests draw what an animation ends on.
@@ -20,9 +26,11 @@ pub fn still() {
     STILL.store(true, Ordering::Relaxed);
 }
 
-/// Once a frame: follows Windows' setting (Settings, Accessibility, Visual effects), and gives egui's own fades (menus,
-/// help) the same length as Pier's.
-pub fn refresh(ctx: &egui::Context) {
+/// Once a frame: follows the Animations setting `choice`, and with it Windows' (Settings, Accessibility, Visual
+/// effects), and gives egui's own fades (menus, help) the same length as Pier's.
+pub fn refresh(ctx: &egui::Context, choice: Motion) {
+    ON.store(choice == Motion::On, Ordering::Relaxed);
+    OFF.store(choice == Motion::Off, Ordering::Relaxed);
     // Asked again each second: the setting may change while Pier is open.
     let now = ctx.input(|i| i.time);
     let due = ctx.data_mut(|d| {
@@ -34,7 +42,7 @@ pub fn refresh(ctx: &egui::Context) {
         due
     });
     if due {
-        REDUCED.store(!windows_animates(), Ordering::Relaxed);
+        WINDOWS_STILL.store(!windows_animates(), Ordering::Relaxed);
     }
     let time = if reduced() { 0.001 } else { 0.12 };
     if ctx.global_style().animation_time != time {

@@ -439,7 +439,7 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     // Thin text came out greyer than titles of the same colour: a glyph's edges are drawn a little fuller (egui's own
     // curves are about 0.5 in dark and 1.0 in light).
     v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if dark { TEXT_GAMMA.0 } else { TEXT_GAMMA.1 });
-    // Over what answers a click, Pier's pointer in the accent (cursor.rs draws it).
+    // What answers a click says so to the pointer (cursor.rs keeps Windows' habit: the arrow).
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = false;
@@ -1280,6 +1280,8 @@ fn show_tip(response: &egui::Response, text: &str) {
         if let Some(detail) = &detail {
             ui.add(egui::Label::new(RichText::new(detail).font(small).color(t.dim)).wrap());
         }
+        // How the box shows: its first pass is only measured (invisible), then egui fades it in.
+        if ui.is_visible() { ui.opacity() } else { 0.0 }
     });
     if shown.is_some() {
         ctx.data_mut(|d| d.insert_temp(tip_key(), TipSeen { id: response.id, pass, since, at: now, slides }));
@@ -1304,7 +1306,9 @@ fn show_tip(response: &egui::Response, text: &str) {
             let x = anchor.center().x.clamp(b.left() + room, b.right() - room);
             (egui::pos2(x, b.bottom() + TIP_POINT), [egui::pos2(x - TIP_POINT, b.bottom()), egui::pos2(x + TIP_POINT, b.bottom())])
         };
-        let painter = ctx.layer_painter(shown.response.layer_id);
+        // The point shows as its box does: never alone, before the box is placed and faded in.
+        let mut painter = ctx.layer_painter(shown.response.layer_id);
+        painter.multiply_opacity(shown.inner);
         // Half a pixel into the box, so its border does not show across the point's base.
         let inset = (base[0].lerp(base[1], 0.5) - tip_at).normalized();
         painter.add(egui::Shape::convex_polygon(vec![base[0] + inset, tip_at, base[1] + inset], fill, Stroke::NONE));

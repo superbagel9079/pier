@@ -95,6 +95,16 @@ impl Material {
     }
 }
 
+/// Whether Pier's controls, menus and theme changes move.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Motion {
+    /// As Windows' "Animation effects" says.
+    System,
+    On,
+    Off,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Renderer {
@@ -112,6 +122,7 @@ pub struct Settings {
     /// Percent of the normal size.
     pub text_size: u16,
     pub corners: Corners,
+    pub motion: Motion,
     /// A finished run's steps fold into one line.
     pub fold_runs: bool,
     /// Ctrl+Enter sends and Enter makes a new line (instead of the other way round).
@@ -150,6 +161,7 @@ impl Default for Settings {
             theme: Theme::System,
             text_size: 100,
             corners: Corners::Square,
+            motion: Motion::System,
             fold_runs: true,
             send_with_ctrl_enter: false,
             flash_when_done: true,

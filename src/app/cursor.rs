@@ -1,5 +1,5 @@
 //! Pier's pointers: one family drawn for it, in the theme's text colour edged in its background's so it reads on
-//! anything, the accent only where it means something (what answers a click, a resize handle, Pi at work).
+//! anything; a red mark only on what cannot be used. What answers a click keeps the arrow, as in Windows.
 //!
 //! Windows draws the pointer, and winit only knows its own: each frame Pier takes the pointer egui asked for, leaves
 //! winit on the arrow (so it never changes it), and answers Windows' WM_SETCURSOR itself with its drawing.
@@ -10,8 +10,6 @@ use eframe::egui::{self, Color32, CursorIcon};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kind {
     Arrow,
-    /// What answers a click: the arrow in the accent.
-    Press,
     Text,
     Move,
     Across,
@@ -28,7 +26,6 @@ enum Kind {
 fn kind(icon: CursorIcon) -> Kind {
     use CursorIcon::*;
     match icon {
-        PointingHand => Kind::Press,
         Text | VerticalText => Kind::Text,
         Grab | Grabbing | Move | AllScroll => Kind::Move,
         ResizeHorizontal | ResizeEast | ResizeWest | ResizeColumn => Kind::Across,
@@ -50,7 +47,6 @@ const VIEW: f32 = 28.0;
 struct Ink {
     fg: Color32,
     edge: Color32,
-    accent: Color32,
     red: Color32,
 }
 
@@ -60,10 +56,10 @@ fn hex(c: Color32) -> String {
 
 /// `kind` as SVG, and its hot spot in the drawing's square.
 fn drawing(kind: Kind, ink: Ink) -> (String, (f32, f32)) {
-    let (f, e, a, r) = (hex(ink.fg), hex(ink.edge), hex(ink.accent), hex(ink.red));
-    let arrow = |fill: &str| {
+    let (f, e, r) = (hex(ink.fg), hex(ink.edge), hex(ink.red));
+    let arrow = || {
         format!(
-            "<path d='M5 3v15.5l4.2-3.9 2.9 6.4 2.6-1.2-2.9-6.2 5.9-.4z' fill='{fill}' stroke='{e}' stroke-width='1.5' stroke-linejoin='round'/>"
+            "<path d='M5 3v15.5l4.2-3.9 2.9 6.4 2.6-1.2-2.9-6.2 5.9-.4z' fill='{f}' stroke='{e}' stroke-width='1.5' stroke-linejoin='round'/>"
         )
     };
     // A line drawing edged in the background: drawn wide in it, then thin in the text colour.
@@ -73,17 +69,13 @@ fn drawing(kind: Kind, ink: Ink) -> (String, (f32, f32)) {
         )
     };
     let across = |turn: i32| {
-        let head = lines("M5 14h18M8 11l-3 3 3 3M20 11l3 3-3 3");
-        let bar = format!(
-            "<path d='M14 9v10' stroke='{e}' stroke-width='4' stroke-linecap='round'/><path d='M14 9v10' stroke='{a}' stroke-width='1.8' stroke-linecap='round'/>"
-        );
-        format!("<g transform='rotate({turn} 14 14)'>{head}{bar}</g>")
+        let both = lines("M5 14h18M8 11l-3 3 3 3M20 11l3 3-3 3M14 9v10");
+        format!("<g transform='rotate({turn} 14 14)'>{both}</g>")
     };
     let centre = (14.0, 14.0);
     let tip = (5.0, 3.0);
     match kind {
-        Kind::Arrow | Kind::Hidden => (arrow(&f), tip),
-        Kind::Press => (arrow(&a), tip),
+        Kind::Arrow | Kind::Hidden => (arrow(), tip),
         Kind::Text => (lines("M11 6h6M11 22h6M14 6v16"), centre),
         Kind::Move => (lines("M14 5v18M5 14h18M11 8l3-3 3 3M11 20l3 3 3-3M8 11l-3 3 3 3M20 11l3 3-3 3"), centre),
         Kind::Across => (across(0), centre),
@@ -92,15 +84,15 @@ fn drawing(kind: Kind, ink: Ink) -> (String, (f32, f32)) {
         Kind::DiagonalUp => (across(-45), centre),
         Kind::Busy => (
             format!(
-                "{}<circle cx='21' cy='21' r='4.5' fill='none' stroke='{e}' stroke-width='4'/><path d='M21 16.5a4.5 4.5 0 1 1-4.5 4.5' fill='none' stroke='{a}' stroke-width='2' stroke-linecap='round'/>",
-                arrow(&f)
+                "{}<circle cx='21' cy='21' r='4.5' fill='none' stroke='{e}' stroke-width='4'/><path d='M21 16.5a4.5 4.5 0 1 1-4.5 4.5' fill='none' stroke='{f}' stroke-width='2' stroke-linecap='round'/>",
+                arrow()
             ),
             tip,
         ),
         Kind::No => (
             format!(
                 "{}<circle cx='21' cy='21' r='5.5' fill='{e}'/><circle cx='21' cy='21' r='4' fill='none' stroke='{r}' stroke-width='1.6'/><path d='M18.2 23.8l5.6-5.6' stroke='{r}' stroke-width='1.6'/>",
-                arrow(&f)
+                arrow()
             ),
             tip,
         ),
@@ -132,7 +124,7 @@ pub fn take(ctx: &egui::Context, frame: &eframe::Frame) {
     let icon = ctx.output(|o| o.cursor_icon);
     let dark = ctx.global_style().visuals.dark_mode;
     let t = super::style::Theme::settled(dark);
-    let ink = Ink { fg: t.fg, edge: t.bg, accent: t.accent, red: t.red };
+    let ink = Ink { fg: t.fg, edge: t.bg, red: t.red };
     let px = (32.0 * ctx.native_pixels_per_point().unwrap_or(1.0)).round().clamp(16.0, 256.0) as u32;
     let inside = ctx.pointer_hover_pos().is_some();
     if imp::show(frame, kind(icon), ink, px, inside) {
@@ -288,23 +280,14 @@ mod tests {
     use super::*;
 
     fn ink() -> Ink {
-        Ink { fg: Color32::WHITE, edge: Color32::BLACK, accent: Color32::from_rgb(203, 166, 247), red: Color32::RED }
+        Ink { fg: Color32::WHITE, edge: Color32::BLACK, red: Color32::RED }
     }
 
     #[test]
     fn every_pointer_draws_with_its_hot_spot_on_the_drawing() {
-        for kind in [
-            Kind::Arrow,
-            Kind::Press,
-            Kind::Text,
-            Kind::Move,
-            Kind::Across,
-            Kind::UpDown,
-            Kind::DiagonalDown,
-            Kind::DiagonalUp,
-            Kind::Busy,
-            Kind::No,
-        ] {
+        for kind in
+            [Kind::Arrow, Kind::Text, Kind::Move, Kind::Across, Kind::UpDown, Kind::DiagonalDown, Kind::DiagonalUp, Kind::Busy, Kind::No]
+        {
             let (rgba, (x, y)) = render(kind, ink(), 32).expect("drawn");
             assert_eq!(rgba.len(), 32 * 32 * 4);
             let seen = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
@@ -317,9 +300,13 @@ mod tests {
     }
 
     #[test]
-    fn clickable_is_the_arrow_in_the_accent() {
-        assert_eq!(kind(CursorIcon::PointingHand), Kind::Press);
-        let (rgba, _) = render(Kind::Press, ink(), 32).unwrap();
-        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255 && (p[0], p[1], p[2]) == (203, 166, 247)));
+    fn clickable_keeps_the_arrow_and_nothing_takes_the_accent() {
+        assert_eq!(kind(CursorIcon::PointingHand), Kind::Arrow);
+        // Only the text colour, its edge and, on what cannot be used, red.
+        for k in [Kind::Arrow, Kind::Across, Kind::Busy] {
+            let (rgba, _) = render(k, ink(), 32).unwrap();
+            let solid: Vec<_> = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).map(|p| (p[0], p[1], p[2])).collect();
+            assert!(solid.iter().all(|&c| c == (255, 255, 255) || c == (0, 0, 0) || c.0 == c.1 && c.1 == c.2), "{k:?}");
+        }
     }
 }
