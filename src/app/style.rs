@@ -368,6 +368,8 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     // What is chosen (a conversation, a menu's current choice): a quiet tint, the text stays as it is (M2).
     v.selection.bg_fill = t.tint(t.accent, 0.22);
     v.selection.stroke = Stroke::new(1.0, t.fg);
+    // The text cursor in the theme's accent, not egui's own blue.
+    v.text_cursor.stroke = Stroke::new(2.0, t.accent);
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = false;
     v.striped = false;
@@ -978,8 +980,9 @@ fn show_tip(response: &egui::Response, text: &str) {
     let aligns: &'static [egui::RectAlign] = if rect.right() <= 56.0 { &BESIDE } else { &UNDER };
     let dark = ctx.global_style().visuals.dark_mode;
     let t = Theme::of(dark);
-    let fill = if dark { mix(t.card, t.fg, 0.08) } else { t.card };
-    let edge = Stroke::new(1.0, if dark { mix(fill, t.fg, 0.06) } else { t.line });
+    // The theme's card lit with its accent, as what is chosen is: every theme shows in it, the neutral ones too.
+    let fill = mix(if dark { mix(t.card, t.fg, 0.05) } else { t.card }, t.accent, if dark { 0.14 } else { 0.08 });
+    let edge = Stroke::new(1.0, mix(fill, t.accent, if dark { 0.35 } else { 0.30 }));
     let frame = egui::Frame::new().fill(fill).stroke(edge).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).shadow(Shadow {
         offset: [0, 6],
         blur: 20,
@@ -1003,7 +1006,7 @@ fn show_tip(response: &egui::Response, text: &str) {
                 for k in &keys {
                     let g = ui.painter().layout_no_wrap(k.clone(), egui::FontId::proportional(11.0), t.dim);
                     let (r, _) = ui.allocate_exact_size(egui::vec2((g.size().x + 10.0).max(18.0), 18.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 4, mix(fill, t.fg, 0.10));
+                    ui.painter().rect_filled(r, 4, mix(fill, t.accent, 0.22));
                     ui.painter().galley(r.center() - g.size() / 2.0, g, t.dim);
                 }
             }

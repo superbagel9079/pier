@@ -268,6 +268,26 @@ fn preview() {
         hovered.run_steps(40);
         save(&mut hovered, name);
     }
+    // The same help in coloured themes: it takes each theme's colours.
+    for (name, look, dark) in [
+        ("tip-github", pier::settings::Look::Github, true),
+        ("tip-tokyo", pier::settings::Look::TokyoNight, true),
+        ("tip-gruvbox", pier::settings::Look::Gruvbox, true),
+        ("tip-solarized-light", pier::settings::Look::Solarized, false),
+    ] {
+        let mut hovered = harness(
+            egui::vec2(1200.0, 820.0),
+            dark,
+            |_| {},
+            |app| {
+                tabs(true)(app);
+                app.settings.look = look;
+            },
+        );
+        hovered.hover_at(egui::pos2(30.0, 28.0));
+        hovered.run_steps(40);
+        save(&mut hovered, name);
+    }
     // Settings scrolled half way: the page fades out at both edges, with no scrollbar.
     let mut scrolled = harness(egui::vec2(1200.0, 700.0), true, page("appearance"), |app| app.settings_open = true);
     scrolled.hover_at(egui::pos2(700.0, 400.0));
