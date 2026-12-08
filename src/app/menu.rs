@@ -30,14 +30,20 @@ fn frame(ui: &egui::Ui) -> egui::Frame {
     })
 }
 
-/// A menu's corners: the Corners setting's, a little rounder (it floats over the page).
+/// A menu's corners: the Corners setting's (square stays square).
 fn radius(ui: &egui::Ui) -> u8 {
-    style::radius(ui).saturating_add(4).min(10)
+    style::radius(ui)
 }
 
-/// A row's corners, inside the menu's.
+/// A row's corners, inside the menu's and concentric with them: the menu's less its margin.
 fn row_radius(ui: &egui::Ui) -> u8 {
-    radius(ui).saturating_sub(3).max(2)
+    inner_radius(radius(ui), MARGIN as u8)
+}
+
+/// The corners of a box `inset` inside one with corners of `outer`: the same curve's centre, never square unless the
+/// outer one is.
+pub fn inner_radius(outer: u8, inset: u8) -> u8 {
+    if outer == 0 { 0 } else { outer.saturating_sub(inset).max(2) }
 }
 
 /// `button`, and its menu under it while open (a click on it opens and closes it). `content` closes the menu with
@@ -213,7 +219,7 @@ impl<'a> Item<'a> {
         let mut end = rect.right() - PAD;
         for g in caps.into_iter().rev() {
             let cap = egui::Rect::from_min_max(egui::pos2(end - cap_width(&g), line - 9.0), egui::pos2(end, line + 9.0));
-            painter.rect_filled(cap, 4, mix(t.card, t.accent, 0.22));
+            painter.rect_filled(cap, style::radius(ui).min(4), mix(t.card, t.accent, 0.22));
             painter.galley(cap.center() - g.size() / 2.0, g, t.dim);
             end = cap.left() - 3.0;
         }

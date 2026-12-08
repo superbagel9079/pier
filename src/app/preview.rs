@@ -269,16 +269,22 @@ fn preview() {
     open.run_steps(3);
     save(&mut open, "dropdown-open");
     // Pier's menus open: options that say what they do (Material), the permission mode with its help and action.
-    let mut material = harness(egui::vec2(1200.0, 1900.0), true, page("appearance"), |app| app.settings_open = true);
-    material.get_by_label("Solid").click();
-    material.run_steps(3);
-    save(&mut material, "menu-material");
+    // In Square and in Round corners: the menu, its rows and the segmented controls follow the setting.
+    for (name, corners) in [("menu-material", pier::settings::Corners::Square), ("menu-material-round", pier::settings::Corners::Round)] {
+        let mut material = harness(egui::vec2(1200.0, 1900.0), true, page("appearance"), move |app| {
+            app.settings_open = true;
+            app.settings.corners = corners;
+        });
+        material.get_by_label("Solid").click();
+        material.run_steps(3);
+        save(&mut material, name);
+    }
     let mut mode = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(true));
     mode.get_all_by_label("Supervised").last().expect("the mode picker").click();
     mode.run_steps(3);
     save(&mut mode, "menu-mode");
     // The folder picker: marks, paths, the action with its keys; past eight folders, a filter, here with "pi" typed.
-    for (name, count, typed) in [("menu-folder", 3, ""), ("menu-folder-filter", 11, "pi")] {
+    for (name, count, typed) in [("menu-folder-empty", 0, ""), ("menu-folder", 3, ""), ("menu-folder-filter", 11, "pi")] {
         let mut folders = harness(
             egui::vec2(1200.0, 820.0),
             true,

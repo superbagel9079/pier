@@ -122,8 +122,9 @@ impl PierApp {
                                     if !folders.is_empty() {
                                         menu::separator(ui);
                                     }
-                                    let other =
-                                        menu::Item::new("Other folder…").chosen(false).icon(icons::FOLDER_PLUS).keys(&["Ctrl", "O"]);
+                                    let other = menu::Item::new("Other folder…").icon(icons::FOLDER_PLUS).keys(&["Ctrl", "O"]);
+                                    // Lined up with the folders' marks when there are some; alone, flush left.
+                                    let other = if folders.is_empty() { other } else { other.chosen(false) };
                                     if other.show(ui).clicked() {
                                         if let Some(f) = pick_folder() {
                                             page.folder = Some(f);

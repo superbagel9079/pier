@@ -357,8 +357,7 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     v.window_fill = t.card;
     v.window_stroke = Stroke::new(1.0, t.line);
     v.window_corner_radius = corner;
-    // Menus float over the page: a little rounder than the rest (app/menu.rs draws Pier's own the same way).
-    v.menu_corner_radius = CornerRadius::same(radius.saturating_add(4).min(10));
+    v.menu_corner_radius = corner;
     v.window_shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 40 }) };
     v.popup_shadow = Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 100 } else { 30 }) };
     v.faint_bg_color = t.card;
@@ -826,10 +825,18 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
     let t = theme(ui);
     // The tint goes behind once the options' size is known; a Frame here would stretch to the whole row.
     let behind = ui.painter().add(egui::Shape::Noop);
+    // The chosen option sits INSET in from every side of the tint, its corners concentric with the tint's.
+    const INSET: f32 = 3.0;
+    let outer = radius(ui);
+    let inner = super::menu::inner_radius(outer, INSET as u8);
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
-        ui.add_space(1.0);
+        let w = &mut ui.visuals_mut().widgets;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            state.corner_radius = CornerRadius::same(inner);
+        }
+        ui.add_space(INSET);
         let mut order: Vec<_> = options.iter().collect();
         // A right-to-left row (a setting's control) lays out the last first.
         if ui.layout().prefer_right_to_left() {
@@ -846,10 +853,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
                 *value = v;
             }
         }
-        ui.add_space(1.0);
+        ui.add_space(INSET);
     });
-    let rect = row.response.rect.expand2(egui::vec2(0.0, 3.0));
-    ui.painter().set(behind, egui::Shape::rect_filled(rect, radius(ui), t.tint(t.accent, 0.08)));
+    let rect = row.response.rect.expand2(egui::vec2(0.0, INSET));
+    ui.painter().set(behind, egui::Shape::rect_filled(rect, outer, t.tint(t.accent, 0.08)));
     row.response
 }
 
@@ -1013,12 +1020,14 @@ fn show_tip(response: &egui::Response, text: &str) {
     let fill = mix(if dark { mix(t.card, t.fg, 0.05) } else { t.card }, t.accent, if dark { 0.14 } else { 0.08 });
     // A neutral edge: the colour is in the fill only.
     let edge = Stroke::new(1.0, if dark { mix(fill, t.fg, 0.07) } else { t.line });
-    let frame = egui::Frame::new().fill(fill).stroke(edge).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).shadow(Shadow {
-        offset: [0, 6],
-        blur: 20,
-        spread: 0,
-        color: Color32::from_black_alpha(if dark { 110 } else { 36 }),
-    });
+    // The Corners setting's radius, as every box.
+    let corner = ctx.global_style().visuals.widgets.noninteractive.corner_radius;
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(edge)
+        .corner_radius(corner)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .shadow(Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 36 }) });
     tip.popup = tip.popup.anchor(anchor).align(aligns[0]).align_alternatives(aligns).frame(frame);
     let (main, detail, keys) = tip_parts(text);
     let shown = tip.show(|ui| {
@@ -1036,7 +1045,7 @@ fn show_tip(response: &egui::Response, text: &str) {
                 for k in &keys {
                     let g = ui.painter().layout_no_wrap(k.clone(), egui::FontId::proportional(11.0), t.dim);
                     let (r, _) = ui.allocate_exact_size(egui::vec2((g.size().x + 10.0).max(18.0), 18.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 4, mix(fill, t.accent, 0.22));
+                    ui.painter().rect_filled(r, corner.nw.min(4), mix(fill, t.accent, 0.22));
                     ui.painter().galley(r.center() - g.size() / 2.0, g, t.dim);
                 }
             }
