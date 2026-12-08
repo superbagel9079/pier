@@ -6,7 +6,7 @@ use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, RichText};
 use pier::settings::{
-    self, AUTO_DENY, Corners, Dithering, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme,
+    self, AUTO_DENY, Backdrop, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme,
 };
 
 /// The pages: key, title, icon, group, what it is for.
@@ -348,7 +348,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
     let snapshot = s.clone();
     // Rows shown only while another setting is on.
     let see_through = snapshot.material.see_through();
-    let dithered = snapshot.dithering.visible();
+    let picture = snapshot.backdrop == Backdrop::Picture;
     let row = |page, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row { page, section: "", wide: false, title, help, control };
     let under = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
         page: "appearance",
@@ -384,8 +384,10 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         gradient,
         gradient_intensity,
         gradient_colors,
-        dithering,
-        dither_size,
+        dither,
+        gradient_drift,
+        backdrop,
+        backdrop_image,
         material,
         opacity,
         gradient_around,
@@ -435,11 +437,43 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             }),
         ));
     }
+    rows.push(under(
+        "Gradient",
+        "Backdrop",
+        "A gradient, or a picture (Windows' wallpaper or one of yours) blurred and veiled by the theme.",
+        Box::new(move |ui| {
+            style::segmented(ui, backdrop, &[(Backdrop::Gradient, "Gradient"), (Backdrop::Picture, "Picture")]);
+        }),
+    ));
+    if picture {
+        rows.push(under(
+            "Gradient",
+            "Picture",
+            "Windows' wallpaper follows the desktop's; Intensity sets how much of it shows.",
+            Box::new(move |ui| {
+                let pick = || {
+                    rfd::FileDialog::new()
+                        .set_title("Choose the backdrop picture")
+                        .add_filter("Images", &["jpg", "jpeg", "png", "bmp"])
+                        .pick_file()
+                        .map(|path| path.to_string_lossy().into_owned())
+                };
+                let mut own = backdrop_image.is_some();
+                if own && ui.button("Choose…").tip(backdrop_image.as_deref().unwrap_or_default()).clicked() {
+                    *backdrop_image = pick().or(backdrop_image.take());
+                }
+                style::segmented(ui, &mut own, &[(false, "Wallpaper"), (true, "Your picture")]);
+                if own != backdrop_image.is_some() {
+                    *backdrop_image = if own { pick() } else { None };
+                }
+            }),
+        ));
+    }
     rows.extend([
         wide(
             "Gradient",
             "Gradient",
-            "Behind the conversation, and around the window if you like.",
+            "Behind the conversation, and around the window if you like; also while the picture loads.",
             Box::new(move |ui| gradient_gallery(ui, &snapshot, gradient)),
         ),
         under(
@@ -469,36 +503,20 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         under(
             "Gradient",
             "Dithering",
-            "Smooth hides the bands between the gradient's shades. The others draw it as a pattern of pixels or dots.",
+            "Smooths the gradient: no visible bands between its shades. Invisible otherwise.",
             Box::new(move |ui| {
-                let options = [
-                    (Dithering::Off, "Off"),
-                    (Dithering::Smooth, "Smooth"),
-                    (Dithering::Pixels, "Pixels"),
-                    (Dithering::Halftone, "Halftone"),
-                    (Dithering::Grain, "Grain"),
-                ];
-                let details = [
-                    "The gradient as drawn: bands may show.",
-                    "A faint noise: no bands, nothing else seen.",
-                    "An ordered grid, as old screens drew greys.",
-                    "Dots that grow with the light, as in print.",
-                    "Scattered pixels, a fine sand.",
-                ];
-                style::dropdown_described(ui, dithering, &options, &details);
+                style::switch(ui, dither, "Dithering");
+            }),
+        ),
+        under(
+            "Gradient",
+            "Drift",
+            "The gradient's light moves, very slowly. Not while Animations are off.",
+            Box::new(move |ui| {
+                style::switch(ui, gradient_drift, "Drift");
             }),
         ),
     ]);
-    if dithered {
-        rows.push(under(
-            "Gradient",
-            "Pattern size",
-            "How large its pixels are; a halftone's dots are four of them apart.",
-            Box::new(move |ui| {
-                style::slider(ui, dither_size, 1..=6, "Pattern size");
-            }),
-        ));
-    }
     rows.extend([
         under(
             "Gradient",

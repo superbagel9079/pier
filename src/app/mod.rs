@@ -12,6 +12,7 @@ mod menu;
 mod motion;
 mod new_page;
 mod palette;
+mod picture;
 #[cfg(test)]
 mod preview;
 mod queue_view;

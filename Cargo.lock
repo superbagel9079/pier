@@ -1514,6 +1514,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2421,6 +2423,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "egui_kittest",
+ "image",
  "png 0.18.1",
  "pulldown-cmark",
  "raw-window-handle",

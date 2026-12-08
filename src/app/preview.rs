@@ -149,6 +149,23 @@ fn save(harness: &mut Harness<'_>, name: &str) {
     image.save(dir.join(format!("{name}.png"))).expect("saved");
 }
 
+/// A small wallpaper: a sky from blue to orange, a sun, dark hills.
+fn sunset() -> image::RgbaImage {
+    let (w, h) = (480, 300);
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let (x, y) = (x as f32 / w as f32, y as f32 / h as f32);
+        let hill = 0.68 + 0.08 * (x * 7.0).sin() + 0.05 * (x * 13.0 + 1.0).cos();
+        if y > hill {
+            image::Rgba([24, 52, 40, 255])
+        } else {
+            let sun = (-(((x - 0.7) / 0.08).powi(2) + ((y - 0.55) / 0.08).powi(2))).exp();
+            let sky = |a: f32, b: f32| a + (b - a) * y;
+            let c = |base: f32, lit: f32| (base + (lit - base) * sun).clamp(0.0, 255.0) as u8;
+            image::Rgba([c(sky(40.0, 240.0), 255.0), c(sky(90.0, 140.0), 220.0), c(sky(200.0, 90.0), 120.0), 255])
+        }
+    })
+}
+
 /// Settings shown on the page `key`.
 fn page(key: &'static str) -> impl Fn(&egui::Context) {
     move |ctx| {
@@ -257,21 +274,21 @@ fn preview() {
         app.settings.gradient_intensity = 40;
         app.settings.gradient_around = false;
     });
-    // A vivid gradient with and without dithering: the bands between its shades, then none; then the patterns.
-    use pier::settings::{Dithering, Gradient};
-    for (name, dithering, gradient, size) in [
-        ("gradient-banded", Dithering::Off, Gradient::Glow, 2),
-        ("gradient-dithered", Dithering::Smooth, Gradient::Glow, 2),
-        ("gradient-pixels", Dithering::Pixels, Gradient::Aurora, 2),
-        ("gradient-halftone", Dithering::Halftone, Gradient::Mesh, 2),
-        ("gradient-grain", Dithering::Grain, Gradient::Glow, 2),
-        ("gradient-pixels-large", Dithering::Pixels, Gradient::Prism, 4),
-    ] {
+    // A vivid gradient with and without dithering: the bands between its shades, then none.
+    for (name, dither) in [("gradient-banded", false), ("gradient-dithered", true)] {
         shoot(name, egui::vec2(1200.0, 820.0), true, move |app| {
-            app.settings.gradient = gradient;
-            app.settings.gradient_intensity = if dithering.visible() { 30 } else { 60 };
-            app.settings.dithering = dithering;
-            app.settings.dither_size = size;
+            app.settings.gradient = pier::settings::Gradient::Glow;
+            app.settings.gradient_intensity = 60;
+            app.settings.dither = dither;
+        });
+    }
+    // The picture backdrop, a made-up wallpaper (a sunset over hills), under the dark and the light theme.
+    for (name, dark) in [("backdrop-picture-dark", true), ("backdrop-picture-light", false)] {
+        let wallpaper = |ctx: &egui::Context| super::picture::show(ctx, sunset());
+        shoot_on(name, egui::vec2(1200.0, 820.0), dark, wallpaper, |app| {
+            tabs(false)(app);
+            app.settings.backdrop = pier::settings::Backdrop::Picture;
+            app.settings.gradient_intensity = 30;
         });
     }
     // A dropdown open: its menu as wide as its button.

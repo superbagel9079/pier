@@ -4,7 +4,7 @@
 
 use super::icons;
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Shadow, Stroke, TextStyle};
-use pier::settings::{self, Dithering, Gradient, Look, Settings};
+use pier::settings::{self, Backdrop, Gradient, Look, Settings};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -567,8 +567,8 @@ pub fn backdrop(ui: &egui::Ui) -> egui::layers::ShapeIdx {
     ui.ctx().layer_painter(egui::LayerId::background()).add(egui::Shape::Noop)
 }
 
-/// The window's backdrop: the background colour, and the gradient (pier-interface's) over `lit`, the whole window or
-/// only the conversation when it does not go around, dithered if asked.
+/// The window's backdrop: the background colour, and over `lit` (the whole window, or only the conversation when it
+/// does not go around) the gradient (pier-interface's, dithered and drifting if asked) or the picture.
 /// `see_through`: the window was made see-through when it opened, so the material shows under what is not opaque.
 pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings, lit: egui::Rect, see_through: bool) {
     let t = theme(ui);
@@ -586,21 +586,67 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
         Some((old, k)) => vec![(old, keep * (1.0 - k)), (s, keep * k)],
         None => vec![(s, keep)],
     };
+    let ctx = ui.ctx();
     for (s, share) in layers {
-        if s.dithering.visible() && s.gradient != Gradient::Off {
-            shapes.push(dotted(ui.ctx(), &t, s, lit, share));
+        // The picture once read; the gradient meanwhile.
+        if s.backdrop == Backdrop::Picture
+            && let Some(texture) = super::picture::texture(ctx, s.backdrop_image.as_deref())
+        {
+            shapes.push(picture(&texture, lit, Color32::WHITE.gamma_multiply(share * picture_share(&t, s))));
             continue;
         }
-        let mut gradient = gradient_mesh(&t, s, lit, 48, 0.0);
+        let drifting = s.gradient_drift && s.gradient != Gradient::Off && !super::motion::reduced();
+        let time = drifting.then(|| {
+            // A tenth of a second is under a pixel of the light's way.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.input(|i| i.time)
+        });
+        let mut gradient = gradient_mesh_at(&t, s, lit, 48, 0.0, time);
         for v in &mut gradient.vertices {
             v.color = v.color.gamma_multiply(share);
         }
-        if s.dithering == Dithering::Smooth && s.gradient != Gradient::Off {
-            dither(ui.ctx(), &mut gradient, &t);
+        if s.dither && s.gradient != Gradient::Off {
+            dither(ctx, &mut gradient, &t);
         }
         shapes.push(gradient.into());
     }
-    ui.ctx().layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
+    ctx.layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
+}
+
+/// How much of the picture shows through the theme's veil: from the Intensity setting, less over a light background
+/// (a picture lit up to white turns grey).
+fn picture_share(t: &Theme, s: &Settings) -> f32 {
+    let amount = f32::from(s.gradient_intensity) / 100.0;
+    if is_dark(t) { (0.1 + 1.2 * amount).min(0.85) } else { (0.08 + 0.8 * amount).min(0.6) }
+}
+
+/// `texture` over `rect`, covering it: cut to its proportions, centred.
+fn picture(texture: &egui::TextureHandle, rect: egui::Rect, tint: Color32) -> egui::Shape {
+    let [w, h] = texture.size();
+    let (image, area) = (w as f32 / h.max(1) as f32, rect.aspect_ratio());
+    let uv = if image > area {
+        let part = area / image;
+        egui::Rect::from_min_max(egui::pos2((1.0 - part) / 2.0, 0.0), egui::pos2((1.0 + part) / 2.0, 1.0))
+    } else {
+        let part = image / area;
+        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - part) / 2.0), egui::pos2(1.0, (1.0 + part) / 2.0))
+    };
+    egui::Shape::image(texture.id(), rect, uv, tint)
+}
+
+fn is_dark(t: &Theme) -> bool {
+    u16::from(t.bg.r()) + u16::from(t.bg.g()) + u16::from(t.bg.b()) <= 3 * 128
+}
+
+/// Where the light at `(u, v)` has drifted to `time` seconds in: the window's plane bent by two slow waves (47 and
+/// 59 seconds), not at all at the start; a few hundredths of the window at most.
+fn drift(u: f32, v: f32, time: f64) -> (f32, f32) {
+    use std::f64::consts::TAU;
+    let (a, b) = ((time / 47.0).fract() * TAU, (time / 59.0).fract() * TAU);
+    let (a, b) = (a as f32, b as f32);
+    let du = 0.06 * ((a + 2.0 * v).sin() - (2.0 * v).sin());
+    let dv = 0.05 * ((b + 1.7 * u).sin() - (1.7 * u).sin());
+    (u + du, v + dv)
 }
 
 /// The gradient's two colours: the theme's (its accent and its links' colour), or the two of the settings.
@@ -643,13 +689,20 @@ fn gradient_light(style: Gradient, u: f32, v: f32) -> (f32, f32) {
 /// The gradient over `rect` as a mesh of `n` × `n` cells, at least as strong as `least` (the gallery's small tiles
 /// must show their style however faint the window's is).
 pub fn gradient_mesh(t: &Theme, s: &Settings, rect: egui::Rect, n: usize, least: f32) -> egui::Mesh {
+    gradient_mesh_at(t, s, rect, n, least, None)
+}
+
+/// The gradient as `gradient_mesh` draws it, its light drifted to `time` seconds in if given.
+fn gradient_mesh_at(t: &Theme, s: &Settings, rect: egui::Rect, n: usize, least: f32, time: Option<f64>) -> egui::Mesh {
     let (first, second) = gradient_colors(t, s);
-    let strength = gradient_strength(t, s).max(least);
+    // A dark background takes light; a light one would turn grey with as much, so it takes a quarter.
+    let strength = (f32::from(s.gradient_intensity) / 100.0 * if is_dark(t) { 1.0 } else { 0.25 }).max(least);
     let mut mesh = egui::Mesh::default();
     for j in 0..=n {
         for i in 0..=n {
             let (u, v) = (i as f32 / n as f32, j as f32 / n as f32);
-            let (amount, which) = gradient_light(s.gradient, u, v);
+            let (lu, lv) = time.map_or((u, v), |time| drift(u, v, time));
+            let (amount, which) = gradient_light(s.gradient, lu, lv);
             let color = mix(t.bg, mix(first, second, which), (amount * strength).min(1.0));
             mesh.colored_vertex(rect.lerp_inside(egui::vec2(u, v)), color);
         }
@@ -662,118 +715,6 @@ pub fn gradient_mesh(t: &Theme, s: &Settings, rect: egui::Rect, n: usize, least:
         }
     }
     mesh
-}
-
-/// How much of its colours the gradient lays over the background at its lightest: the Intensity setting. A dark
-/// background takes light; a light one would turn grey with as much, so it takes a quarter.
-fn gradient_strength(t: &Theme, s: &Settings) -> f32 {
-    let dark = u16::from(t.bg.r()) + u16::from(t.bg.g()) + u16::from(t.bg.b()) <= 3 * 128;
-    f32::from(s.gradient_intensity) / 100.0 * if dark { 1.0 } else { 0.25 }
-}
-
-/// The gradient over `rect` dithered as a pattern (Pixels, Halftone, Grain): each pixel or dot either the background
-/// or an ink of the gradient's colour, as many lit as its light. Drawn once into a texture, one texel per pattern
-/// pixel shown sharp, and again only when the window's size, the theme or the settings change.
-fn dotted(ctx: &egui::Context, t: &Theme, s: &Settings, rect: egui::Rect, share: f32) -> egui::Shape {
-    let ppp = ctx.pixels_per_point();
-    // On the screen's pixels, so each pattern pixel is whole.
-    let (left, top) = ((rect.left() * ppp).round(), (rect.top() * ppp).round());
-    let (w, h) = (((rect.right() * ppp).round() - left).max(1.0) as usize, ((rect.bottom() * ppp).round() - top).max(1.0) as usize);
-    let size = usize::from(s.dither_size.clamp(1, 8));
-    let texel = if s.dithering == Dithering::Halftone { 1 } else { size };
-    let (cols, rows) = (w.div_ceil(texel), h.div_ceil(texel));
-    let (first, second) = gradient_colors(t, s);
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (s.dithering as u8, s.gradient as u8, size, w, h, t.bg, first, second, s.gradient_intensity).hash(&mut hasher);
-        hasher.finish()
-    };
-    // The last two drawn: a gradient and the one replacing it.
-    let id = egui::Id::NULL.with("pier_dotted");
-    let kept = ctx.data_mut(|d| d.get_temp::<Vec<(u64, egui::TextureHandle)>>(id)).unwrap_or_default();
-    let texture = match kept.iter().find(|(k, _)| *k == key) {
-        Some((_, texture)) => texture.clone(),
-        None => {
-            let image = dots(t, s, (w, h), texel, size);
-            let texture = ctx.load_texture("dotted gradient", image, egui::TextureOptions::NEAREST);
-            let mut kept = kept;
-            kept.insert(0, (key, texture.clone()));
-            kept.truncate(2);
-            ctx.data_mut(|d| d.insert_temp(id, kept));
-            texture
-        }
-    };
-    let shown = egui::Rect::from_min_size(egui::pos2(left, top) / ppp, egui::vec2(w as f32, h as f32) / ppp);
-    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(w as f32 / (cols * texel) as f32, h as f32 / (rows * texel) as f32));
-    egui::Shape::image(texture.id(), shown, uv, Color32::WHITE.gamma_multiply(share))
-}
-
-/// The pattern's pixels for a gradient `w` × `h` screen pixels, one per `texel` square; `size`: the pattern's pixel.
-fn dots(t: &Theme, s: &Settings, (w, h): (usize, usize), texel: usize, size: usize) -> egui::ColorImage {
-    let (first, second) = gradient_colors(t, s);
-    let strength = gradient_strength(t, s);
-    // The ink is stronger than the gradient (so it shows), and lit as much less often (so it is as bright overall);
-    // never so strong that text over it is hard to read.
-    let ink_share = (1.5 * strength).clamp(0.25, 0.45);
-    let ink = |which: f32| mix(t.bg, mix(first, second, which), ink_share);
-    let light = |x: f32, y: f32| {
-        let (amount, which) = gradient_light(s.gradient, x / w as f32, y / h as f32);
-        ((amount * strength).min(1.0) / ink_share, which)
-    };
-    let (cols, rows) = (w.div_ceil(texel), h.div_ceil(texel));
-    let mut pixels = vec![Color32::TRANSPARENT; cols * rows];
-    match s.dithering {
-        Dithering::Halftone => {
-            // Dots on a grid turned 45°, `period` apart, each as large as the light at its centre.
-            let period = 4.0 * size as f32;
-            let half = std::f32::consts::FRAC_1_SQRT_2;
-            for y in 0..rows {
-                for x in 0..cols {
-                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                    let (a, b) = ((px - py) * half, (px + py) * half);
-                    let (ca, cb) = (((a / period).floor() + 0.5) * period, ((b / period).floor() + 0.5) * period);
-                    let (density, which) = light((ca + cb) * half, (cb - ca) * half);
-                    let d2 = ((a - ca).powi(2) + (b - cb).powi(2)) / (period * period);
-                    if density > std::f32::consts::PI * d2 {
-                        pixels[y * cols + x] = ink(which);
-                    }
-                }
-            }
-        }
-        _ => {
-            for y in 0..rows {
-                for x in 0..cols {
-                    let (density, which) = light((x as f32 + 0.5) * texel as f32, (y as f32 + 0.5) * texel as f32);
-                    let threshold = if s.dithering == Dithering::Pixels { bayer(x, y) } else { grain(x, y) };
-                    if density > threshold {
-                        pixels[y * cols + x] = ink(which);
-                    }
-                }
-            }
-        }
-    }
-    egui::ColorImage::new([cols, rows], pixels)
-}
-
-/// The ordered dither's threshold at a pixel (Bayer, 8 × 8), 0 to 1: each of 64 levels once in every 8 × 8 square.
-fn bayer(x: usize, y: usize) -> f32 {
-    let (x, y) = (x & 7, y & 7);
-    let crossed = x ^ y;
-    let mut rank = 0;
-    for bit in 0..3 {
-        rank |= ((crossed >> bit) & 1) << (5 - 2 * bit) | ((y >> bit) & 1) << (4 - 2 * bit);
-    }
-    (rank as f32 + 0.5) / 64.0
-}
-
-/// White noise at a pixel, 0 to 1: a hash, so the sand has no pattern at all.
-fn grain(x: usize, y: usize) -> f32 {
-    let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2C1B_3C6D);
-    h ^= h >> 12;
-    (h & 0xFFFF) as f32 / 65_536.0
 }
 
 /// Draws `mesh` (the gradient) through a tile of noise, one texel per screen pixel, so the rounding to 8 bits falls
@@ -1197,7 +1138,7 @@ pub fn change_settings(ctx: &egui::Context, before: &Settings, s: &Settings) {
     if from != to {
         *FADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Fade { from, start: std::time::Instant::now() });
     }
-    if (before.gradient, before.gradient_colors) != (s.gradient, s.gradient_colors) {
+    if (before.gradient, before.gradient_colors, before.backdrop) != (s.gradient, s.gradient_colors, s.backdrop) {
         *GRADIENT_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((before.clone(), std::time::Instant::now()));
     }
 }
@@ -1545,6 +1486,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_light_drifts_a_little_from_where_it_starts() {
+        assert_eq!(drift(0.3, 0.7, 0.0), (0.3, 0.7), "at the start, where the style puts it");
+        for time in [5.0, 20.0, 40.0, 1e6] {
+            let (u, v) = drift(0.3, 0.7, time);
+            assert!((u - 0.3).abs() <= 0.12 && (v - 0.7).abs() <= 0.1, "{time} s: ({u}, {v})");
+        }
+        assert_ne!(drift(0.3, 0.7, 20.0), (0.3, 0.7), "it moves");
+    }
+
+    #[test]
     fn a_hint_splits_into_text_detail_and_keys() {
         let keys = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(tip_parts("New conversation (Ctrl+T)"), ("New conversation".into(), None, keys(&["Ctrl", "T"])));
@@ -1570,15 +1521,6 @@ mod tests {
             assert_eq!(alphas[0], 255);
             assert_eq!(alphas.last(), Some(&0));
         });
-    }
-
-    #[test]
-    fn the_ordered_pattern_holds_each_of_its_64_levels_once() {
-        let mut ranks: Vec<u32> = (0..8).flat_map(|y| (0..8).map(move |x| (super::bayer(x, y) * 64.0) as u32)).collect();
-        ranks.sort_unstable();
-        assert_eq!(ranks, (0..64).collect::<Vec<_>>());
-        // Neighbours are far apart in rank: no clumps.
-        assert!((super::bayer(0, 0) - super::bayer(1, 0)).abs() >= 0.5);
     }
 
     #[test]
