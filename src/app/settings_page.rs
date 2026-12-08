@@ -11,7 +11,7 @@ use pier::settings::{
 
 /// The pages: key, title, icon, group, what it is for.
 const PAGES: [(&str, &str, icons::Icon, &str, &str); 6] = [
-    ("appearance", "Appearance", icons::PALETTE, "Pier", "Theme, accent, gradient, fonts and the window."),
+    ("appearance", "Appearance", icons::PALETTE, "Pier", "Theme, accent, backdrop, fonts and the window."),
     ("conversations", "Conversations", icons::MESSAGE_SQUARE, "Pier", "What the conversation view shows and does."),
     ("notifications", "Notifications", icons::BELL, "Pier", "When Pier calls you back."),
     ("approvals", "Approvals", icons::SHIELD, "Pi", "What Pi may do without asking, and how long a request waits for you."),
@@ -438,7 +438,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         ));
     }
     rows.push(under(
-        "Gradient",
+        "Backdrop",
         "Backdrop",
         "A gradient, or a picture (Windows' wallpaper or one of yours) blurred and veiled by the theme.",
         Box::new(move |ui| {
@@ -447,7 +447,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
     ));
     if picture {
         rows.push(under(
-            "Gradient",
+            "Backdrop",
             "Picture",
             "Windows' wallpaper follows the desktop's; Intensity sets how much of it shows.",
             Box::new(move |ui| {
@@ -469,59 +469,66 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             }),
         ));
     }
-    rows.extend([
-        wide(
-            "Gradient",
-            "Gradient",
-            "Behind the conversation, and around the window if you like; also while the picture loads.",
-            Box::new(move |ui| gradient_gallery(ui, &snapshot, gradient)),
-        ),
+    let intensity = |help| {
         under(
-            "Gradient",
+            "Backdrop",
             "Intensity",
-            "From a hint of colour to vivid.",
-            Box::new(move |ui| {
+            help,
+            Box::new(move |ui: &mut egui::Ui| {
                 style::slider(ui, gradient_intensity, 5..=60, "Intensity");
-            }),
-        ),
-        under(
-            "Gradient",
-            "Colours",
-            "The theme's (its accent and its links' colour), or two of yours.",
-            Box::new(move |ui| {
-                if let Some([first, second]) = gradient_colors.as_mut() {
-                    ui.color_edit_button_srgb(second).tip("Second colour");
-                    ui.color_edit_button_srgb(first).tip("First colour");
-                }
-                let mut custom = gradient_colors.is_some();
-                style::segmented(ui, &mut custom, &[(false, "Theme"), (true, "Custom")]);
-                if custom != gradient_colors.is_some() {
-                    *gradient_colors = custom.then_some([ACCENTS[1], ACCENTS[0]]);
-                }
-            }),
-        ),
-        under(
-            "Gradient",
-            "Dithering",
-            "Smooths the gradient: no visible bands between its shades. Invisible otherwise.",
-            Box::new(move |ui| {
-                style::switch(ui, dither, "Dithering");
-            }),
-        ),
-        under(
-            "Gradient",
-            "Drift",
-            "The gradient's light moves, very slowly. Not while Animations are off.",
-            Box::new(move |ui| {
-                style::switch(ui, gradient_drift, "Drift");
-            }),
-        ),
-    ]);
+            }) as Box<dyn FnMut(&mut egui::Ui) + 'a>,
+        )
+    };
+    if picture {
+        rows.push(intensity("How much of the picture shows through the theme's colour."));
+    } else {
+        rows.extend([
+            wide(
+                "Backdrop",
+                "Gradient",
+                "Behind the conversation, and around the window if you like.",
+                Box::new(move |ui| gradient_gallery(ui, &snapshot, gradient)),
+            ),
+            intensity("From a hint of colour to vivid."),
+            under(
+                "Backdrop",
+                "Colours",
+                "The theme's (its accent and its links' colour), or two of yours.",
+                Box::new(move |ui| {
+                    if let Some([first, second]) = gradient_colors.as_mut() {
+                        ui.color_edit_button_srgb(second).tip("Second colour");
+                        ui.color_edit_button_srgb(first).tip("First colour");
+                    }
+                    let mut custom = gradient_colors.is_some();
+                    style::segmented(ui, &mut custom, &[(false, "Theme"), (true, "Custom")]);
+                    if custom != gradient_colors.is_some() {
+                        *gradient_colors = custom.then_some([ACCENTS[1], ACCENTS[0]]);
+                    }
+                }),
+            ),
+            under(
+                "Backdrop",
+                "Dithering",
+                "Smooths the gradient: no visible bands between its shades. Invisible otherwise.",
+                Box::new(move |ui| {
+                    style::switch(ui, dither, "Dithering");
+                }),
+            ),
+            under(
+                "Backdrop",
+                "Drift",
+                "The gradient's light moves, very slowly. Not while Animations are off.",
+                Box::new(move |ui| {
+                    style::switch(ui, gradient_drift, "Drift");
+                }),
+            ),
+        ]);
+    }
     rows.extend([
         under(
-            "Gradient",
+            "Backdrop",
             "Around the window",
-            "The rail, the conversations, Details and the bars at the top: one gradient across the window.",
+            "The rail, the conversations, Details and the bars at the top: one backdrop across the window.",
             Box::new(move |ui| {
                 style::switch(ui, gradient_around, "Around the window");
             }),

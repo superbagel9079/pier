@@ -373,6 +373,15 @@ fn preview() {
         app.settings_open = true;
         app.settings.material = pier::settings::Material::Mica;
     });
+    // Appearance with the picture backdrop: its rows only, none of the gradient's.
+    let wallpaper = |ctx: &egui::Context| {
+        page("appearance")(ctx);
+        super::picture::show(ctx, sunset());
+    };
+    shoot_on("settings-appearance-picture", egui::vec2(1200.0, 1500.0), true, wallpaper, |app| {
+        app.settings_open = true;
+        app.settings.backdrop = pier::settings::Backdrop::Picture;
+    });
     // Settings scrolled half way: the page fades out at both edges, with no scrollbar.
     let mut scrolled = harness(egui::vec2(1200.0, 700.0), true, page("appearance"), |app| app.settings_open = true);
     scrolled.hover_at(egui::pos2(700.0, 400.0));
