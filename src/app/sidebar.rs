@@ -8,7 +8,7 @@ use pier::projects::{Pin, Projects};
 use pier::session::state::State;
 use pier::workspace::{Browser, Launch, NAME_MAX};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct History {
@@ -160,6 +160,10 @@ impl PierApp {
                 self.new_page = None;
                 super::info::show_again(ui);
             }
+            let bottom = ui.max_rect().bottom() - 28.0 - 16.0;
+            if !sidebar_shown {
+                self.rail_projects(ui, bottom);
+            }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 if style::icon_button(ui, icons::SETTINGS, "Settings (Ctrl+,)", false).clicked() {
                     self.settings_open = true;
@@ -167,6 +171,75 @@ impl PierApp {
             });
         });
         style::hairline_right(ui, rail.response.rect);
+    }
+
+    /// The list folded: the projects with conversations open, as marks under the rail's buttons (as many as fit above
+    /// `bottom`). A click goes to the project's conversation (the one shown last); the active one has a bar.
+    fn rail_projects(&mut self, ui: &mut egui::Ui, bottom: f32) {
+        let mut present: Vec<PathBuf> = Vec::new();
+        for folder in self.ws.tabs.iter().map(|t| &t.folder) {
+            if !present.iter().any(|p| pier::recent::same(p, folder)) {
+                present.push(folder.clone());
+            }
+        }
+        if present.is_empty() {
+            return;
+        }
+        let projects = self.history.projects.get_or_insert_with(|| Projects::load(pier::projects::path()));
+        let folders = projects.arrange(&present);
+        let t = style::theme(ui);
+        // A line between the buttons and the projects.
+        let y = ui.cursor().top() + 2.0;
+        ui.painter().hline(ui.max_rect().x_range().shrink(4.0), y, egui::Stroke::new(1.0, t.line));
+        ui.add_space(12.0);
+        let active = self.ws.active_folder();
+        // Each project's conversation shown last, kept by id: a click on the project goes back to it.
+        let last_id = |folder: &Path| egui::Id::NULL.with(("rail last tab", folder.to_string_lossy().to_lowercase()));
+        if let Some(tab) = self.ws.tabs.get(self.ws.active) {
+            let (id, tab_id) = (last_id(&tab.folder), tab.id);
+            ui.data_mut(|d| d.insert_temp(id, tab_id));
+        }
+        let mut go = None;
+        for folder in &folders {
+            if ui.cursor().top() + 28.0 > bottom {
+                break;
+            }
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+            let tabs: Vec<usize> = (0..self.ws.tabs.len()).filter(|&i| pier::recent::same(&self.ws.tabs[i].folder, folder)).collect();
+            let name = if pier::recent::is_no_folder(folder) { "No folder".to_owned() } else { super::folder_name(folder) };
+            let count = tabs.len();
+            let r = r
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .tip(format!("{name} · {count} conversation{}", if count == 1 { "" } else { "s" }));
+            let on = active.as_ref().is_some_and(|a| pier::recent::same(a, folder)) && self.new_page.is_none();
+            let lit = style::hover_fade(ui, &r, r.hovered());
+            if lit > 0.0 {
+                ui.painter().rect_filled(rect, style::radius(ui), t.wash(0.08 * lit));
+            }
+            if on {
+                let bar = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left() - 8.0, rect.top() + 4.0), egui::vec2(2.0, 20.0));
+                ui.painter().rect_filled(bar, 0, t.fg);
+            }
+            let mark = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+            if pier::recent::is_no_folder(folder) {
+                style::paint_icon(ui, icons::MESSAGE_SQUARE, mark, 16.0, if on { t.fg } else { t.dim });
+            } else {
+                style::paint_folder_mark(ui.painter(), mark, folder, style::radius(ui).min(4));
+            }
+            // Something waits for you there: the attention dot, as on the tabs.
+            if tabs.iter().any(|&i| !self.ws.tabs[i].t.approvals().is_empty()) {
+                ui.painter().circle_filled(egui::pos2(mark.right(), mark.top()), 3.5, t.yellow);
+            }
+            if r.clicked() {
+                // The conversation of the project shown last, or its first.
+                let last: Option<u64> = ui.data(|d| d.get_temp(last_id(folder)));
+                go = tabs.iter().copied().find(|&i| Some(self.ws.tabs[i].id) == last).or_else(|| tabs.first().copied());
+            }
+        }
+        if let Some(i) = go {
+            self.ws.active = i;
+            self.new_page = None;
+        }
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {

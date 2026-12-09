@@ -126,7 +126,16 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
             ui.data_mut(|d| d.insert_temp::<Option<PathBuf>>(open_id(), None));
         }
         let (mark, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-        style::paint_project_mark_as(ui.painter(), mark, &shown, style::radius(ui).min(6), look.color, look.icon.as_deref());
+        let picture = look.picture_path();
+        style::paint_project_mark_as(
+            ui.painter(),
+            mark,
+            &shown,
+            style::radius(ui).min(6),
+            look.color,
+            look.icon.as_deref(),
+            picture.as_deref(),
+        );
         ui.label(RichText::new(&shown).heading());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if style::icon_button(ui, icons::FOLDER_OPEN, &format!("Open {} in Explorer", folder.display()), false).clicked() {
@@ -163,25 +172,7 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
             }
         });
         divider(ui);
-        line(ui, "Icon", "Its first letter, or an icon for what it is.", |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            // Laid out right to left: the icons in reverse, so they read in order, the letter first.
-            for (key, icon, what) in style::PROJECT_ICONS.iter().rev() {
-                let on = look.icon.as_deref() == Some(*key);
-                if style::icon_button(ui, *icon, what, on).clicked() {
-                    look.icon = Some((*key).to_owned());
-                }
-            }
-            let letter = shown.chars().next().unwrap_or('?').to_uppercase().to_string();
-            let on = look.icon.is_none();
-            if ui
-                .add(egui::Button::selectable(on, RichText::new(letter).strong()).min_size(egui::vec2(28.0, 28.0)))
-                .tip("Its first letter")
-                .clicked()
-            {
-                look.icon = None;
-            }
-        });
+        mark_picker(ui, &mut look, &shown);
         divider(ui);
         line(ui, "Colour", "Its mark's colour; Auto picks one from its name.", |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -247,6 +238,103 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
         });
     });
     action
+}
+
+/// What the mark shows: its first letter, one of the icons, or a picture of the user's. All drawn the same size.
+fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
+    let t = style::theme(ui);
+    ui.add_space(10.0);
+    ui.label(style::strong("Icon"));
+    ui.add(egui::Label::new(RichText::new("Its first letter, an icon for what it is, or a picture of yours.").small().weak()).wrap());
+    ui.add_space(8.0);
+    let plain = look.picture.is_none();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        let letter = shown.trim_start_matches(['~', '/', '\\', '.']).chars().next().unwrap_or('?').to_uppercase().to_string();
+        if cell(ui, "Its first letter", plain && look.icon.is_none(), |p, rect, color| {
+            let font = egui::FontId::new(15.0, style::bold());
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, &letter, font, color);
+        })
+        .clicked()
+        {
+            set_picture(look, None);
+            look.icon = None;
+        }
+        for (key, icon, what) in style::PROJECT_ICONS {
+            let on = plain && look.icon.as_deref() == Some(*key);
+            if cell(ui, what, on, |p, rect, color| {
+                let size = egui::vec2(16.0, 16.0);
+                if let Ok(egui::load::TexturePoll::Ready { texture }) = style::image(*icon, 16.0).load_for_size(p.ctx(), size) {
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    p.image(texture.id, egui::Rect::from_center_size(rect.center(), size), uv, color);
+                }
+            })
+            .clicked()
+            {
+                set_picture(look, None);
+                look.icon = Some((*key).to_owned());
+            }
+        }
+    });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let label = if plain { "Choose a picture…" } else { "Another picture…" };
+        if ui.add(egui::Button::image_and_text(style::image(icons::IMAGE_PLUS, 14.0).tint(t.dim), label)).clicked()
+            && let Some(source) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "bmp"]).pick_file()
+        {
+            match pier::projects::import_picture(&source) {
+                Ok(name) => set_picture(look, Some(name)),
+                Err(e) => {
+                    ui.data_mut(|d| d.insert_temp(picture_error_id(), e));
+                }
+            }
+        }
+        if !plain && ui.button("Remove the picture").clicked() {
+            set_picture(look, None);
+        }
+        ui.label(
+            RichText::new(format!(
+                "Square, {0} × {0} px or larger; PNG, JPEG or BMP. Another shape is cut to its middle square.",
+                pier::projects::PICTURE_SIDE
+            ))
+            .small()
+            .weak(),
+        );
+    });
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(picture_error_id())) {
+        style::notice(ui, t.red, &e, |_| ());
+        if look.picture.is_some() {
+            ui.data_mut(|d| d.remove::<String>(picture_error_id()));
+        }
+    }
+    ui.add_space(10.0);
+}
+
+fn picture_error_id() -> egui::Id {
+    egui::Id::NULL.with("project picture error")
+}
+
+/// Sets the look's picture, deleting the one it replaces.
+fn set_picture(look: &mut Look, picture: Option<String>) {
+    if look.picture != picture
+        && let Some(old) = look.picture.take()
+    {
+        pier::projects::drop_picture(&old);
+    }
+    look.picture = picture;
+}
+
+/// One choice of the picker: a square as big as an icon button, tinted when it is the one chosen.
+fn cell(ui: &mut egui::Ui, hint: &str, on: bool, paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32)) -> egui::Response {
+    let t = style::theme(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let lit = style::hover_fade(ui, &r, r.hovered());
+    let fill = if on { t.wash(0.14) } else { t.wash(0.08 * lit) };
+    ui.painter().rect_filled(rect, style::radius(ui), fill);
+    let color = if on { t.fg } else { style::mix(t.dim, t.fg, lit) };
+    paint(ui.painter(), rect, color);
+    r.tip(hint)
 }
 
 /// The Everywhere page: what Pi is told in every project.

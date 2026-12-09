@@ -1298,7 +1298,7 @@ pub const PROJECT_COLORS: [[u8; 3]; 8] =
     [[124, 92, 255], [64, 140, 230], [40, 160, 120], [220, 130, 50], [210, 80, 120], [120, 120, 140], [200, 70, 60], [150, 160, 50]];
 
 /// The icons a project may show instead of its letter: key (as kept), icon, what it says.
-pub const PROJECT_ICONS: [(&str, icons::Icon, &str); 8] = [
+pub const PROJECT_ICONS: &[(&str, icons::Icon, &str)] = &[
     ("code", icons::FILE_CODE, "Code"),
     ("text", icons::FILE_TEXT, "Writing"),
     ("terminal", icons::TERMINAL, "Scripts"),
@@ -1307,18 +1307,56 @@ pub const PROJECT_ICONS: [(&str, icons::Icon, &str); 8] = [
     ("zap", icons::ZAP, "Automation"),
     ("palette", icons::PALETTE, "Design"),
     ("bulb", icons::LIGHTBULB, "Ideas"),
+    ("globe", icons::GLOBE, "Website"),
+    ("database", icons::DATABASE, "Data"),
+    ("server", icons::SERVER, "Server"),
+    ("phone", icons::SMARTPHONE, "Mobile app"),
+    ("game", icons::GAMEPAD_2, "Game"),
+    ("music", icons::MUSIC, "Music"),
+    ("camera", icons::CAMERA, "Photo"),
+    ("film", icons::FILM, "Video"),
+    ("book", icons::BOOK_OPEN, "Docs"),
+    ("flask", icons::FLASK_CONICAL, "Experiment"),
+    ("rocket", icons::ROCKET, "Launch"),
+    ("bot", icons::BOT, "Bot"),
+    ("brain", icons::BRAIN, "AI"),
+    ("chart", icons::CHART_LINE, "Analytics"),
+    ("cloud", icons::CLOUD, "Cloud"),
+    ("lock", icons::LOCK, "Security"),
+    ("cart", icons::SHOPPING_CART, "Shop"),
+    ("briefcase", icons::BRIEFCASE, "Work"),
+    ("school", icons::GRADUATION_CAP, "Learning"),
+    ("puzzle", icons::PUZZLE, "Plugin"),
+    ("package", icons::PACKAGE, "Library"),
+    ("wrench", icons::WRENCH, "Tools"),
+    ("pen", icons::PEN_TOOL, "Drawing"),
+    ("house", icons::HOUSE, "Home"),
+    ("map", icons::MAP, "Maps"),
+    ("leaf", icons::LEAF, "Nature"),
+    ("heart", icons::HEART, "Personal"),
+    ("star", icons::STAR, "Favourite"),
+    ("coffee", icons::COFFEE, "Side project"),
 ];
 
 /// A mark for `name` with no look of its own (Pi's), painted in `rect`, with corners of `corner`.
 pub fn paint_project_mark(painter: &egui::Painter, rect: egui::Rect, name: &str, corner: u8) {
-    paint_project_mark_as(painter, rect, name, corner, None, None);
+    paint_project_mark_as(painter, rect, name, corner, None, None, None);
 }
 
 /// `folder`'s mark, as the user set it (its name, icon and colour), painted in `rect`.
 pub fn paint_folder_mark(painter: &egui::Painter, rect: egui::Rect, folder: &std::path::Path, corner: u8) {
     let name = super::folder_name(folder);
     let look = pier::projects::look_of(folder);
-    paint_project_mark_as(painter, rect, &name, corner, look.as_ref().and_then(|l| l.color), look.as_ref().and_then(|l| l.icon.as_deref()));
+    let picture = look.as_ref().and_then(pier::projects::Look::picture_path);
+    paint_project_mark_as(
+        painter,
+        rect,
+        &name,
+        corner,
+        look.as_ref().and_then(|l| l.color),
+        look.as_ref().and_then(|l| l.icon.as_deref()),
+        picture.as_deref(),
+    );
 }
 
 /// A project's colour: the one it was given, else one picked from its name.
@@ -1335,7 +1373,14 @@ pub fn paint_project_mark_as(
     corner: u8,
     color: Option<[u8; 3]>,
     icon: Option<&str>,
+    picture: Option<&std::path::Path>,
 ) {
+    // The user's picture, filling the mark: over the colour and the icon.
+    if let Some(texture) = picture.and_then(|p| project_picture(painter.ctx(), p)) {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.add(egui::epaint::RectShape::filled(rect, corner, Color32::WHITE).with_texture(texture.id(), uv));
+        return;
+    }
     let t = Theme::of(painter.ctx().global_style().visuals.dark_mode);
     painter.rect_filled(rect, corner, project_color(name, color, &t));
     if let Some((_, icon, _)) = icon.and_then(|k| PROJECT_ICONS.iter().find(|(key, ..)| *key == k)) {
@@ -1350,6 +1395,21 @@ pub fn paint_project_mark_as(
     let letter = name.trim_start_matches(['~', '/', '\\', '.']).chars().next().unwrap_or('?').to_uppercase().to_string();
     let font = egui::FontId::new(rect.height() * 0.625, bold());
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, letter, font, Color32::WHITE);
+}
+
+/// A project's picture as a texture, read once (a small PNG `import_picture` made); `None` when it can't be read.
+fn project_picture(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
+    let id = egui::Id::NULL.with(("project picture", path));
+    if let Some(found) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return found;
+    }
+    let texture = image::open(path).ok().map(|i| {
+        let rgba = i.to_rgba8();
+        let image = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+        ctx.load_texture("project picture", image, egui::TextureOptions::LINEAR)
+    });
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
 }
 
 /// Quiet controls for a row of small pickers (the composer's model, thinking, mode): text only until hovered.

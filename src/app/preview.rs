@@ -274,6 +274,11 @@ fn preview() {
     idea.get_by_label("Find a failing test and fix it").hover();
     idea.run_steps(4);
     save(&mut idea, "new-idea-hover");
+    // The list folded: the projects with conversations open, under the rail's buttons.
+    shoot("rail-folded", egui::vec2(1000.0, 600.0), true, |app| {
+        tabs(true)(app);
+        app.sidebar_open = true;
+    });
     shoot("settings", egui::vec2(1200.0, 1000.0), true, |app| {
         tabs(true)(app);
         app.settings_open = true;

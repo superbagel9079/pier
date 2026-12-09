@@ -35,11 +35,55 @@ pub struct Look {
     /// Instead of the one picked from the name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    /// A picture of the user's, over the icon and the colour: a file in `pictures()`, as `import_picture` made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
 }
 
 impl Look {
     fn is_plain(&self) -> bool {
-        self.name.is_none() && self.icon.is_none() && self.color.is_none()
+        self.name.is_none() && self.icon.is_none() && self.color.is_none() && self.picture.is_none()
+    }
+
+    /// Its picture's file, when it has one.
+    pub fn picture_path(&self) -> Option<PathBuf> {
+        self.picture.as_deref().map(|p| pictures().join(p))
+    }
+}
+
+/// The side of a project's picture as kept, in pixels: a mark is at most 26 points, twice that on a sharp screen,
+/// with room to spare.
+pub const PICTURE_SIDE: u32 = 128;
+
+/// Where the projects' pictures are kept, beside `projects.json`.
+pub fn pictures() -> PathBuf {
+    path().with_file_name("project-pictures")
+}
+
+/// Makes `source` (PNG, JPEG or BMP) a project's picture: the middle square, `PICTURE_SIDE` wide, kept as a PNG in
+/// `pictures()`. Returns its file name, new each time (so nothing shows an older one).
+pub fn import_picture(source: &Path) -> Result<String, String> {
+    let image = image::open(source).map_err(|e| format!("{} can't be read as a picture: {e}", source.display()))?;
+    let side = image.width().min(image.height());
+    if side == 0 {
+        return Err(format!("{} is empty", source.display()));
+    }
+    let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side);
+    let small =
+        if side > PICTURE_SIDE { square.resize_exact(PICTURE_SIDE, PICTURE_SIDE, image::imageops::FilterType::Lanczos3) } else { square };
+    let dir = pictures();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let name = format!("{stamp}.png");
+    small.to_rgba8().save_with_format(dir.join(&name), image::ImageFormat::Png).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(name)
+}
+
+/// Deletes a picture `import_picture` made, once no look shows it.
+pub fn drop_picture(name: &str) {
+    // Only a plain file name in `pictures()`: never a path from elsewhere.
+    if !name.is_empty() && !name.contains(['/', '\\', ':']) && name != ".." {
+        let _ = std::fs::remove_file(pictures().join(name));
     }
 }
 
@@ -222,7 +266,13 @@ mod tests {
         let folder = PathBuf::from("C:/work/looks-test");
         let mut p = Projects::load(file.clone());
         p.arrange(std::slice::from_ref(&folder));
-        p.set_look(Look { folder: folder.clone(), name: Some("Site".into()), icon: Some("code".into()), color: Some([1, 2, 3]) });
+        p.set_look(Look {
+            folder: folder.clone(),
+            name: Some("Site".into()),
+            icon: Some("code".into()),
+            color: Some([1, 2, 3]),
+            picture: None,
+        });
         p.forget(&folder);
         let p = Projects::load(file.clone());
         assert!(p.stored.order.is_empty(), "out of the list");
