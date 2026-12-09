@@ -9,6 +9,7 @@ pub mod complete;
 pub mod files;
 pub mod pi;
 pub mod presets;
+pub mod projects;
 pub mod recent;
 pub mod session;
 pub mod settings;

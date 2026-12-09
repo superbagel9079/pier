@@ -146,6 +146,9 @@ pub struct Settings {
     pub renderer: Renderer,
     /// Links, file names, what is chosen: the theme's own (`None`) or this colour for every theme.
     pub accent: Option<[u8; 3]>,
+    /// The accent taken from the backdrop picture (Windows' wallpaper or `backdrop_image`), as pywal and matugen do;
+    /// over `accent`.
+    pub accent_from_picture: bool,
     pub gradient: Gradient,
     /// Percent: from a hint of colour to vivid.
     pub gradient_intensity: u8,
@@ -186,6 +189,7 @@ impl Default for Settings {
             restore_points_days: 30,
             renderer: Renderer::Wgpu,
             accent: None,
+            accent_from_picture: false,
             gradient: Gradient::Aurora,
             gradient_intensity: 21,
             gradient_colors: None,

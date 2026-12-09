@@ -45,7 +45,7 @@ fn sample_tab(live: bool) -> Tab {
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":3,"toolCall":{"id":"c3","name":"edit","arguments":{"path":"RELEASE-NOTES.md"}}}}"#,
         r#"{"type":"tool_execution_end","toolCallId":"c3","toolName":"edit","isError":false,"result":{"details":{"patch":"--- RELEASE-NOTES.md\n+++ RELEASE-NOTES.md\n@@ -1,1 +1,2 @@\n # Release notes\n+## 2.0"}}}"#,
         r##"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":4}}"##,
-        r##"{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":4,"content":"The notes are in `RELEASE-NOTES.md`:\n\n- **New**: the Resume window and the queue editor.\n- **Changed**: checkpoints are shared by the tabs of a folder.\n- **Fixed**: a restore no longer deletes ignored files.\n\n```sh\ncargo test\n```"}}"##,
+        r##"{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":4,"content":"The notes are in `RELEASE-NOTES.md`:\n\n- **New**: the Resume window and the queue editor.\n- **Changed**: checkpoints are shared by the tabs of a folder.\n- **Fixed**: a restore no longer deletes ignored files.\n\n```sh\ncargo test\n```\n\nDone ✓ the file is saved 📝"}}"##,
         r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}"#,
         r#"{"type":"extension_ui_request","id":"n","method":"notify","message":"Context compacted."}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":5,"id":"c4","toolName":"bash"}}"#,
@@ -127,6 +127,14 @@ fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a
         settings_error: None,
         settings_open: false,
         see_through: false,
+        notifier: Default::default(),
+        files: Vec::new(),
+        file_shown: None,
+        closing_file: None,
+        quit_ask: false,
+        quitting: false,
+        file_tab: None,
+        split: None,
     };
     setup(&mut app);
     let settings = app.settings.clone();
@@ -218,6 +226,14 @@ fn preview() {
     let _gpu = gpu();
     shoot("conversation-dark", egui::vec2(1200.0, 820.0), true, tabs(true));
     shoot("conversation-done", egui::vec2(1200.0, 820.0), true, tabs(false));
+    // A finished run unfolded, one command opened: its steps as they read.
+    let mut steps = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(false));
+    steps.get_by_label_contains("Thought once").click();
+    // Until the list has settled (it sticks to the bottom as it grows), or the next click lands on another line.
+    steps.run_steps(10);
+    steps.get_by_label_contains("1 sentence").click();
+    steps.run_steps(3);
+    save(&mut steps, "steps-open");
     // pier-interface's captures' size, to set the two side by side.
     shoot("compare-conversation", egui::vec2(1456.0, 916.0), true, tabs(false));
     shoot("compare-new", egui::vec2(1456.0, 916.0), true, |app| app.ws.recent = vec!["C:/work/blog".into()]);
@@ -230,6 +246,34 @@ fn preview() {
         tabs(true)(app);
         app.new_page = Some(Default::default());
     });
+    // The presets' menu under its row (as presets.json has them on this PC).
+    let mut presets = harness(egui::vec2(1200.0, 820.0), true, |_| {}, |app| app.ws.recent = vec!["C:/work/blog".into()]);
+    presets.get_by_label("Start from a preset").click();
+    presets.run_steps(4);
+    save(&mut presets, "new-presets");
+    // The model to start with: Pi's models under their providers.
+    let listed = |provider: &str, id: &str, context: &str, thinks: bool| pier::pi::config::Listed {
+        provider: provider.into(),
+        id: id.into(),
+        context: context.into(),
+        thinks,
+        images: thinks,
+    };
+    super::catalog::show(vec![
+        listed("anthropic", "claude-haiku-4-5", "200K", true),
+        listed("anthropic", "claude-sonnet-4-6", "1M", true),
+        listed("openrouter", "deepseek/deepseek-v4.1-flash", "128K", false),
+        listed("openrouter", "qwen/qwen3-coder", "256K", false),
+    ]);
+    let mut model = harness(egui::vec2(1200.0, 820.0), true, |_| {}, |app| app.ws.recent = vec!["C:/work/blog".into()]);
+    model.get_by_label("Default model").click();
+    model.run_steps(4);
+    save(&mut model, "new-model-menu");
+    // A first message under the pointer: lit.
+    let mut idea = harness(egui::vec2(1200.0, 820.0), true, |_| {}, |app| app.ws.recent = vec!["C:/work/blog".into()]);
+    idea.get_by_label("Find a failing test and fix it").hover();
+    idea.run_steps(4);
+    save(&mut idea, "new-idea-hover");
     shoot("settings", egui::vec2(1200.0, 1000.0), true, |app| {
         tabs(true)(app);
         app.settings_open = true;
@@ -239,6 +283,25 @@ fn preview() {
         app.settings_open = true;
     });
     shoot_on("settings-appearance", egui::vec2(1200.0, 1500.0), true, page("appearance"), |app| app.settings_open = true);
+    // The projects, one project's own page, and what Pi is told everywhere.
+    shoot_on("settings-projects", egui::vec2(1200.0, 700.0), true, page("projects"), |app| {
+        tabs(true)(app);
+        app.settings_open = true;
+    });
+    shoot_on(
+        "settings-project",
+        egui::vec2(1200.0, 1150.0),
+        true,
+        |ctx| {
+            super::projects_page::edit(ctx, std::path::Path::new("C:/work/blog"));
+            page("projects")(ctx);
+        },
+        |app| {
+            tabs(true)(app);
+            app.settings_open = true;
+        },
+    );
+    shoot_on("settings-everywhere", egui::vec2(1200.0, 800.0), true, page("everywhere"), |app| app.settings_open = true);
     shoot_on("settings-appearance-light", egui::vec2(1200.0, 1500.0), false, page("appearance"), |app| {
         app.settings_open = true;
         app.settings.look = pier::settings::Look::Nord;
@@ -409,7 +472,165 @@ fn preview() {
     fork.get_all_by_label_contains("Keep them short.").last().expect("the message").hover();
     fork.run_steps(3);
     save(&mut fork, "fork-under-message");
-    for name in ["conversations", "notifications", "approvals", "restore", "advanced"] {
+    for name in ["conversations", "notifications", "models", "approvals", "restore", "advanced"] {
         shoot_on(&format!("settings-{name}"), egui::vec2(1200.0, 700.0), true, page(name), |app| app.settings_open = true);
     }
+}
+
+/// The tab the search preview looks in.
+static SEARCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A small project on disk, for the Files view and an open file.
+fn sample_project() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("pier-preview-project");
+    let _ = std::fs::create_dir_all(dir.join("src"));
+    let _ = std::fs::create_dir_all(dir.join("docs"));
+    let _ = std::fs::write(
+        dir.join("README.md"),
+        "# Blog\n\nA small blog, built with **Pier**.\n\n## Run\n\n```sh\ncargo run\n```\n\n- Write posts in `posts/`\n- Publish with `make deploy`\n\n> Drafts are not published.\n",
+    );
+    let _ = std::fs::write(
+        dir.join("src/main.rs"),
+        "use std::fs;\n\n/// Reads the posts and prints their titles.\nfn main() {\n    let posts = fs::read_dir(\"posts\").expect(\"a posts folder\");\n    for post in posts.flatten() {\n        println!(\"{}\", post.file_name().to_string_lossy()); // the title\n    }\n    let count = 42;\n}\n",
+    );
+    let _ = std::fs::write(
+        dir.join("src/feed.py"),
+        "def feed(posts):\n    \"\"\"The RSS feed.\"\"\"\n    return [p.title for p in posts if p.published]\n",
+    );
+    let _ = std::fs::write(dir.join("docs/notes.txt"), "Some notes.\n");
+    let _ = std::fs::write(dir.join("docs/empty.txt"), "");
+    let _ = std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"blog\"\nversion = \"0.1.0\"\n");
+    dir
+}
+
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_features() {
+    let _gpu = gpu();
+    // Two conversations side by side.
+    shoot("split-narrow", egui::vec2(1100.0, 820.0), true, |app| {
+        tabs(true)(app);
+        app.ws.active = 2;
+        app.split = Some(app.ws.tabs[0].id);
+    });
+    shoot("split", egui::vec2(1400.0, 820.0), true, |app| {
+        tabs(true)(app);
+        app.ws.active = 2;
+        app.split = Some(app.ws.tabs[0].id);
+    });
+    // Ctrl+F on a word of the conversation.
+    shoot_on(
+        "search",
+        egui::vec2(1200.0, 820.0),
+        true,
+        |ctx| super::search::open_with(ctx, SEARCHED.load(std::sync::atomic::Ordering::Relaxed), "release"),
+        |app| {
+            tabs(false)(app);
+            app.ws.active = 0;
+            SEARCHED.store(app.ws.tabs[0].id, std::sync::atomic::Ordering::Relaxed);
+        },
+    );
+    let project = sample_project();
+    let in_project = |app: &mut PierApp| app.ws.tabs = vec![Tab::offline(&sample_project().to_string_lossy())];
+    // The project's files in the right column, src unfolded.
+    let mut tree = harness(egui::vec2(1300.0, 820.0), true, |_| {}, in_project);
+    tree.get_by_label("Files").click();
+    tree.run_steps(4);
+    save(&mut tree, "files-tree");
+    // A Markdown file rendered, and a Rust file's source.
+    let readme = project.join("README.md");
+    shoot_on(
+        "file-markdown",
+        egui::vec2(1300.0, 820.0),
+        true,
+        move |ctx| super::files_view::request(ctx, readme.clone(), None),
+        in_project,
+    );
+    let main = project.join("src").join("main.rs");
+    shoot_on("file-source", egui::vec2(1300.0, 820.0), true, move |ctx| super::files_view::request(ctx, main.clone(), None), in_project);
+    // Two files open, each its own tab; the Rust one asked for twice, shown once.
+    let (readme, main) = (project.join("README.md"), project.join("src").join("main.rs"));
+    let mut two = harness(egui::vec2(1300.0, 820.0), true, |_| {}, in_project);
+    super::files_view::request(&two.ctx, readme, None);
+    two.run_steps(2);
+    super::files_view::request(&two.ctx, main.clone(), None);
+    two.run_steps(2);
+    super::files_view::request(&two.ctx, main, None);
+    two.run_steps(2);
+    two.run_steps(3);
+    save(&mut two, "file-tabs");
+    let empty = project.join("docs").join("empty.txt");
+    shoot_on("file-empty", egui::vec2(1300.0, 820.0), true, move |ctx| super::files_view::request(ctx, empty.clone(), None), in_project);
+    let readme = project.join("README.md");
+    shoot_on(
+        "file-markdown-source",
+        egui::vec2(1300.0, 820.0),
+        true,
+        move |ctx| super::files_view::request(ctx, readme.clone(), Some(super::files_view::Mode::Source)),
+        in_project,
+    );
+    // A picture opened over the window.
+    let picture = sunset();
+    let (w, h) = picture.dimensions();
+    let data = pier::attach::Image::from_rgba(w, h, picture.as_raw()).unwrap().content.data;
+    shoot_on(
+        "image-viewer",
+        egui::vec2(1100.0, 700.0),
+        true,
+        move |ctx| super::viewer::open(ctx, &data, "pasted image · 120 KB"),
+        tabs(true),
+    );
+    // A click on a sent picture opens it.
+    {
+        let picture = sunset();
+        let (w, h) = picture.dimensions();
+        let data = pier::attach::Image::from_rgba(w, h, picture.as_raw()).unwrap().content.data;
+        let mut clicked = harness(
+            egui::vec2(1100.0, 700.0),
+            true,
+            |_| {},
+            move |app| {
+                tabs(true)(app);
+                app.ws.active = 1;
+                let line = serde_json::json!({"type": "message_start", "message": {"role": "user", "content": [
+                {"type": "text", "text": "look"}, {"type": "image", "data": data, "mimeType": "image/png"}]}})
+                .to_string();
+                app.ws.tabs[1].t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+            },
+        );
+        let at = egui::pos2(1010.0, 170.0);
+        clicked.hover_at(at);
+        clicked.run_steps(2);
+        for pressed in [true, false] {
+            clicked.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            clicked.run_steps(1);
+        }
+        clicked.run_steps(4);
+        save(&mut clicked, "image-viewer-clicked");
+    }
+    // A pasted picture as a thumbnail, a file and a folder as chips, over the editor.
+    shoot("composer-attached", egui::vec2(1100.0, 700.0), true, |app| {
+        tabs(true)(app);
+        app.ws.active = 1;
+        let picture = sunset();
+        let (w, h) = picture.dimensions();
+        let image = pier::attach::Image::from_rgba(w, h, picture.as_raw()).unwrap();
+        // A message sent with the same: the picture and the chips above its words.
+        let line = serde_json::json!({"type": "message_start", "message": {"role": "user", "content": [
+            {"type": "text", "text": "@src/main.rs @docs/\n\nWhy does the sky look like this?"},
+            {"type": "image", "data": image.content.data, "mimeType": "image/png"}]}})
+        .to_string();
+        let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
+        let tab = &mut app.ws.tabs[1];
+        tab.t.apply_event(&event);
+        tab.images.push(image);
+        let folder = tab.folder.clone();
+        tab.attached.push(pier::attach::Attached::new(&folder.join("src/main.rs"), &folder, false));
+        tab.attached.push(pier::attach::Attached::new(&folder.join("docs"), &folder, true));
+    });
 }

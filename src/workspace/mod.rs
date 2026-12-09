@@ -102,6 +102,15 @@ impl Workspace {
         self.active = self.tabs.len() - 1;
     }
 
+    /// Takes `folder` out of the recent projects (its conversations must be closed first).
+    pub fn forget_folder(&mut self, folder: &Path) {
+        if let Ok(list) = recent::forget(&self.recent_file, folder) {
+            self.recent = list;
+        } else {
+            self.recent.retain(|p| !recent::same(p, folder));
+        }
+    }
+
     /// Closing stops the tab's Pi. Pi keeps the conversation in its own session dir (unless `--no-session`).
     // shortcut: no confirmation when closing a running tab, add one if runs get lost by mistake.
     pub fn close(&mut self, i: usize) {
@@ -163,13 +172,18 @@ impl Workspace {
     /// The strongest reason to call the user back since the last check, among tabs they are not looking at
     /// (`focused`: the window has the focus). Each state change counts once.
     pub fn attention(&mut self, focused: bool) -> Option<Attention> {
-        let mut strongest = None;
+        self.attention_from(focused).map(|(why, _)| why)
+    }
+
+    /// `attention`, with the tab it comes from.
+    pub fn attention_from(&mut self, focused: bool) -> Option<(Attention, usize)> {
+        let mut strongest: Option<(Attention, usize)> = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if let Some(why) = tab.t.state.attention(tab.seen)
                 && (!focused || i != self.active)
-                && strongest != Some(Attention::Approval)
+                && strongest.is_none_or(|(s, _)| s != Attention::Approval)
             {
-                strongest = Some(why);
+                strongest = Some((why, i));
             }
             tab.seen = tab.t.state;
         }

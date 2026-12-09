@@ -1,10 +1,11 @@
 //! The oldest pending tool call as a card pinned above the composer, so it stays in sight however far the
 //! conversation is scrolled: what Pi wants to do, its risks, Allow / Always / Deny with their keys, the time left.
+//! Calm on purpose: a breathing dot and plain words, no coloured frame.
 
 use super::style::Tip;
 use super::{diff_view, icons, style};
 use eframe::egui::{self, RichText};
-use pier::session::transcript::ARM_DELAY;
+use pier::session::transcript::{ARM_DELAY, Approval};
 use pier::workspace::Tab;
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,8 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
         return;
     }
     let mut answer = None;
-    egui::Panel::bottom("approval")
-        .frame(style::clear(egui::Margin { left: 24, right: 24, top: 8, bottom: 0 }))
+    egui::Panel::bottom(("approval", tab.id))
+        .frame(style::clear(egui::Margin { left: 24, right: 24, top: 8, bottom: 8 }))
         .show_separator_line(false)
         .show(ui, |ui| answer = card(tab, ui));
     if let Some(a) = answer {
@@ -64,21 +65,26 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
     // A long command or diff must not push the conversation out of a small window.
     let room = (ui.ctx().content_rect().height() * 0.4).clamp(120.0, 420.0);
     let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
-    // As pier-interface's notices: a card with a yellow edge and a dot before its title.
-    style::card(ui)
-        .stroke(egui::Stroke::new(1.0, t.tint(t.yellow, 0.55)))
-        .outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() })
-        .show(ui, |ui| {
+    // A calm card: what asks for attention is the dot breathing before its title, not a coloured edge.
+    style::card(ui).outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").small().color(t.yellow));
-                ui.label(style::strong(&a.title));
-                if waiting > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(format!("{waiting} more waiting"));
-                    });
-                }
+                pulsing_dot(ui, t.yellow);
+                ui.add_space(2.0);
+                ui.label(style::strong(heading(a)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(d) = a.deadline {
+                        let left = d.saturating_duration_since(now);
+                        let color = if left <= HURRY { t.red } else { t.dim };
+                        ui.label(RichText::new(format!("auto-deny in {} s", left.as_secs())).small().color(color))
+                            .tip("Pi is told it was refused if nobody answers in time.");
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                    if waiting > 0 {
+                        ui.label(RichText::new(format!("{waiting} more waiting ·")).small().color(t.dim));
+                    }
+                });
             });
             // Risks as chips with an icon: red alone would not tell a colour-blind reader.
             if !a.risks.is_empty() {
@@ -91,29 +97,32 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
                 });
             }
             if let Some(warning) = &a.outside {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add(style::image(icons::CIRCLE_ALERT, 14.0).tint(t.red));
-                    ui.colored_label(t.red, warning);
-                });
+                style::notice(ui, t.red, warning, |_| ());
             }
             if a.unchecked {
                 ui.weak("Folder not checked for this tool");
             }
             let message_height = if a.diff.is_some() { (room * 0.3).min(150.0) } else { room };
             if !a.message.is_empty() {
-                // Keyed by the approval: each one opens at its first line, not where the previous one was scrolled.
-                egui::ScrollArea::vertical()
-                    .id_salt(("approval_message", &a.id))
-                    .max_height(message_height)
-                    .show(ui, |ui| ui.monospace(&a.message));
+                // In a code block, as wide as the card. Keyed by the approval: each one opens at its first line, not
+                // where the previous one was scrolled.
+                egui::Frame::new().fill(t.tint(t.fg, 0.05)).corner_radius(style::radius(ui).min(8)).inner_margin(egui::Margin::symmetric(12, 10)).show(
+                    ui,
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        let area = egui::ScrollArea::vertical().id_salt(("approval_message", &a.id)).max_height(message_height);
+                        style::scrolled(ui, area, [false, true], |ui| {
+                            ui.add(egui::Label::new(RichText::new(&a.message).monospace().color(t.fg)).wrap())
+                        });
+                    },
+                );
             }
             if let Some(diff) = &a.diff {
                 ui.add_space(2.0);
                 let (added, removed) = a.diff_counts;
                 ui.weak(format!("Planned changes (+{added} −{removed}), against the file as it was when asked"));
                 if a.same_file_pending {
-                    ui.colored_label(ui.visuals().warn_fg_color, "Another pending change targets this file; this preview does not include it.");
+                    style::notice(ui, t.yellow, "Another pending change targets this file; this preview does not include it.", |_| ());
                 }
                 diff_view::show(ui, ("approval_diff", &a.id), diff, (room - message_height).max(100.0));
             }
@@ -124,8 +133,7 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
                 if !armed {
                     ui.ctx().request_repaint_after(ARM_DELAY);
                 }
-                let key = |k: &str| RichText::new(k).small().weak();
-                let allow = style::primary(ui, "Allow").right_text(key(ALLOW_KEY.1));
+                let allow = style::primary_with(ui, keyed(ui, "Allow", ALLOW_KEY.1, t.primary_fg));
                 if ui.add_enabled(armed, allow).tip(format!("Run it this once ({})", ALLOW_KEY.1)).clicked() {
                     answer = Some(Answer::Allow);
                 }
@@ -134,41 +142,57 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
                         "Adds \"{entry}\" to the allowlist: a single command starting with it, inside the folder, will run without asking ({}).\nEdit the list from the mode menu.",
                         ALWAYS_KEY.1
                     );
-                    let always = egui::Button::new(format!("Always allow \"{entry}\"")).right_text(key(ALWAYS_KEY.1));
+                    let always = egui::Button::new(keyed(ui, &format!("Always allow \"{entry}\""), ALWAYS_KEY.1, ui.visuals().text_color()));
                     if ui.add_enabled(armed, always).tip(hint).clicked() {
                         answer = Some(Answer::AllowAlways);
                     }
                 }
-                let deny = egui::Button::new("Deny").right_text(key(DENY_KEY.1));
+                let deny = egui::Button::new(keyed(ui, "Deny", DENY_KEY.1, ui.visuals().text_color()));
                 if ui.add_enabled(armed, deny).tip(format!("Pi is told it was refused ({})", DENY_KEY.1)).clicked() {
                     answer = Some(Answer::Deny);
                 }
-                if let Some(d) = a.deadline {
-                    let left = d.saturating_duration_since(now);
-                    let color = if left <= HURRY { t.red } else { t.dim };
-                    let text = RichText::new(format!("auto-deny in {} s", left.as_secs())).color(color);
-                    ui.add(egui::Label::new(text).extend());
-                }
             });
-            if let Some(d) = a.deadline {
-                countdown(ui, a.front_since, d, now);
-            }
-        });
+    });
     answer.map(|answer| (a.id.clone(), answer))
 }
 
-/// The time left before the automatic Deny, as a thin bar that shrinks to nothing (red in its last seconds).
-fn countdown(ui: &mut egui::Ui, since: Instant, deadline: Instant, now: Instant) {
-    let t = style::theme(ui);
-    let total = deadline.saturating_duration_since(since).as_secs_f32().max(0.001);
-    let left = deadline.saturating_duration_since(now);
-    let share = (left.as_secs_f32() / total).clamp(0.0, 1.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 1, t.tint(t.fg, 0.08));
-    let mut done = rect;
-    done.set_width(rect.width() * share);
-    let color = if left <= HURRY { t.red } else { t.tint(t.yellow, 0.7) };
-    ui.painter().rect_filled(done, 1, color);
+/// A button's words and its key as one line of text, the key smaller and fainter on the same baseline: laid out apart,
+/// each would be centred on its own and the key would sit higher than the words.
+fn keyed(ui: &egui::Ui, text: &str, key: &str, color: egui::Color32) -> egui::text::LayoutJob {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(text, 0.0, egui::TextFormat { font_id: body, color, valign: egui::Align::BOTTOM, ..Default::default() });
+    let faint = color.gamma_multiply(0.6);
+    job.append(key, 10.0, egui::TextFormat { font_id: small, color: faint, valign: egui::Align::BOTTOM, ..Default::default() });
+    job
+}
+
+/// What Pi asks, in words: "Pi wants to run a command" rather than the tool's "Allow bash?".
+pub(super) fn heading(a: &Approval) -> String {
+    match a.tool.as_deref() {
+        Some("bash" | "powershell") => "Pi wants to run a command".into(),
+        Some("write") => "Pi wants to write a file".into(),
+        Some("edit") => "Pi wants to edit a file".into(),
+        Some(tool) => format!("Pi wants to use {tool}"),
+        // Another extension's dialog: its own title.
+        None => a.title.clone(),
+    }
+}
+
+/// A dot that breathes (still when Animations are off): something waits on you, without a loud frame.
+fn pulsing_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    let glow = if super::motion::reduced() {
+        0.0
+    } else {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        let phase = (ui.input(|i| i.time) * std::f64::consts::TAU / 1.6).sin() as f32;
+        (phase + 1.0) / 2.0
+    };
+    let p = ui.painter();
+    p.circle_filled(rect.center(), 3.5 + 2.5 * glow, color.gamma_multiply(0.25 * (1.0 - glow * 0.6)));
+    p.circle_filled(rect.center(), 3.5, color);
 }
 
 pub fn apply(tab: &mut Tab, (id, answer): (String, Answer)) {

@@ -64,8 +64,11 @@ impl Default for Browser {
 
 impl Browser {
     /// Lists every session saved for `folder`, in the background; `wake` repaints when done.
+    /// The same folder again keeps its list until the new one comes, so nothing flickers.
     pub fn load(&mut self, folder: PathBuf, wake: impl Fn() + Send + 'static) {
-        self.clear();
+        if self.folder.as_ref() != Some(&folder) {
+            self.clear();
+        }
         self.folder = Some(folder.clone());
         self.loading = true;
         let (titles, tx) = (Arc::clone(&self.titles), self.tx.clone());
@@ -107,7 +110,7 @@ impl Browser {
     }
 
     /// Takes in what the background threads finished.
-    pub(super) fn poll(&mut self) {
+    pub fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 // A listing for a folder the window no longer shows is dropped.

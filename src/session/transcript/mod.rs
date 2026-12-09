@@ -52,11 +52,26 @@ pub struct Entry {
     pub checkpoint: Option<String>,
     /// For a checkpoint taken before a message: that message's text (what Fork pairs it by).
     pub before: Option<String>,
+    /// For a tool call that needed a permission: who allowed it ("allowed by you", "allowlist", a mode's name).
+    pub allowed: Option<String>,
+    /// For a message of the user's: the images sent with it, base64 (shared, so copies of the entry stay cheap).
+    pub images: Vec<std::sync::Arc<str>>,
 }
 
 impl Entry {
     pub fn new(kind: Kind, text: impl Into<String>) -> Self {
-        Self { kind, text: text.into(), tool_id: None, ok: None, diff: None, diff_counts: (0, 0), checkpoint: None, before: None }
+        Self {
+            kind,
+            text: text.into(),
+            tool_id: None,
+            ok: None,
+            diff: None,
+            diff_counts: (0, 0),
+            checkpoint: None,
+            before: None,
+            allowed: None,
+            images: vec![],
+        }
     }
 }
 
@@ -112,6 +127,8 @@ pub struct Transcript {
     pub(crate) models: Vec<ModelInfo>,
     /// provider/id of each model in lowercase, for the menu's search.
     pub(crate) model_keys: Vec<String>,
+    /// Pi has answered `get_available_models` at least once: an empty list then means no provider is set up.
+    pub(crate) models_known: bool,
     /// Thinking levels the current model accepts.
     pub(crate) thinking_levels: Vec<String>,
     /// The session's display name, from `get_state` and `session_info_changed`.
@@ -132,6 +149,8 @@ pub struct Transcript {
     blocked_from: Option<State>,
     /// When the current (or last) run started, for the Working clock.
     run_started: Option<Instant>,
+    /// How long each finished run took, by the number of entries when it ended (its end).
+    run_times: Vec<(usize, std::time::Duration)>,
 }
 
 /// Read-only view for the UI and the live tests.
@@ -144,6 +163,10 @@ impl Transcript {
     }
     pub fn run_started(&self) -> Option<Instant> {
         self.run_started
+    }
+    /// How long the run that ended within entries `from..=to` took, if Pier saw it start and end.
+    pub fn run_time(&self, from: usize, to: usize) -> Option<std::time::Duration> {
+        self.run_times.iter().find(|(end, _)| (from..=to).contains(end)).map(|(_, d)| *d)
     }
     /// Messages Pi has accepted but not yet read.
     pub fn queued(&self) -> &[QueueItem] {
@@ -188,6 +211,9 @@ impl Transcript {
     pub fn models(&self) -> &[ModelInfo] {
         &self.models
     }
+    pub fn models_known(&self) -> bool {
+        self.models_known
+    }
     pub fn model_keys(&self) -> &[String] {
         &self.model_keys
     }
@@ -215,10 +241,42 @@ impl Transcript {
 /// A tool call entry (`name {arguments}`, possibly cut) as one short line: the name, and what the call acts on (the
 /// command, the path, the pattern), else its arguments on one line.
 pub fn tool_summary(text: &str) -> (&str, String) {
+    const KEYS: [&str; 5] = ["command", "path", "pattern", "query", "url"];
     let (name, args) = text.split_once(' ').unwrap_or((text, ""));
     let value: Option<serde_json::Value> = serde_json::from_str(args).ok();
-    let target = value.as_ref().and_then(|v| ["command", "path", "pattern", "query", "url"].iter().find_map(|k| v.get(k)?.as_str()));
-    (name, target.unwrap_or(args).split_whitespace().collect::<Vec<_>>().join(" "))
+    let target = match &value {
+        Some(v) => KEYS.iter().find_map(|k| v.get(k)?.as_str().map(str::to_owned)),
+        // Still being written (or cut at the cap): the first known field as far as it goes.
+        None => KEYS.iter().find_map(|k| partial_field(args, k)),
+    };
+    let target = match target {
+        Some(t) => t,
+        // Half-written JSON with none of the known fields yet: nothing, rather than its first characters.
+        None if value.is_none() && args.trim_start().starts_with('{') => String::new(),
+        // Whole arguments with none of them (another tool): the arguments themselves.
+        None => args.to_owned(),
+    };
+    (name, target.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// The string value of `"key": "…"` in JSON that may stop anywhere, unescaped up to its closing quote or the end.
+fn partial_field(json: &str, key: &str) -> Option<String> {
+    let at = json.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n' | 't' | 'r') => out.push(' '),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// One request and what Pi did for it: entries `user..end`, the user's message first.
@@ -430,6 +488,9 @@ impl Transcript {
                 _ => "completed",
             };
             self.journal.push(Record::RunEnded { outcome });
+            if let Some(start) = self.run_started {
+                self.run_times.push((self.entries.len(), at.saturating_duration_since(start)));
+            }
             // Something may have switched the session file meanwhile; the "already open" guard needs the current one.
             self.outbox.extend([Command::GetState, Command::GetSessionStats]);
         }
@@ -440,7 +501,8 @@ impl Transcript {
             Event::MessageStart { message } => match message.role {
                 // User messages appear when Pi actually reads them, so a queued steer shows up at the right place.
                 Role::User => {
-                    self.push(Kind::User, message.content.text_and_images());
+                    let i = self.push(Kind::User, message.content.text());
+                    self.entries[i].images = message.content.images();
                 }
                 Role::Assistant => self.blocks.clear(),
                 Role::Other => {}
@@ -510,6 +572,7 @@ impl Transcript {
                 self.models = serde_json::from_value(data["models"].clone()).unwrap_or_default();
                 self.models.sort_by_key(ModelInfo::key);
                 self.model_keys = self.models.iter().map(|m| m.key().to_lowercase()).collect();
+                self.models_known = true;
             }
             Event::Response { command, data, .. } if command == "get_available_thinking_levels" => {
                 self.thinking_levels = serde_json::from_value(data["levels"].clone()).unwrap_or_default();
@@ -560,7 +623,8 @@ impl Transcript {
         for raw in list {
             match <HistoryMessage as serde::Deserialize>::deserialize(raw) {
                 Ok(HistoryMessage::User { content }) => {
-                    self.push(Kind::User, content.text_and_images());
+                    let i = self.push(Kind::User, content.text());
+                    self.entries[i].images = content.images();
                 }
                 Ok(HistoryMessage::Assistant { content, stop_reason, error_message }) => {
                     for part in content {
@@ -608,14 +672,34 @@ impl Transcript {
         }
         match serde_json::from_str::<Auto>(message) {
             Ok(a) if a.pier == approvals::ENVELOPE_VERSION && (a.auto == "allowed" || a.auto == "denied") => {
-                let first = a.detail.lines().next().unwrap_or_default();
-                self.push(Kind::Notice, cap(format!("{} {first} → {} ({})", a.tool, a.auto, a.mode)));
+                // Allowed: a tag on its step, folded with it. Refused, or no step to put it on: a line of its own.
+                let tagged = a.auto == "allowed" && self.tag_allowed(&a.tool, &a.mode.to_lowercase());
+                if !tagged {
+                    let first = a.detail.lines().next().unwrap_or_default();
+                    self.push(Kind::Notice, cap(format!("{} {first} → {} ({})", a.tool, a.auto, a.mode)));
+                }
                 let decision = if a.auto == "allowed" { "auto-allowed" } else { "auto-denied" };
                 self.journal.push(Record::AutoDecided { tool: a.tool, detail: a.detail, decision, mode: a.mode });
             }
             _ => {
                 self.push(Kind::Notice, message);
             }
+        }
+    }
+
+    /// Marks the oldest step of this run calling `tool` that is still under way and not yet marked as allowed by
+    /// `who`; false when there is none (Pi asks before the call runs, so it is normally there).
+    pub(super) fn tag_allowed(&mut self, tool: &str, who: &str) -> bool {
+        let start = self.entries.iter().rposition(|e| e.kind == Kind::User).map_or(0, |i| i + 1);
+        let step = self.entries[start..]
+            .iter_mut()
+            .find(|e| e.kind == Kind::Tool && e.ok.is_none() && e.allowed.is_none() && e.text.split(' ').next() == Some(tool));
+        match step {
+            Some(e) => {
+                e.allowed = Some(who.to_owned());
+                true
+            }
+            None => false,
         }
     }
 

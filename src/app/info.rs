@@ -2,10 +2,11 @@
 //! conversation changed, its context; Restore: the restore points), each section a card.
 
 use super::style::Tip;
-use super::{icons, open_in_editor, style};
+use super::{icons, style};
 use eframe::egui::{self, RichText};
 use pier::session::transcript::{Kind, SUPERVISION_KEY, tool_summary};
 use pier::workspace::{Tab, Workspace};
+use std::path::Path;
 use std::time::Instant;
 
 /// Below this window width the column is not shown; the head keeps the context gauge.
@@ -26,45 +27,74 @@ pub fn toggle(ui: &egui::Ui) {
     let now = hidden(ui);
     ui.data_mut(|d| d.insert_temp(hidden_id(), !now));
 }
-/// Back on Details, shown (the rail's Waiting for you).
-pub fn show_again(ui: &egui::Ui) {
-    ui.data_mut(|d| {
-        d.insert_temp(hidden_id(), false);
-        d.insert_temp(view_id(), false);
-    });
+/// The column's views, behind its icons.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Details,
+    Restore,
+    Files,
 }
 
-/// `new_page`: the New conversation page is shown, so no conversation is active.
-pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool) {
+fn set_view(ui: &egui::Ui, view: View) {
+    ui.data_mut(|d| d.insert_temp(view_id(), view));
+}
+
+/// Back on Details, shown (the rail's Waiting for you).
+pub fn show_again(ui: &egui::Ui) {
+    ui.data_mut(|d| d.insert_temp(hidden_id(), false));
+    set_view(ui, View::Details);
+}
+
+/// `new_page`: the New conversation page is shown, so no conversation is active. `current`: the file open over the
+/// conversation, marked in the Files view.
+pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Option<&std::path::Path>) {
     // Resizable from its left edge, as the conversations column is from its right one.
     egui::Panel::right("info").resizable(true).default_size(360.0).size_range(300.0..=560.0).frame(style::clear(0)).show(ui, |ui| {
-        let restore = ui.data(|d| d.get_temp::<bool>(view_id())).unwrap_or(false);
+        let view = ui.data(|d| d.get_temp::<View>(view_id())).unwrap_or(View::Details);
         // The views' icons, under each an underline for the chosen one; a hairline under them all, level with the head's.
         ui.spacing_mut().item_spacing.y = 0.0;
         let row = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.available_width(), 40.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (icon, hint, is_restore) in [(icons::INFO, "Details", false), (icons::HISTORY, "Restore points", true)] {
-                let r = style::icon_button(ui, icon, hint, restore == is_restore);
-                if restore == is_restore {
+            for (icon, hint, this) in [
+                (icons::INFO, "Details", View::Details),
+                (icons::FOLDER, "Files", View::Files),
+                (icons::HISTORY, "Restore points", View::Restore),
+            ] {
+                let r = style::icon_button(ui, icon, hint, view == this);
+                if view == this {
                     let t = style::theme(ui);
                     let line = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 4.0, row.bottom() - 2.0), egui::vec2(20.0, 2.0));
                     ui.painter().rect_filled(line, 0, t.fg);
                 }
                 if r.clicked() {
-                    ui.data_mut(|d| d.insert_temp(view_id(), is_restore));
+                    set_view(ui, this);
                 }
             }
         });
         ui.advance_cursor_after_rect(row);
         // Drawn as the head's is (inside its 40 px, not under them), so the two meet as one line.
         style::hairline_under(ui, row);
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        super::style::scrolled(ui, egui::ScrollArea::vertical().auto_shrink(false), [false, true], |ui| {
             egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 let tab = if new_page { None } else { ws.active_tab().map(|t| t.id) };
-                if restore {
+                if view == View::Files {
+                    match tab.and_then(|id| ws.tabs.iter().find(|t| t.id == id)) {
+                        Some(tab) if !pier::recent::is_no_folder(&tab.folder) => {
+                            let changed: Vec<_> =
+                                touched(tab.t.entries()).into_iter().map(|f| (tab.folder.join(&f.path), f.added, f.removed)).collect();
+                            super::files_view::tree(ui, &tab.folder, &changed, current);
+                        }
+                        Some(_) => {
+                            ui.label(RichText::new("This conversation has no project folder.").weak());
+                        }
+                        None => empty(ui),
+                    }
+                    return;
+                }
+                if view == View::Restore {
                     match tab.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
                         Some(tab) => restore_points(tab, ui),
                         None => empty(ui),
@@ -115,8 +145,10 @@ fn section(ui: &mut egui::Ui, title: &str, note: &str, body: impl FnOnce(&mut eg
 /// A small square answer button (✕ or ✓), tinted.
 fn answer_button(ui: &mut egui::Ui, icon: icons::Icon, color: egui::Color32, hint: &str, enabled: bool) -> bool {
     let t = style::theme(ui);
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-    let fill = t.tint(color, if r.hovered() && enabled { 0.30 } else { 0.16 });
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), sense);
+    let lit = style::hover_fade(ui, &r, r.hovered() && enabled);
+    let fill = t.tint(color, 0.16 + 0.14 * lit);
     ui.painter().rect_filled(rect, style::radius(ui), fill);
     style::paint_icon(ui, icon, rect, 14.0, if enabled { color } else { t.dim });
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
@@ -148,10 +180,11 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 20.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.5, t.fg);
+                        // Yellow, as everywhere a request waits for you (the tab, the header).
+                        ui.painter().circle_filled(dot.center(), 3.5, t.yellow);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            let title = ui.add(egui::Label::new(&a.title).wrap().sense(egui::Sense::click()));
+                            let title = ui.add(egui::Label::new(super::approvals::heading(a)).wrap().sense(egui::Sense::click()));
                             let left = a
                                 .deadline
                                 .map(|d| format!(" · {} s", d.saturating_duration_since(Instant::now()).as_secs()))
@@ -179,20 +212,21 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
 /// Files this conversation wrote or edited, with how many times; a click opens one.
 /// A file Pi changed in the session.
 #[derive(Default)]
-struct Touched {
-    path: String,
-    edits: usize,
-    added: usize,
-    removed: usize,
-    diffs: Vec<String>,
+pub(super) struct Touched {
+    /// As Pi wrote it: relative to the folder, or whole.
+    pub path: String,
+    pub edits: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub diffs: Vec<String>,
 }
 
-fn files(tab: &mut Tab, ui: &mut egui::Ui) {
-    // Each file once: how many edits, lines added and removed, and the edits' diffs (a result's diff goes with the call
-    // just before it).
+/// Each file the conversation wrote or edited, once: how many edits, lines added and removed, and the edits' diffs
+/// (a result's diff goes with the call just before it).
+pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touched> {
     let mut touched: Vec<Touched> = Vec::new();
     let mut last: Option<usize> = None;
-    for e in tab.t.entries() {
+    for e in entries {
         match e.kind {
             Kind::Tool => {
                 last = None;
@@ -218,6 +252,11 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
             _ => {}
         }
     }
+    touched
+}
+
+fn files(tab: &mut Tab, ui: &mut egui::Ui) {
+    let touched = touched(tab.t.entries());
     let mut open = None;
     let mut to_restore = false;
     section(ui, "Changes", "this session", |ui| {
@@ -230,9 +269,15 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
             let mut shown = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
             ui.horizontal(|ui| {
                 let path = &f.path;
-                let chip = egui::Button::new(RichText::new(path).small().color(t.link)).fill(t.tint(t.link, 0.10)).small();
-                if ui.add(chip).tip(format!("Open {path}")).clicked() {
-                    open = Some(path.clone());
+                if super::files_view::inside_by_name(&tab.folder, Path::new(path)) {
+                    let chip = egui::Button::new(RichText::new(path).small().color(t.link)).fill(t.tint(t.link, 0.10)).small();
+                    if ui.add(chip).tip(format!("Open {path}")).clicked() {
+                        open = Some(path.clone());
+                    }
+                } else {
+                    // Outside the project: named, not opened in Pier.
+                    let chip = egui::Button::new(RichText::new(path).small().color(t.dim)).fill(t.tint(t.dim, 0.08)).small();
+                    ui.add_enabled(false, chip).on_disabled_hover_text("Outside the project: Pier opens only the project's files");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -267,17 +312,16 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
         let has_points = tab.t.entries().iter().any(|e| e.checkpoint.is_some());
         if has_points {
             let link = egui::Button::image_and_text(style::image(icons::HISTORY, 14.0).tint(t.dim), RichText::new("Restore points").weak())
-                .frame(false);
+                .frame_when_inactive(false);
             to_restore = ui.add(link).clicked();
         }
     });
-    if let Some(path) = open
-        && let Err(e) = open_in_editor(&tab.folder.join(&path))
-    {
-        tab.t.error(format!("Cannot open {path}: {e}"));
+    // In Pier's own file view, on what changed.
+    if let Some(path) = open {
+        super::files_view::request(ui.ctx(), tab.folder.join(&path), Some(super::files_view::Mode::Changes));
     }
     if to_restore {
-        ui.data_mut(|d| d.insert_temp(view_id(), true));
+        set_view(ui, View::Restore);
     }
 }
 

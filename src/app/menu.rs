@@ -97,6 +97,39 @@ pub fn under<R>(ui: &egui::Ui, response: egui::Response, content: impl FnOnce(&m
     (response, inner.map(|r| r.inner))
 }
 
+/// A right-click menu on `response`, on Pier's card, `width` wide. `content` closes it with `ui.close()`.
+pub fn context<R>(ui: &egui::Ui, response: &egui::Response, width: f32, content: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    egui::Popup::context_menu(response)
+        .frame(frame(ui))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            content(ui)
+        })
+        .map(|r| r.inner)
+}
+
+/// A text field as a menu's row: an icon, the text on a lit ground, no box of its own.
+pub fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, icon: Icon, limit: usize) -> egui::Response {
+    let t = style::theme(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW + 2.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, row_radius(ui), mix(t.card, t.fg, 0.07));
+    let spot = egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + SLOT / 2.0, rect.center().y), egui::vec2(SLOT, SLOT));
+    style::paint_icon(ui, icon, spot, 14.0, t.dim);
+    let inner = egui::Rect::from_min_max(egui::pos2(spot.right() + 8.0, rect.top()), egui::pos2(rect.right() - PAD, rect.bottom()));
+    ui.put(
+        inner,
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .char_limit(limit)
+            .frame(egui::Frame::NONE)
+            .background_color(Color32::TRANSPARENT)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(inner.width()),
+    )
+}
+
 /// A menu's width: what its rows measured on the last pass, what they measure on this one; and when it opened, and
 /// how many rows came in so far this pass (each comes 15 ms after the one above).
 #[derive(Clone, Copy, Default)]
@@ -140,7 +173,7 @@ pub struct Item<'a> {
     text: &'a str,
     /// `Some`: a choice, checked when `true`; `None`: an action, with no check column.
     chosen: Option<bool>,
-    mark: Option<&'a str>,
+    mark: Option<&'a std::path::Path>,
     icon: Option<Icon>,
     note: Option<&'a str>,
     keys: &'a [&'a str],
@@ -149,9 +182,16 @@ pub struct Item<'a> {
     lit: bool,
     /// Where a filter matched, in bytes of `text`: drawn in the accent.
     found: Option<std::ops::Range<usize>>,
+    /// What cannot be taken back in the menu (Delete): its text and icon in red, lit in red.
+    danger: bool,
 }
 
 impl<'a> Item<'a> {
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
     pub fn new(text: &'a str) -> Self {
         Self { text, ..Self::default() }
     }
@@ -162,9 +202,9 @@ impl<'a> Item<'a> {
         self
     }
 
-    /// A project's mark before the text, from its name.
-    pub fn mark(mut self, name: &'a str) -> Self {
-        self.mark = Some(name);
+    /// A project's mark before the text, as the user set it.
+    pub fn mark(mut self, folder: &'a std::path::Path) -> Self {
+        self.mark = Some(folder);
         self
     }
 
@@ -206,7 +246,8 @@ impl<'a> Item<'a> {
         let t = style::theme(ui);
         let body = egui::TextStyle::Body.resolve(ui.style());
         let small = egui::TextStyle::Small.resolve(ui.style());
-        let text = ui.painter().layout_job(highlighted(self.text, self.found.clone(), body, t.fg, t.accent));
+        let ink = if self.danger { t.red } else { t.fg };
+        let text = ui.painter().layout_job(highlighted(self.text, self.found.clone(), body, ink, t.accent));
         let detail = self.detail.map(|d| ui.painter().layout(d.to_owned(), small.clone(), t.dim, 280.0));
         let note = self.note.map(|n| ui.painter().layout_no_wrap(n.to_owned(), small.clone(), t.dim));
         let caps: Vec<_> =
@@ -239,7 +280,8 @@ impl<'a> Item<'a> {
         ui.multiply_opacity(arrived);
         let painter = ui.painter();
         if lit > 0.0 {
-            painter.rect_filled(rect, row_radius(ui), mix(t.card, t.accent, 0.18).gamma_multiply(lit));
+            let tint = if self.danger { t.red } else { t.accent };
+            painter.rect_filled(rect, row_radius(ui), mix(t.card, tint, 0.18).gamma_multiply(lit));
         }
         let mut x = rect.left() + PAD;
         // The first line's middle: the text, the check, the mark sit on it; the detail goes under.
@@ -250,14 +292,14 @@ impl<'a> Item<'a> {
         }
         x += check;
         let spot = egui::Rect::from_center_size(egui::pos2(x + SLOT / 2.0, line), egui::vec2(SLOT, SLOT));
-        if let Some(name) = self.mark {
-            style::paint_project_mark(painter, spot, name, style::radius(ui).min(3));
+        if let Some(folder) = self.mark {
+            style::paint_folder_mark(painter, spot, folder, style::radius(ui).min(3));
         } else if let Some(icon) = self.icon {
-            style::paint_icon(ui, icon, spot, 16.0, t.dim);
+            style::paint_icon(ui, icon, spot, 16.0, if self.danger { t.red } else { t.dim });
         }
         x += lead;
         let text_top = line - text.size().y / 2.0;
-        painter.galley(egui::pos2(x, text_top), text, t.fg);
+        painter.galley(egui::pos2(x, text_top), text, ink);
         if let Some(d) = detail {
             painter.galley(egui::pos2(x, text_top + ROW / 2.0 + 3.0), d, t.dim);
         }
@@ -321,13 +363,23 @@ pub fn separator(ui: &mut egui::Ui) {
 /// A dim line of help in a menu, wrapped at a menu's width: a label would take all the screen's while the menu is
 /// measured.
 pub fn note(ui: &mut egui::Ui, text: &str) {
-    let t = style::theme(ui);
+    let dim = style::theme(ui).dim;
+    note_in(ui, text, dim);
+}
+
+/// A note in the error colour: what went wrong.
+pub fn error(ui: &mut egui::Ui, text: &str) {
+    let red = ui.visuals().error_fg_color;
+    note_in(ui, text, red);
+}
+
+fn note_in(ui: &mut egui::Ui, text: &str, color: Color32) {
     let small = egui::TextStyle::Small.resolve(ui.style());
     let wrap = (ui.available_width() - 2.0 * PAD).max(NOTE_WIDTH);
-    let galley = ui.painter().layout(text.to_owned(), small, t.dim, wrap);
+    let galley = ui.painter().layout(text.to_owned(), small, color, wrap);
     want_width(ui, PAD + galley.size().x + PAD);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(PAD + galley.size().x + PAD, galley.size().y + 6.0), egui::Sense::hover());
-    ui.painter().galley(rect.left_top() + egui::vec2(PAD, 3.0), galley, t.dim);
+    ui.painter().galley(rect.left_top() + egui::vec2(PAD, 3.0), galley, color);
 }
 
 /// A menu's help line wraps at the menu's width, or this if the menu is narrower.
@@ -454,7 +506,7 @@ pub fn choose<T: PartialEq + Copy>(
             .collect();
         let (lit, entered) = filter.as_mut().map_or((usize::MAX, None), |f| f.rows(ui, matches.len()));
         let mut pick = entered.map(|n| matches[n].0);
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(360.0), [false, true], |ui| {
             if matches.is_empty() {
                 note(ui, "Nothing matches.");
             }

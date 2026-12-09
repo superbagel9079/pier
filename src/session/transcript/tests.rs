@@ -145,6 +145,22 @@ fn risks_and_the_allowlist_proposal_reach_the_approval() {
 }
 
 #[test]
+fn an_allowed_step_is_tagged_instead_of_a_line() {
+    let mut t = Transcript::default();
+    t.entries.push(Entry::new(Kind::User, "go"));
+    t.entries.push(Entry::new(Kind::Tool, r#"write {"path":"a"}"#));
+    t.entries.push(Entry::new(Kind::Tool, r#"write {"path":"b"}"#));
+    let auto = r#"{\"pier\":1,\"auto\":\"allowed\",\"tool\":\"write\",\"detail\":\"a\",\"mode\":\"Accept edits\"}"#;
+    feed(&mut t, &[&format!(r#"{{"type":"extension_ui_request","id":"n1","method":"notify","message":"{auto}"}}"#)]);
+    assert_eq!(t.entries.len(), 3, "no line of its own");
+    assert_eq!(t.entries[1].allowed.as_deref(), Some("accept edits"));
+    assert_eq!(t.entries[2].allowed, None, "one step per decision, the oldest first");
+    let denied = auto.replace("allowed", "denied");
+    feed(&mut t, &[&format!(r#"{{"type":"extension_ui_request","id":"n2","method":"notify","message":"{denied}"}}"#)]);
+    assert_eq!(t.entries.last().unwrap().kind, Kind::Notice, "a refusal stays in sight");
+}
+
+#[test]
 fn decisions_taken_by_a_mode_are_shown_and_journaled() {
     let mut t = Transcript::default();
     let auto = r#"{\"pier\":1,\"auto\":\"allowed\",\"tool\":\"write\",\"detail\":\"src/a.rs\",\"mode\":\"Accept edits\"}"#;
@@ -511,6 +527,10 @@ fn tool_calls_read_as_one_short_line() {
     assert_eq!(tool_summary(r#"mcp__x {"a":1}"#), ("mcp__x", r#"{"a":1}"#.to_owned()), "no known target: the arguments");
     assert_eq!(tool_summary(r#"bash {"command":"echo …"#).0, "bash", "a cut call still has its name");
     assert_eq!(tool_summary("read").1, "", "no arguments yet (still streaming)");
+    // Half-written arguments read as far as they go, never as raw JSON.
+    assert_eq!(tool_summary(r#"bash {"command": "ls -la"#).1, "ls -la");
+    assert_eq!(tool_summary(r#"bash {"command": "echo \"hi\" && ls"#).1, r#"echo "hi" && ls"#);
+    assert_eq!(tool_summary(r#"bash {"comm"#).1, "", "no field yet");
 }
 
 #[test]

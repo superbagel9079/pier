@@ -2,25 +2,31 @@
 //! that lives in `pier::workspace`, so the interface can be reworked without touching what Pier does.
 
 mod approvals;
+mod catalog;
 mod composer;
 mod cursor;
 mod diff_view;
+mod files_view;
 mod icons;
 mod info;
 mod markdown;
 mod menu;
 mod motion;
 mod new_page;
+mod notify;
 mod palette;
 mod picture;
 #[cfg(test)]
 mod preview;
+mod projects_page;
 mod queue_view;
+mod search;
 mod settings_page;
 mod sidebar;
 mod status_bar;
 pub mod style;
 mod transcript_view;
+mod viewer;
 pub mod window;
 
 use eframe::egui;
@@ -52,6 +58,89 @@ fn pick_folder() -> Option<PathBuf> {
 }
 
 /// Repaints the window when a tab's Pi sends something.
+/// The tab whose × asks to stop a run: kept in egui's memory until answered.
+fn closing_id() -> egui::Id {
+    egui::Id::NULL.with("close_confirm")
+}
+
+impl PierApp {
+    /// A tab's ×: closes it at once if Pi is idle (it stays in the folder's list, to resume); while Pi works or
+    /// waits for an approval, asks first.
+    fn close_tab(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(tab) = self.ws.tabs.get(i) else { return };
+        if tab.busy() {
+            ctx.data_mut(|d| d.insert_temp(closing_id(), tab.id));
+        } else {
+            self.ws.close(i);
+        }
+    }
+
+    /// The question for a busy tab's ×: Stop and close, or Keep it.
+    fn close_confirm(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(id) = ctx.data(|d| d.get_temp::<u64>(closing_id())) else { return };
+        let Some(i) = self.ws.tabs.iter().position(|t| t.id == id) else {
+            ctx.data_mut(|d| d.remove::<u64>(closing_id()));
+            return;
+        };
+        let t = style::theme(ui);
+        let title = self.ws.tabs[i].title();
+        let frame =
+            egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(style::radius(ui)).inner_margin(20);
+        let mut answer = None;
+        let modal = egui::Modal::new(closing_id()).frame(frame).show(&ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(style::strong(format!("Stop \"{title}\"?")));
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "Pi is still working on it. Closing stops the run; the conversation stays in the folder's list, to pick up later.",
+                )
+                .weak(),
+            );
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(style::primary(ui, "Stop and close")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Keep it").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        if let Some(close) = answer {
+            ctx.data_mut(|d| d.remove::<u64>(closing_id()));
+            if close {
+                self.ws.close(i);
+            }
+        }
+    }
+}
+
+/// What a preset sets, in a line: model, thinking, tools, its own prompt, its folder.
+fn preset_summary(p: &Preset) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = &p.model {
+        parts.push(m.rsplit('/').next().unwrap_or(m).to_owned());
+    }
+    if let Some(t) = &p.thinking {
+        parts.push(format!("thinking {t}"));
+    }
+    if let Some(t) = &p.tools {
+        parts.push(t.replace(',', " · "));
+    }
+    if p.append_system_prompt.is_some() {
+        parts.push("own prompt".to_owned());
+    }
+    if let Some(dir) = &p.cwd {
+        parts.push(dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned()));
+    }
+    parts.join("  ·  ")
+}
+
 fn waker(ctx: &egui::Context) -> impl Fn() + Send + Clone + 'static {
     let ctx = ctx.clone();
     move || ctx.request_repaint()
@@ -91,6 +180,12 @@ fn window_background(_frame: &eframe::Frame, _color: Option<egui::Color32>) {}
 
 /// The folder's last component, or the whole path for a drive root.
 fn folder_name(folder: &Path) -> String {
+    if pier::recent::is_no_folder(folder) {
+        return "No folder".to_owned();
+    }
+    if let Some(name) = pier::projects::look_of(folder).and_then(|l| l.name) {
+        return name;
+    }
     folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string())
 }
 
@@ -140,6 +235,22 @@ pub struct PierApp {
     settings_open: bool,
     /// The window was made see-through when it opened (a material other than Solid, with DirectX 12).
     see_through: bool,
+    /// Windows notifications, from Pier's window (known from the first frame).
+    notifier: notify::Notifier,
+    /// A project file open over the conversation (from the Files view or a changed file), and whether it shows: a
+    /// file closed with unsaved edits is kept, to come back to.
+    files: Vec<files_view::FilePage>,
+    /// The file tab shown (an index in `files`), in place of the conversation.
+    file_shown: Option<usize>,
+    /// A file tab whose × waits on Save / Don't save / Cancel.
+    closing_file: Option<usize>,
+    /// Pier asked to close with files edited and not saved: the question is up (`quit_ask`), or answered (`quitting`).
+    quit_ask: bool,
+    quitting: bool,
+    /// The conversation the file was opened from: going to another one shows that one.
+    file_tab: Option<u64>,
+    /// A second conversation shown beside the active one (its tab's id), to follow two runs at once.
+    split: Option<u64>,
 }
 
 impl PierApp {
@@ -160,6 +271,14 @@ impl PierApp {
             settings_error,
             settings_open: false,
             see_through,
+            notifier: Default::default(),
+            files: Vec::new(),
+            file_shown: None,
+            closing_file: None,
+            quit_ask: false,
+            quitting: false,
+            file_tab: None,
+            split: None,
         }
     }
 
@@ -181,12 +300,33 @@ impl PierApp {
             Attention::Approval => self.settings.flash_when_approval,
             Attention::RunEnded => self.settings.flash_when_done,
         };
-        if let Some(why) = self.ws.attention(focused).filter(wanted) {
+        if let Some((why, i)) = self.ws.attention_from(focused).filter(|(why, _)| wanted(why)) {
             let kind = match why {
                 Attention::Approval => egui::UserAttentionType::Critical,
                 Attention::RunEnded => egui::UserAttentionType::Informational,
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+            // And a Windows notification, the window not being looked at: which conversation, and what happened.
+            if !focused && let Some(tab) = self.ws.tabs.get(i) {
+                let folder = folder_name(&tab.folder);
+                let title = format!("Pier · {folder}");
+                let what = match why {
+                    Attention::Approval => match tab.t.approvals().front() {
+                        Some(a) => format!("{}\n{}", approvals::heading(a), tab.title()),
+                        None => format!("Pi waits for you\n{}", tab.title()),
+                    },
+                    Attention::RunEnded => {
+                        let how = match tab.t.state() {
+                            pier::session::state::State::Failed => "Pi stopped on an error",
+                            pier::session::state::State::Crashed => "Pi quit",
+                            pier::session::state::State::Stopped => "Run stopped",
+                            _ => "Pi is done",
+                        };
+                        format!("{how}\n{}", tab.title())
+                    }
+                };
+                self.notifier.show(&title, &what);
+            }
         }
         let waiting = self.ws.waiting_approvals();
         let title = if waiting == 0 { "Pier".to_owned() } else { format!("Pier · {waiting} waiting for approval") };
@@ -196,36 +336,41 @@ impl PierApp {
         }
     }
 
-    /// The Presets submenu (of the conversations' options menu).
-    fn presets_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Presets", |ui| self.presets_items(ui));
-    }
-
-    /// The presets, one click opens a new conversation launched with one; then Edit presets….
+    /// The presets, each with what it sets under its name; one click opens a new conversation launched with one; then Edit presets….
     fn presets_items(&mut self, ui: &mut egui::Ui) {
         let mut pick = None;
+        let mut examples = false;
         match &self.presets {
-            Err(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
+            Err(e) => menu::error(ui, e),
             Ok(list) if list.is_empty() => {
-                ui.weak("No presets yet. Edit presets… creates an example file.");
+                menu::note(ui, "No presets yet. A preset starts a conversation with its own model, thinking and tools.");
+                ui.add_space(2.0);
+                examples = menu::Item::new("Create example presets").icon(icons::PLUS).show(ui).clicked();
             }
             Ok(list) => {
                 for (i, p) in list.iter().enumerate() {
-                    if ui.button(&p.name).tip(p.args().join(" ")).clicked() {
+                    let detail = preset_summary(p);
+                    let mut item = menu::Item::new(&p.name).icon(icons::ZAP);
+                    if !detail.is_empty() {
+                        item = item.detail(&detail);
+                    }
+                    if item.show(ui).tip(p.args().join(" ")).clicked() {
                         pick = Some(i);
                         ui.close();
                     }
                 }
             }
         }
-        ui.separator();
-        if ui.button("Edit presets…").clicked() {
+        menu::separator(ui);
+        if menu::Item::new("Edit presets…").icon(icons::PENCIL).note("presets.json").show(ui).clicked() {
             if let Err(e) = presets::ensure_file().and_then(|p| open_in_editor(&p)) {
                 self.presets = Err(format!("cannot open presets.json: {e}"));
             }
             ui.close();
+        }
+        // The examples written, the menu stays open on them.
+        if examples {
+            self.presets = presets::ensure_file().map_err(|e| format!("cannot write presets.json: {e}")).and_then(|p| presets::load(&p));
         }
         if let Some(i) = pick
             && let Ok(list) = &self.presets
@@ -274,6 +419,7 @@ impl eframe::App for PierApp {
             self.background_set = true;
             // A see-through window gets black, transparent there: a colour would show as a solid band while resizing.
             window_background(frame, (!self.see_through).then_some(ui.visuals().panel_fill));
+            self.notifier.attach(frame);
             window::frame(frame, ui.visuals().dark_mode, self.see_through.then_some(self.settings.material));
         }
         self.draw(ui);
@@ -289,11 +435,19 @@ impl PierApp {
     /// conversation page) under its head and tabs, and what waits for the user on the right. Settings take the whole
     /// window, as there.
     fn draw(&mut self, ui: &mut egui::Ui) {
+        // First: an open picture takes the wheel and Escape before the shortcuts and the conversation would.
+        viewer::show(ui.ctx());
         let backdrop = style::backdrop(ui);
         let window = ui.ctx().content_rect();
         window::drag_area(ui);
         self.shortcuts(ui);
         self.palette(ui);
+        self.close_confirm(ui);
+        self.quit_confirm(ui);
+        // A menu asked for a settings page (the model menu, for Models).
+        if ui.data_mut(|d| d.remove_temp::<bool>(settings_page::open_id())).unwrap_or(false) {
+            self.settings_open = true;
+        }
         if self.settings_open {
             self.settings_page(ui);
             style::paint_background(ui, backdrop, &self.settings, window, self.see_through);
@@ -311,13 +465,20 @@ impl PierApp {
         // Folded away while it would only say there is nothing to show: no conversation, nothing waiting.
         let info_shown = width >= info::MIN_WINDOW && !info::hidden(ui) && self.info_has_content();
         if info_shown {
-            info::show(&mut self.ws, ui, self.new_page.is_some());
+            let current = self.file_shown.map(|i| self.files[i].path.clone());
+            info::show(&mut self.ws, ui, self.new_page.is_some(), current.as_deref());
         }
+        self.take_file_request(ui);
+        // Another conversation chosen (the sidebar, a shortcut): it shows, not the file.
+        if self.file_shown.is_some() && self.ws.active_tab().map(|t| t.id) != self.file_tab {
+            self.file_shown = None;
+        }
+        self.close_file_confirm(ui);
         self.head(ui, info_shown);
         // What the panels left: the conversation, lit alone when the gradient does not go around the window.
         let lit = if self.settings.gradient_around { window } else { ui.available_rect_before_wrap() };
         style::paint_background(ui, backdrop, &self.settings, lit, self.see_through);
-        let new_page = self.new_page.is_some() || self.ws.tabs.is_empty();
+        let new_page = self.new_page.is_some() || (self.ws.tabs.is_empty() && self.file_shown.is_none());
         // A veil of the theme's colour under a conversation, over a busy backdrop: its text stays legible. Not on the
         // New conversation page, whose few lines sit on cards.
         if !new_page {
@@ -325,19 +486,253 @@ impl PierApp {
         }
         if new_page {
             self.new_page(ui);
-        } else if let Some(tab) = self.ws.active_tab() {
-            let conversation = ui.available_rect_before_wrap();
-            // Working, not waiting on you: the pointer says so over the conversation (everything still answers).
-            let working = tab.t.state() == pier::session::state::State::Running;
-            queue_view::show(tab, ui);
-            composer::show(tab, ui, self.settings.send_with_ctrl_enter);
-            approvals::show(tab, ui);
-            transcript_view::show(tab, ui, self.settings.fold_runs);
-            if working && ui.rect_contains_pointer(conversation) && ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Progress);
+        } else if let Some(i) = self.file_shown {
+            // An approval still shows over the file: Pi waits on it either way.
+            let page = &mut self.files[i];
+            let diffs = match self.ws.tabs.get_mut(self.ws.active) {
+                Some(tab) => {
+                    approvals::show(tab, ui);
+                    if page.folder == tab.folder { files_view::pi_diffs(tab.t.entries(), &tab.folder, &page.path) } else { Vec::new() }
+                }
+                None => Vec::new(),
+            };
+            if files_view::show(page, ui, &diffs) {
+                self.file_shown = None;
             }
+        } else if let Some(other) = self.split_index() {
+            // Two conversations side by side, a hairline between them; each half its own conversation and composer.
+            let rect = ui.available_rect_before_wrap();
+            let mid = rect.center().x.round();
+            let halves = [(self.ws.active, rect.with_max_x(mid)), (other, rect.with_min_x(mid + 1.0))];
+            // Ctrl+F searches the half under the pointer (the main one when it is over neither).
+            let right = ui.ctx().pointer_latest_pos().is_some_and(|p| halves[1].1.contains(p));
+            search::keys_to(ui.ctx(), Some(self.ws.tabs[if right { other } else { self.ws.active }].id));
+            let t = style::theme(ui);
+            ui.painter().vline(mid, rect.y_range(), egui::Stroke::new(1.0, t.line));
+            let mut swap = false;
+            let mut close = false;
+            for (side, (i, half)) in halves.into_iter().enumerate() {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(half).id_salt(("half", side)), |ui| {
+                    let tab = &mut self.ws.tabs[i];
+                    egui::Panel::top(("half_head", tab.id)).exact_size(30.0).frame(style::clear(egui::Margin::symmetric(16, 0))).show(
+                        ui,
+                        |ui| {
+                            // The buttons first, from the right, so a long title is cut before them.
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if side == 1 {
+                                    close = style::icon_button(ui, icons::X, "Close the side by side view", false).clicked();
+                                    swap = style::icon_button(
+                                        ui,
+                                        icons::ARROW_LEFT,
+                                        "Make this the main conversation (its details on the right)",
+                                        false,
+                                    )
+                                    .clicked();
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (_, color) = status_bar::state_style(tab.t.state(), ui.visuals());
+                                    let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 3.0, if side == 0 { t.accent } else { color });
+                                    let title = egui::RichText::new(tab.title()).small().color(if side == 0 { t.fg } else { t.dim });
+                                    ui.add(egui::Label::new(title).truncate());
+                                });
+                            });
+                        },
+                    );
+                    Self::conversation(tab, ui, &self.settings);
+                });
+            }
+            if close {
+                self.split = None;
+            } else if swap {
+                self.split = Some(self.ws.tabs[self.ws.active].id);
+                self.ws.active = other;
+            }
+        } else if let Some(tab) = self.ws.active_tab() {
+            search::keys_to(ui.ctx(), None);
+            Self::conversation(tab, ui, &self.settings);
         }
         window::controls(ui);
+    }
+
+    /// One conversation in `ui`: the queue, the composer, an approval, the transcript.
+    fn conversation(tab: &mut pier::workspace::Tab, ui: &mut egui::Ui, settings: &Settings) {
+        let conversation = ui.available_rect_before_wrap();
+        // Working, not waiting on you: the pointer says so over the conversation (everything still answers).
+        let working = tab.t.state() == pier::session::state::State::Running;
+        queue_view::show(tab, ui);
+        composer::show(tab, ui, settings.send_with_ctrl_enter);
+        approvals::show(tab, ui);
+        markdown::set_root(ui.ctx(), Some(tab.folder.clone()));
+        transcript_view::show(tab, ui, settings.fold_runs);
+        markdown::set_root(ui.ctx(), None);
+        search::drawn(ui.ctx());
+        if working && ui.rect_contains_pointer(conversation) && ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Progress);
+        }
+    }
+
+    /// The tab shown beside the active one, while it is open and is not the active one.
+    fn split_index(&mut self) -> Option<usize> {
+        let i = self.split.and_then(|id| self.ws.tabs.iter().position(|t| t.id == id)).filter(|&i| i != self.ws.active);
+        if i.is_none() {
+            self.split = None;
+        }
+        i
+    }
+
+    /// A file asked for (the Files view, a changed file): its own tab, the one it has if it is open already.
+    fn take_file_request(&mut self, ui: &egui::Ui) {
+        let Some((path, mode)) = files_view::take_request(ui.ctx()) else { return };
+        let Some(folder) = self.ws.active_folder() else { return };
+        // A path Pi wrote can leave the project (`..`, absolute, a link): Pier does not open or save those.
+        if !files_view::inside(&folder, &path) {
+            return;
+        }
+        let i = match self.files.iter().position(|f| files_view::same_file(&f.path, &path)) {
+            Some(i) => {
+                self.files[i].set_mode(mode);
+                i
+            }
+            None => {
+                self.files.push(files_view::FilePage::open(path, folder, mode));
+                self.files.len() - 1
+            }
+        };
+        self.show_file(i);
+    }
+
+    /// Shows file tab `i` in place of the conversation.
+    pub(super) fn show_file(&mut self, i: usize) {
+        self.new_page = None;
+        self.file_shown = Some(i);
+        self.file_tab = self.ws.active_tab().map(|t| t.id);
+    }
+
+    /// Closes file tab `i`; with unsaved edits, asks first.
+    pub(super) fn close_file(&mut self, i: usize, ask: bool) {
+        if ask && self.files[i].dirty() {
+            self.closing_file = Some(i);
+            return;
+        }
+        self.files.remove(i);
+        let after = |at: Option<usize>| match at {
+            Some(j) if j == i => None,
+            Some(j) if j > i => Some(j - 1),
+            other => other,
+        };
+        self.file_shown = after(self.file_shown);
+        self.closing_file = after(self.closing_file);
+    }
+
+    /// Closing Pier (its ×, Alt+F4, the taskbar) with files edited and not saved: held back, and asked about.
+    fn quit_confirm(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let edited: Vec<String> = self.files.iter().filter(|f| f.dirty()).map(|f| f.name()).collect();
+        if !self.quitting && !edited.is_empty() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_ask = true;
+        }
+        if !self.quit_ask || edited.is_empty() {
+            self.quit_ask = false;
+            return;
+        }
+        let t = style::theme(ui);
+        let frame =
+            egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(style::radius(ui)).inner_margin(20);
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::NULL.with("quit_unsaved")).frame(frame).show(&ctx, |ui| {
+            ui.set_width(400.0);
+            let what = if edited.len() == 1 { format!("\"{}\"", edited[0]) } else { format!("{} files", edited.len()) };
+            ui.label(style::strong(format!("Save the changes to {what} before closing Pier?")));
+            ui.add_space(6.0);
+            if edited.len() > 1 {
+                ui.label(egui::RichText::new(edited.join(", ")).weak());
+            }
+            ui.label(egui::RichText::new("Not saved, they are lost when Pier closes.").weak());
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(style::primary(ui, "Save all")).clicked() {
+                    answer = Some(Some(true));
+                }
+                if ui.button("Don't save").clicked() {
+                    answer = Some(Some(false));
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(None);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(None);
+        }
+        match answer {
+            Some(Some(save)) => {
+                self.quit_ask = false;
+                if save {
+                    let now = ctx.input(|i| i.time);
+                    // A file that cannot be saved (changed on disk, an error) keeps Pier open, on that file.
+                    if let Some(i) = (0..self.files.len()).find(|&i| self.files[i].dirty() && !self.files[i].save_now(now)) {
+                        self.show_file(i);
+                        return;
+                    }
+                }
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(None) => self.quit_ask = false,
+            None => {}
+        }
+    }
+
+    /// The question for an edited file's ×: Save, Don't save, or Cancel.
+    fn close_file_confirm(&mut self, ui: &egui::Ui) {
+        let Some(i) = self.closing_file.filter(|&i| i < self.files.len()) else {
+            self.closing_file = None;
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let t = style::theme(ui);
+        let name = self.files[i].name();
+        let frame =
+            egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(style::radius(ui)).inner_margin(20);
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::NULL.with("closing_file")).frame(frame).show(&ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(style::strong(format!("Save the changes to \"{name}\"?")));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Not saved, they are lost when the tab closes.").weak());
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(style::primary(ui, "Save")).clicked() {
+                    answer = Some(Some(true));
+                }
+                if ui.button("Don't save").clicked() {
+                    answer = Some(Some(false));
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(None);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(None);
+        }
+        match answer {
+            Some(Some(save)) => {
+                self.closing_file = None;
+                // Saved first; a save that fails (or finds the file changed on disk) keeps the tab, to say why.
+                if save && !self.files[i].save_now(ctx.input(|i| i.time)) {
+                    self.show_file(i);
+                    return;
+                }
+                self.close_file(i, false);
+            }
+            Some(None) => self.closing_file = None,
+            None => {}
+        }
     }
 
     /// The right column has something to show: a conversation's details, or an approval waiting.
@@ -388,7 +783,9 @@ impl PierApp {
             self.new_page = Some(new_page::NewPage { folder: self.ws.active_folder(), ..Default::default() });
         }
         if close {
-            if self.new_page.is_some() {
+            if let Some(j) = self.file_shown {
+                self.close_file(j, true);
+            } else if self.new_page.is_some() {
                 if !self.ws.tabs.is_empty() {
                     self.new_page = None;
                 }
@@ -401,10 +798,21 @@ impl PierApp {
         if count > 0 && (cycle || back || number.is_some()) {
             self.ws.active = tab_after(self.ws.active, count, number, back);
             self.new_page = None;
+            self.file_shown = None;
         }
         // Escape stops the run, unless it is closing something else: the search, a menu, the New conversation page, or
         // a field other than the composer's editor.
-        let free = self.new_page.is_none() && !palette::is_open(&ctx) && !egui::Popup::is_any_open(&ctx);
+        let free = self.new_page.is_none() && self.file_shown.is_none() && !palette::is_open(&ctx) && !egui::Popup::is_any_open(&ctx);
+        // The search open: Escape closes it, wherever the focus is.
+        if free && let Some(tab) = self.ws.active_tab() {
+            let mut find = search::get(&ctx, tab.id);
+            if find.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                find.open = false;
+                find.jump = false;
+                search::set(&ctx, tab.id, find);
+                return;
+            }
+        }
         if free && let Some(tab) = self.ws.active_tab() {
             let focus = ctx.memory(|m| m.focused());
             if tab.t.state().is_running()

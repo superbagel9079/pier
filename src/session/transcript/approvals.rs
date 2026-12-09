@@ -154,11 +154,15 @@ impl Transcript {
         let Some(a) = self.approvals.pop_front() else { return };
         self.outbox.push(Command::confirm(&a.id, approved));
         self.journal.push(Record::ApprovalDecided { id: a.id.clone(), decision });
-        let notice = match &a.tool {
-            Some(tool) => format!("{tool}: {verdict}"),
-            None => format!("{} → {verdict}", a.title), // another extension's dialog: its own title
-        };
-        self.push(Kind::Notice, notice);
+        // Allowed: a tag on its step, folded with it; only refusals stay in sight as a line.
+        let tagged = approved && a.tool.as_deref().is_some_and(|tool| self.tag_allowed(tool, "allowed by you"));
+        if !tagged {
+            let notice = match &a.tool {
+                Some(tool) => format!("{tool}: {verdict}"),
+                None => format!("{} → {verdict}", a.title), // another extension's dialog: its own title
+            };
+            self.push(Kind::Notice, notice);
+        }
         if let Some(next) = self.approvals.front_mut() {
             next.front_since = Instant::now();
         }

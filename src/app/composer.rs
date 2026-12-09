@@ -3,7 +3,7 @@
 //! of the project's files. Images come by pasting (Ctrl+V), dropping a file on the window, or Attach image….
 
 use super::style::Tip;
-use super::{icons, style};
+use super::{icons, menu, style};
 use eframe::egui::{self, RichText};
 use pier::attach::Image;
 use pier::complete::{self, SHOWN_MAX};
@@ -67,15 +67,27 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
     let enter = ui.memory(|m| m.has_focus(editor_id)) && ui.input_mut(|i| i.consume_key(send_keys, egui::Key::Enter));
     let (send_key, new_line) = if ctrl_enter { ("Ctrl+Enter", "Enter") } else { ("Enter", "Shift+Enter") };
 
-    egui::Panel::bottom("input")
+    egui::Panel::bottom(("input", tab.id))
         .frame(style::clear(egui::Margin { left: 24, right: 24, top: 4, bottom: 16 }))
         .show_separator_line(false)
         .show(ui, |ui| {
+            // The checkpoint taken before a send is quick most times: said only when it takes long (a big folder), so
+            // the line does not flash on every message.
+            let since = ui.make_persistent_id("saving since");
             if tab.saving() {
-                ui.weak("Saving the folder's files (checkpoint) before sending…");
+                let now = ui.input(|i| i.time);
+                let start = ui.data_mut(|d| *d.get_temp_mut_or(since, now));
+                if now - start > 1.5 {
+                    ui.weak("Saving the folder's files (checkpoint) before sending…");
+                } else {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+            } else {
+                ui.data_mut(|d| d.remove::<f64>(since));
             }
             let card = style::theme(ui).card;
             let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
+            run_line(tab, ui, pad);
             style::card(ui)
                 .outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() })
                 .inner_margin(egui::Margin { left: 12, right: 10, top: 12, bottom: 8 })
@@ -99,9 +111,16 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                             ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
                             if let Some(mode) = tab.mode().map(str::to_owned) {
                                 super::status_bar::mode_menu(tab, ui, &mode);
+                                super::status_bar::model_menu(tab, ui);
+                                super::status_bar::thinking_menu(tab, ui);
+                            } else if tab.t.state() != State::Crashed {
+                                // Pi starting: nothing is sent before Pier's approval extension reports in.
+                                let t = style::theme(ui);
+                                ui.add_space(8.0);
+                                style::spinning(ui, 12.0, t.dim);
+                                ui.label(RichText::new("Starting Pi…").color(t.dim))
+                                    .tip("Messages wait until Pier's approval extension is up, so nothing runs unsupervised.");
                             }
-                            super::status_bar::model_menu(tab, ui);
-                            super::status_bar::thinking_menu(tab, ui);
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -113,8 +132,19 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                             } else {
                                 format!("Send ({send_key})")
                             };
-                            let send = send_button(ui, alive, &hint);
+                            // While Pi works and nothing is typed, the send button stops the run.
+                            let empty = tab.input.trim().is_empty() && tab.images.is_empty() && tab.attached.is_empty();
+                            let send = if running && empty {
+                                if stop_button(ui) {
+                                    tab.stop();
+                                }
+                                false
+                            } else {
+                                send_button(ui, alive, &hint)
+                            };
+                            super::status_bar::context_ring(tab, ui);
                             let after = running
+                                && !empty
                                 && ui
                                     .add_enabled(
                                         alive,
@@ -122,11 +152,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                                     )
                                     .tip("Pi reads it once it is done with everything else")
                                     .clicked();
-                            if running {
-                                let t = style::theme(ui);
-                                style::spinning(ui, 14.0, t.dim).tip("Pi is working");
-                            }
-                            if (send || enter) && alive {
+                            if (send || enter) && alive && !(running && empty) {
                                 tab.submit();
                             } else if after && alive {
                                 tab.queue_after();
@@ -137,24 +163,27 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
         });
     // Drawn after the editor panel, so it sits just above it.
     if !header.is_empty() {
-        egui::Panel::bottom("palette").frame(style::clear(egui::Margin::symmetric(24, 0))).show_separator_line(false).show(ui, |ui| {
-            let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
-            style::card(ui).outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() }).inner_margin(6).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(&header).small().weak());
-                ui.add_space(4.0);
-                for (label, description, p) in &lines {
-                    let text = match description {
-                        Some(d) => egui::Button::new(RichText::new(label)).right_text(RichText::new(d).small().weak()),
-                        None => egui::Button::new(RichText::new(label)),
-                    };
-                    if ui.add(text.frame_when_inactive(false).truncate().min_size(egui::vec2(ui.available_width(), 28.0))).clicked() {
-                        pick = Some(p.clone());
+        egui::Panel::bottom(("palette", tab.id)).frame(style::clear(egui::Margin::symmetric(24, 0))).show_separator_line(false).show(
+            ui,
+            |ui| {
+                let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
+                style::card(ui).outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() }).inner_margin(6).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(&header).small().weak());
+                    ui.add_space(4.0);
+                    for (label, description, p) in &lines {
+                        let text = match description {
+                            Some(d) => egui::Button::new(RichText::new(label)).right_text(RichText::new(d).small().weak()),
+                            None => egui::Button::new(RichText::new(label)),
+                        };
+                        if ui.add(text.frame_when_inactive(false).truncate().min_size(egui::vec2(ui.available_width(), 28.0))).clicked() {
+                            pick = Some(p.clone());
+                        }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
     }
 
     if let Some(p) = pick {
@@ -170,6 +199,36 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
         }
         ui.memory_mut(|m| m.request_focus(editor_id));
     }
+}
+
+/// Above the card while Pi works: what it is doing now, how many steps so far, for how long; always in sight however
+/// far the conversation is scrolled. The send button turns into Stop meanwhile (Escape too).
+fn run_line(tab: &Tab, ui: &mut egui::Ui, pad: i8) {
+    if !tab.t.state().is_running() {
+        return;
+    }
+    let entries = tab.t.entries();
+    let secs = tab.t.run_started().map_or(0, |t| t.elapsed().as_secs());
+    let t = style::theme(ui);
+    egui::Frame::new().outer_margin(egui::Margin { left: pad + 12, right: pad, top: 0, bottom: 6 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            style::spinning(ui, 12.0, t.accent);
+            let what = super::transcript_view::current_step(entries).unwrap_or_else(|| "Thinking".to_owned());
+            let mut job = egui::text::LayoutJob::default();
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            job.append(&what, 0.0, egui::TextFormat::simple(font.clone(), style::mix(t.dim, t.fg, 0.6)));
+            let steps = super::transcript_view::steps_so_far(entries);
+            let count = match steps {
+                0 => String::new(),
+                1 => " · 1 step".to_owned(),
+                n => format!(" · {n} steps"),
+            };
+            job.append(&format!("{count} · {}:{:02}", secs / 60, secs % 60), 0.0, egui::TextFormat::simple(font, t.dim));
+            ui.add(egui::Label::new(job).truncate());
+        });
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
 }
 
 /// Images pasted (Ctrl+V of a screenshot) or files dropped on the window go to the active tab's next message.
@@ -200,69 +259,226 @@ fn take_images(tab: &mut Tab, ui: &egui::Ui) {
     }
 }
 
-/// The + menu: add images to the next message from files.
+/// The + menu: files or images (pictures go with the message, other files and folders show as chips and are named
+/// to Pi as `@path` when it is sent).
 fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     let t = style::theme(ui);
-    let plus = egui::Button::image(style::image(icons::PLUS, 16.0).tint(t.dim).alt_text("Add to the message")).frame_when_inactive(false);
-    let mut pick = false;
-    egui::containers::menu::MenuButton::from_button(plus).ui(ui, |ui| {
-        let item = egui::Button::image_and_text(style::image(icons::PAPERCLIP, 14.0).tint(t.dim), "Attach images…");
-        if ui.add(item).tip("PNG, JPEG, GIF or WebP; you can also paste a screenshot or drop a file").clicked() {
-            pick = true;
+    // A square the send button's size, its tint only under the pointer: the + is the only thing in it.
+    let (rect, plus) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let plus = plus.on_hover_cursor(egui::CursorIcon::PointingHand);
+    plus.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add to the message"));
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&plus));
+    let lit = style::hover_fade(ui, &plus, plus.hovered() || open);
+    if lit > 0.0 {
+        ui.painter().rect_filled(rect, style::radius(ui), t.wash(0.08 * lit));
+    }
+    style::paint_icon(ui, icons::PLUS, rect, 16.0, style::mix(t.dim, t.fg, lit));
+    let plus = if open { plus } else { plus.tip("Add files, images or a folder") };
+    let (_, picked) = menu::under(ui, plus, |ui| {
+        let files = menu::Item::new("Files or images…")
+            .icon(icons::PAPERCLIP)
+            .detail("Pictures go with the message; other files are named for Pi to read")
+            .show(ui)
+            .clicked();
+        let folder = menu::Item::new("Folder…").icon(icons::FOLDER).detail("Named for Pi to look through").show(ui).clicked();
+        menu::note(ui, "You can also paste a screenshot (Ctrl+V) or drop files here.");
+        if files || folder {
             ui.close();
         }
+        (files, folder)
     });
-    if pick {
-        // shortcut: blocks the window while open, like the folder picker.
-        let picked = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]).pick_files();
-        for path in picked.unwrap_or_default() {
-            tab.attach_later(move || Image::from_file(&path));
+    let (files, folder) = picked.unwrap_or_default();
+    // shortcut: the dialogs block the window while open, like the folder picker.
+    if files {
+        let images = ["png", "jpg", "jpeg", "gif", "webp"];
+        for path in rfd::FileDialog::new().set_directory(&tab.folder).pick_files().unwrap_or_default() {
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if images.contains(&ext.as_str()) {
+                tab.attach_later(move || Image::from_file(&path));
+            } else {
+                tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, false));
+            }
         }
+    }
+    if folder && let Some(path) = rfd::FileDialog::new().set_directory(&tab.folder).pick_folder() {
+        tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, true));
     }
 }
 
 /// The square send button: the place's main button (the accent's 38% tint) with an arrow.
 pub fn send_button(ui: &mut egui::Ui, enabled: bool, hint: &str) -> bool {
     let t = style::theme(ui);
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-    let fill = if !enabled {
-        t.tint(t.accent, 0.12)
-    } else if r.hovered() {
-        t.tint(t.accent, 0.50)
-    } else {
-        t.primary
-    };
+    // Disabled, it takes no click and does not light up (its help still shows).
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), sense);
+    let fill = if enabled { lit_fill(ui, &r) } else { t.tint(t.accent, 0.12) };
     ui.painter().rect_filled(rect, style::radius(ui), fill);
     style::paint_icon(ui, icons::ARROW_UP, rect, 16.0, if enabled { t.fg } else { t.dim });
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
     enabled && r.tip(hint).clicked()
 }
 
-/// The images waiting to be sent, each with a way to take it back.
+/// The send and stop buttons' fill: the main button's, towards the accent under the pointer (faded), darker held.
+fn lit_fill(ui: &egui::Ui, r: &egui::Response) -> egui::Color32 {
+    let t = style::theme(ui);
+    let lit = style::hover_fade(ui, r, r.hovered());
+    let held = if r.is_pointer_button_down_on() { 0.15 } else { 0.0 };
+    style::mix(style::mix(t.primary, t.tint(t.accent, 0.50), lit), t.bg, held)
+}
+
+/// The send button while Pi works with nothing typed: a square, to stop the run (Escape does it too).
+fn stop_button(ui: &mut egui::Ui) -> bool {
+    let t = style::theme(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let fill = lit_fill(ui, &r);
+    ui.painter().rect_filled(rect, style::radius(ui), fill);
+    let square = egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0));
+    ui.painter().rect_filled(square, 2, t.fg);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop"));
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).tip("Stop (Escape)").clicked()
+}
+
+/// What waits to go with the message, above the editor: images as thumbnails (larger under the pointer), files and
+/// folders as chips with their kind's icon; each with an × to take it back.
 fn attachments(tab: &mut Tab, ui: &mut egui::Ui) {
-    if tab.images.is_empty() && tab.preparing_images() == 0 {
+    if tab.images.is_empty() && tab.attached.is_empty() && tab.preparing_images() == 0 {
         return;
     }
+    let t = style::theme(ui);
     ui.horizontal_wrapped(|ui| {
-        let mut remove = None;
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        let mut remove_image = None;
         for (i, img) in tab.images.iter().enumerate() {
             let kb = img.bytes.div_ceil(1024);
-            let t = style::theme(ui);
-            let chip = egui::Button::image_and_text(
-                style::image(icons::FILE, 14.0).tint(t.dim),
-                RichText::new(format!("{}  {kb} KB", img.name)).small(),
-            )
-            .right_text(style::image(icons::X, 12.0).tint(t.dim))
-            .fill(t.tint(t.fg, 0.08));
-            if ui.add(chip).tip("Remove this image").clicked() {
-                remove = Some(i);
+            let size = if kb >= 1024 { format!("{:.1} MB", kb as f32 / 1024.0) } else { format!("{kb} KB") };
+            let gone = match img.thumb.as_ref().and_then(|th| thumb_texture(ui, img, th)) {
+                Some(texture) => {
+                    let caption = format!("{} · {size}", img.name);
+                    let (gone, opened) = thumbnail(ui, &texture, THUMB_SIDE, &caption, true);
+                    if opened {
+                        super::viewer::open(ui.ctx(), &img.content.data, caption);
+                    }
+                    gone
+                }
+                None => chip(ui, icons::FILE, t.dim, &format!("{}  {size}", img.name), "Remove this image", true),
+            };
+            if gone {
+                remove_image = Some(i);
             }
         }
-        if let Some(i) = remove {
+        if let Some(i) = remove_image {
             tab.images.remove(i);
         }
+        let mut remove_file = None;
+        for (i, a) in tab.attached.iter().enumerate() {
+            let path = std::path::Path::new(&a.name);
+            let (icon, color) = if a.folder {
+                (icons::FOLDER, t.dim)
+            } else {
+                (super::files_view::file_icon(path), super::files_view::kind_color(path, &t))
+            };
+            if chip(ui, icon, color, a.short(), &format!("{}: Pi gets it as {} (click to remove)", a.name, a.mention()), true) {
+                remove_file = Some(i);
+            }
+        }
+        if let Some(i) = remove_file {
+            tab.attached.remove(i);
+        }
         if tab.preparing_images() > 0 {
-            ui.weak("Preparing image…");
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB_SIDE, THUMB_SIDE), egui::Sense::hover());
+            ui.painter().rect_filled(rect, style::radius(ui).min(8), t.wash(0.06));
+            style::spinner(ui, rect, 16.0, t.dim);
         }
     });
+    ui.add_space(4.0);
+}
+
+/// A thumbnail's side in the composer, in points.
+const THUMB_SIDE: f32 = 64.0;
+
+/// A file's icon and colour by kind, a folder's own.
+pub(super) fn kind_look(path: &std::path::Path, folder: bool, t: &style::Theme) -> (icons::Icon, egui::Color32) {
+    if folder { (icons::FOLDER, t.dim) } else { (super::files_view::file_icon(path), super::files_view::kind_color(path, t)) }
+}
+
+/// The texture of image `i`'s thumbnail, made once (kept by the tab, the image's place and its size).
+fn thumb_texture(ui: &egui::Ui, img: &Image, th: &pier::attach::Thumb) -> Option<egui::TextureHandle> {
+    // Named by the picture itself: one texture per picture, kept as it moves in the row, never another's.
+    let id = super::transcript_view::picture_id(&img.content.data);
+    if let Some(t) = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    let size = [th.width as usize, th.height as usize];
+    if th.rgba.len() != size[0] * size[1] * 4 {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &th.rgba);
+    let texture = ui.ctx().load_texture("attach_thumb", image, egui::TextureOptions::LINEAR);
+    ui.data_mut(|d| d.insert_temp(id, texture.clone()));
+    Some(texture)
+}
+
+/// An image as a square thumbnail `side` wide (cut to fill it), larger with `caption` under the pointer; a click
+/// opens it whole. With `removable`, an × in its corner under the pointer takes it back. Returns (that ×, the click).
+pub(super) fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, side: f32, caption: &str, removable: bool) -> (bool, bool) {
+    let t = style::theme(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::ZoomIn);
+    let clicked = r.clicked();
+    let [w, h] = texture.size().map(|v| v as f32);
+    // Its middle square, so a wide screenshot fills the tile instead of a thin strip.
+    let uv = if w > h {
+        let k = h / w / 2.0;
+        egui::Rect::from_min_max(egui::pos2(0.5 - k, 0.0), egui::pos2(0.5 + k, 1.0))
+    } else {
+        let k = w / h / 2.0;
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.5 - k), egui::pos2(1.0, 0.5 + k))
+    };
+    let radius = style::radius(ui).min(8);
+    egui::Image::new((texture.id(), rect.size())).uv(uv).corner_radius(radius).paint_at(ui, rect);
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+    let hovered = r.hovered();
+    if !removable {
+        big_on_hover(r, texture, caption, radius);
+        return (false, clicked);
+    }
+    // The × in the corner, on a disc of the card's colour so it reads on any picture.
+    let x = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-11.0, 11.0), egui::vec2(18.0, 18.0));
+    let xr = ui.interact(x, r.id.with("remove"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let shown = ui.ctx().animate_bool_with_time(r.id.with("x"), hovered || xr.hovered(), 0.12);
+    if shown > 0.0 {
+        let fill = if xr.hovered() { t.tint(t.red, 0.5) } else { t.card };
+        ui.painter().circle_filled(x.center(), 9.0, fill.gamma_multiply(shown));
+        style::paint_icon(ui, icons::X, x, 12.0, t.fg.gamma_multiply(shown));
+    }
+    if hovered && !xr.hovered() {
+        big_on_hover(r, texture, caption, radius);
+    } else if xr.hovered() {
+        xr.clone().on_hover_text("Remove this image");
+    }
+    (xr.clicked(), clicked && !xr.hovered())
+}
+
+/// The picture larger, with its caption, in a hover.
+fn big_on_hover(r: egui::Response, texture: &egui::TextureHandle, caption: &str, radius: u8) {
+    let [tw, th] = texture.size().map(|v| v as f32);
+    let scale = (240.0 / tw.max(th)).min(1.0);
+    r.on_hover_ui(|ui| {
+        ui.add(egui::Image::new((texture.id(), egui::vec2(tw, th) * scale)).corner_radius(radius));
+        let hint = if caption.is_empty() { "Click to open".to_owned() } else { format!("{caption} · click to open") };
+        ui.label(RichText::new(hint).small().weak());
+    });
+}
+
+/// A file, a folder or an image Pier cannot show: its icon in its kind's colour, its name, an × when `removable`.
+/// True on a click.
+pub(super) fn chip(ui: &mut egui::Ui, icon: icons::Icon, color: egui::Color32, text: &str, hint: &str, removable: bool) -> bool {
+    let t = style::theme(ui);
+    let mut chip = egui::Button::image_and_text(style::image(icon, 14.0).tint(color), RichText::new(text).small().color(t.fg))
+        .fill(t.wash(0.06))
+        .min_size(egui::vec2(0.0, 28.0));
+    if removable {
+        chip = chip.right_text(style::image(icons::X, 12.0).tint(t.dim));
+    }
+    ui.add(chip).tip(hint).clicked()
 }

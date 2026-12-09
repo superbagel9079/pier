@@ -6,7 +6,7 @@ use super::icons;
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Shadow, Stroke, TextStyle};
 use pier::settings::{self, Backdrop, Gradient, Look, Settings};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// The theme's colors and how boxes are drawn; everything else is mixed from them.
 #[derive(Clone, PartialEq)]
@@ -34,12 +34,131 @@ pub struct Theme {
     pub link: Color32,
     /// An ordinary button's tint at rest: the colour laid over the background and how much (`None`: flat).
     pub button: Option<(Color32, f32)>,
+    /// The colour the window is in, when it has one: a coloured accent, else the wallpaper's behind it. The states
+    /// and the projects' marks take after it.
+    pub mood: Option<Color32>,
 }
 
 /// The style the window draws with; set from the settings, read by every `Theme::of`.
 static LOOK: AtomicU8 = AtomicU8::new(0);
 /// The accent chosen in the settings, as 0xFFRRGGBB; 0: the theme's own.
 static ACCENT: AtomicU32 = AtomicU32::new(0);
+/// The accent is taken from the backdrop picture (the settings' "Picture"), as pywal and matugen do.
+static FROM_PICTURE: AtomicBool = AtomicBool::new(false);
+/// The backdrop is the picture: its colour is the window's mood when the accent has none.
+static ON_PICTURE: AtomicBool = AtomicBool::new(false);
+/// The picture's own colour as last read (0xFFRRGGBB; 0: none yet, or no colour in it), and the one the theme is
+/// drawn with: they differ for a frame when a new picture is read, which then fades in.
+static PICTURE_ACCENT: AtomicU32 = AtomicU32::new(0);
+static PICTURE_ACCENT_DRAWN: AtomicU32 = AtomicU32::new(0);
+
+/// The backdrop picture's colour, found as it is read (`None`: grey, nothing to take).
+pub fn set_picture_accent(rgb: Option<[u8; 3]>) {
+    PICTURE_ACCENT.store(rgb.map_or(0, packed), Ordering::Relaxed);
+}
+
+fn packed([r, g, b]: [u8; 3]) -> u32 {
+    0xFF00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
+}
+
+fn unpacked(c: u32) -> Option<Color32> {
+    (c != 0).then(|| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8))
+}
+
+/// A colour's hue (0 to 360), saturation and lightness (0 to 1).
+pub fn to_hsl(c: Color32) -> (f32, f32, f32) {
+    let [r, g, b] = [c.r(), c.g(), c.b()].map(|x| f32::from(x) / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5);
+    let h = if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, s.min(1.0), l)
+}
+
+pub fn from_hsl(h: f32, s: f32, l: f32) -> Color32 {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h = h.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let to = |v: f32| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgb(to(r), to(g), to(b))
+}
+
+/// A picture's colour made an accent for the theme: vivid enough to read as one, light on a dark background, deep on
+/// a light one (matugen's tones 80 and 40, about).
+fn picture_accent(c: Color32, dark: bool) -> Color32 {
+    let (h, s, _) = to_hsl(c);
+    from_hsl(h, s.clamp(0.45, 0.8), if dark { 0.7 } else { 0.4 })
+}
+
+/// `c` turned a little toward `toward`'s hue (half the way, 15° at most), as Material's harmonize: a theme's green,
+/// red and yellow stay what they say, and sit with its accent.
+fn harmonize(c: Color32, toward: Color32) -> Color32 {
+    let ((h, s, l), (to, ts, _)) = (to_hsl(c), to_hsl(toward));
+    if ts < 0.15 {
+        return c; // a grey accent has no hue to lean to
+    }
+    let diff = (to - h + 540.0).rem_euclid(360.0) - 180.0;
+    // The hue leans (20 degrees at most, so a warning stays a warning), and the vividness goes halfway to the
+    // accent's: a muted palette (a wallpaper's) gets muted states, not Pier's bright amber over it.
+    let vivid = (s * 0.5 + ts * 0.5).clamp(0.35, s.max(0.35));
+    from_hsl(h + diff.signum() * (diff.abs() * 0.5).min(20.0), vivid, l)
+}
+
+/// Pier's own green, red and yellow.
+fn pier_states(dark: bool) -> [Color32; 3] {
+    let rgb = Color32::from_rgb;
+    if dark { [rgb(110, 190, 120), rgb(240, 110, 100), rgb(224, 170, 60)] } else { [rgb(40, 120, 40), rgb(200, 50, 45), rgb(170, 110, 0)] }
+}
+
+/// The attention colour from the window's `mood`: its hue, vivid enough to catch the eye, light on dark. A red or
+/// green mood would read as a failure or a success: then it is the theme's `yellow`, leaned to the mood.
+fn attention(mood: Color32, yellow: Color32, dark: bool) -> Color32 {
+    let (h, s, _) = to_hsl(mood);
+    let near = |to: f32| {
+        let d = (h - to).rem_euclid(360.0);
+        d.min(360.0 - d) < 35.0
+    };
+    if near(0.0) || near(120.0) {
+        return harmonize(yellow, mood);
+    }
+    from_hsl(h, s.clamp(0.5, 0.8), if dark { 0.7 } else { 0.42 })
+}
+
+/// A project's mark colour as the theme draws it: the hue it was given, leaning to the accent, as vivid and as
+/// light as the theme's own colours (so marks never shout over a quiet theme).
+pub fn project_tone(c: [u8; 3], t: &Theme) -> Color32 {
+    let (h, s, _) = to_hsl(Color32::from_rgb(c[0], c[1], c[2]));
+    let (to, ts, _) = to_hsl(t.mood.unwrap_or(t.accent));
+    let dark = u16::from(t.bg.r()) + u16::from(t.bg.g()) + u16::from(t.bg.b()) <= 3 * 128;
+    let h = if ts < 0.15 {
+        h
+    } else {
+        let diff = (to - h + 540.0).rem_euclid(360.0) - 180.0;
+        h + diff.signum() * (diff.abs() * 0.3).min(15.0)
+    };
+    // A grey theme keeps some colour, so marks still tell projects apart; a vivid one does not make them louder.
+    let vivid = if ts < 0.15 { s.min(0.45) } else { s.min(ts.clamp(0.3, 0.6)) };
+    from_hsl(h, vivid, if dark { 0.5 } else { 0.42 })
+}
 
 /// Every look and its name, in `Look`'s order: `LOOK` holds an index into it.
 pub const LOOKS: [(Look, &str); 12] = [
@@ -120,17 +239,40 @@ impl Theme {
             borders: if k < 0.5 { self.borders } else { to.borders },
             link: m(self.link, to.link),
             button,
+            mood: match (self.mood, to.mood) {
+                (Some(a), Some(b)) => Some(m(a, b)),
+                (_, b) => b,
+            },
         }
     }
 
     /// The settings' theme, as it will be once a change has finished.
     pub fn settled(dark: bool) -> Self {
         let mut t = Self::of_look(look(), dark);
-        let accent = ACCENT.load(Ordering::Relaxed);
-        if accent != 0 {
-            let c = Color32::from_rgb((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+        let chosen = if FROM_PICTURE.load(Ordering::Relaxed) {
+            unpacked(PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed)).map(|c| picture_accent(c, dark))
+        } else {
+            unpacked(ACCENT.load(Ordering::Relaxed))
+        };
+        if let Some(c) = chosen {
             (t.accent, t.link, t.button) = (c, c, Some((c, 0.16)));
             t.primary = t.tint(c, 0.38);
+        }
+        // The window's colour: its accent when that has one, else the wallpaper shown behind it.
+        let coloured = |c: Color32| to_hsl(c).1 >= 0.15;
+        let wallpaper = || ON_PICTURE.load(Ordering::Relaxed).then(|| unpacked(PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed))).flatten();
+        t.mood = Some(t.accent).filter(|c| coloured(*c)).or_else(|| wallpaper().map(|c| picture_accent(c, dark))).filter(|c| coloured(*c));
+        // A palette with states of its own (Nord, Gruvbox...) keeps them unless an accent was chosen over it.
+        let own_states = chosen.is_none() && states(look(), dark).is_some();
+        if let Some(m) = t.mood.filter(|_| !own_states) {
+            // Green and red keep their meaning and lean to it; the attention colour (waiting for you, not saved,
+            // a changed file) is the mood itself, as light as a state reads.
+            // Leaned once, from Pier's own (of_look has leaned them to the look's accent already).
+            if states(look(), dark).is_none() {
+                [t.green, t.red, t.yellow] = pier_states(dark);
+            }
+            (t.green, t.red) = (harmonize(t.green, m), harmonize(t.red, m));
+            t.yellow = attention(m, t.yellow, dark);
         }
         t
     }
@@ -138,11 +280,7 @@ impl Theme {
     /// A look's colors, without the accent chosen in the settings (the theme gallery shows each look's own).
     pub fn of_look(look: Look, dark: bool) -> Self {
         let rgb = Color32::from_rgb;
-        let (green, red, yellow) = if dark {
-            (rgb(110, 190, 120), rgb(240, 110, 100), rgb(224, 170, 60))
-        } else {
-            (rgb(40, 120, 40), rgb(200, 50, 45), rgb(170, 110, 0))
-        };
+        let [green, red, yellow] = pier_states(dark);
         // bg, field (cards, your messages), fg, dim, line, accent, link.
         let make = |bg: Color32, field, fg, dim, line, accent: Color32, link| {
             let mut t = Self {
@@ -161,13 +299,14 @@ impl Theme {
                 borders: true,
                 link,
                 button: None,
+                mood: None,
             };
             // pier-interface's buttons: every one an accent tint (16%), the main one of a place a stronger one (38%).
             t.button = Some((accent, 0.16));
             t.primary = t.tint(accent, 0.38);
             t
         };
-        match (look, dark) {
+        let mut t = match (look, dark) {
             // pier-interface's Pier dark and Pier light (themes.js): the accent is the text colour.
             (Look::Pier, true) => make(
                 rgb(20, 20, 20),
@@ -389,12 +528,55 @@ impl Theme {
                 rgb(9, 105, 218),
                 rgb(9, 105, 218),
             ),
+        };
+        // The palettes' own green, red and yellow, where they have them: a Nord or a Gruvbox in its own colours
+        // throughout (a done dot, a failure, an edited file), not in Pier's.
+        if let Some([g, r, y]) = states(look, dark) {
+            (t.green, t.red, t.yellow) = (rgb(g[0], g[1], g[2]), rgb(r[0], r[1], r[2]), rgb(y[0], y[1], y[2]));
+        } else {
+            // No colours of its own: Pier's, leaning to the look's accent.
+            (t.green, t.red, t.yellow) = (harmonize(t.green, t.accent), harmonize(t.red, t.accent), harmonize(t.yellow, t.accent));
         }
+        t
     }
     /// `color` laid over the background at `amount` (0 to 1), as an opaque color: the light tints of the design.
     pub fn tint(&self, color: Color32, amount: f32) -> Color32 {
         mix(self.bg, color, amount)
     }
+    /// The text colour at `amount` (0 to 1) over whatever is behind, see-through: a hover's light over the gradient.
+    /// Unlike `tint`, it never comes out darker than what it covers, even as it fades.
+    pub fn wash(&self, amount: f32) -> Color32 {
+        self.fg.gamma_multiply(amount.clamp(0.0, 1.0))
+    }
+}
+
+/// A look's own green, red and yellow (its published palette's), `None` for Pier's neutral ones.
+fn states(look: Look, dark: bool) -> Option<[[u8; 3]; 3]> {
+    Some(match (look, dark) {
+        // Warm: sage, brick and amber, as the paper and ink.
+        (Look::Paper, true) => [[150, 186, 112], [230, 112, 92], [224, 172, 86]],
+        (Look::Paper, false) => [[78, 122, 50], [184, 62, 40], [158, 104, 12]],
+        // Nord's Aurora; light: Aurora a little deeper, to read on Snow Storm.
+        (Look::Nord, true) => [[163, 190, 140], [191, 97, 106], [235, 203, 139]],
+        (Look::Nord, false) => [[94, 128, 70], [171, 70, 80], [160, 120, 30]],
+        // Mocha and Latte.
+        (Look::Catppuccin, true) => [[166, 227, 161], [243, 139, 168], [249, 226, 175]],
+        (Look::Catppuccin, false) => [[64, 160, 43], [210, 15, 57], [223, 142, 29]],
+        (Look::Gruvbox, true) => [[184, 187, 38], [251, 73, 52], [250, 189, 47]],
+        (Look::Gruvbox, false) => [[121, 116, 14], [157, 0, 6], [181, 118, 20]],
+        // Night and Day.
+        (Look::TokyoNight, true) => [[158, 206, 106], [247, 118, 142], [224, 175, 104]],
+        (Look::TokyoNight, false) => [[88, 117, 57], [245, 42, 101], [140, 108, 62]],
+        // Rosé Pine has no green: its foam and pine stand for it.
+        (Look::RosePine, true) => [[156, 207, 216], [235, 111, 146], [246, 193, 119]],
+        (Look::RosePine, false) => [[40, 105, 131], [180, 99, 122], [234, 157, 52]],
+        (Look::Everforest, true) => [[167, 192, 128], [230, 126, 128], [219, 188, 127]],
+        (Look::Everforest, false) => [[141, 161, 1], [248, 85, 82], [223, 160, 0]],
+        (Look::Solarized, _) => [[133, 153, 0], [220, 50, 47], [181, 137, 0]],
+        (Look::Github, true) => [[63, 185, 80], [248, 81, 73], [210, 153, 34]],
+        (Look::Github, false) => [[26, 127, 55], [207, 34, 46], [154, 103, 0]],
+        (Look::Pier | Look::Graphite | Look::Midnight, _) => return None,
+    })
 }
 
 /// `b` laid over `a` at `amount`.
@@ -432,7 +614,8 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     v.warn_fg_color = t.yellow;
     v.weak_text_color = Some(t.dim);
     // What is chosen (a conversation, a menu's current choice): a quiet tint, the text stays as it is (M2).
-    v.selection.bg_fill = t.tint(t.accent, 0.22);
+    // See-through, so it reads the same over every part of the background's gradient.
+    v.selection.bg_fill = t.accent.gamma_multiply(0.28);
     v.selection.stroke = Stroke::new(1.0, t.fg);
     // The text cursor in the theme's accent, not egui's own blue.
     v.text_cursor.stroke = Stroke::new(2.0, t.accent);
@@ -508,6 +691,9 @@ pub fn installed_fonts() -> &'static (Vec<&'static str>, Vec<&'static str>) {
     })
 }
 
+/// Segoe UI Emoji's size and shift (of the font size) beside the text.
+const EMOJI_TWEAK: (f32, f32) = (0.9, 0.22);
+
 /// The interface and code fonts the settings name, when Windows has them (Segoe UI and Cascadia Mono otherwise);
 /// egui's fonts stay as fallbacks.
 pub fn fonts(s: &Settings) -> FontDefinitions {
@@ -530,6 +716,14 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
         }
         if fonts.font_data.contains_key(name) {
             fonts.families.entry(family).or_default().insert(0, name.into());
+        }
+    }
+    // Colour emoji from Windows' own font, set on the text's line: found on its own it sat off the line.
+    if let Ok(bytes) = std::fs::read(windows.join("seguiemj.ttf")) {
+        let tweak = egui::epaint::text::FontTweak { scale: EMOJI_TWEAK.0, y_offset_factor: EMOJI_TWEAK.1, ..Default::default() };
+        fonts.font_data.insert("emoji".into(), Arc::new(FontData::from_owned(bytes).tweak(tweak)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace, bold()] {
+            fonts.families.entry(family).or_default().push("emoji".into());
         }
     }
     fonts
@@ -556,6 +750,7 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
         s.spacing.window_margin = egui::Margin::same(16);
         s.spacing.menu_margin = egui::Margin::same(4);
         s.spacing.menu_spacing = 2.0;
+        s.spacing.scroll = scroll_style();
         // Help comes a little sooner than egui's default; from one icon to the next it is already immediate.
         s.interaction.tooltip_delay = 0.3;
     });
@@ -601,7 +796,8 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             ctx.input(|i| i.time)
         });
-        let mut gradient = gradient_mesh_at(&t, s, lit, 48, 0.0, time);
+        // Cells of a dozen pixels or so: the bends between their straight blends stay under what the eye catches.
+        let mut gradient = gradient_mesh_at(&t, s, lit, 128, 0.0, time);
         for v in &mut gradient.vertices {
             v.color = v.color.gamma_multiply(share);
         }
@@ -627,27 +823,45 @@ pub fn paint_veil(ui: &egui::Ui, s: &Settings, rect: egui::Rect) {
         return;
     }
     let t = theme(ui);
-    // Across the rect, a bell: full over the reading column's width, smoothstep down to nothing at the edges.
-    const STEPS: usize = 24;
+    // Across the rect, a bell: full over the reading column's width, smoothstep down to nothing at the edges. Worked
+    // out for every pixel across and rounded through a noise, into a texture: on a dark theme the veil spans only a
+    // dozen colour levels, and a smooth mesh showed each level's step as a band down the conversation.
+    const TILE: usize = 64;
+    let ctx = ui.ctx();
+    let ppp = ctx.pixels_per_point();
+    let wide = (rect.width() * ppp).round().clamp(1.0, 8192.0) as usize;
     let half = (super::transcript_view::COLUMN / 2.0).min(rect.width() / 2.0);
-    let mut mesh = egui::Mesh::default();
-    for k in 0..=STEPS {
-        let x = rect.left() + rect.width() * k as f32 / STEPS as f32;
-        let off = ((x - rect.center().x).abs() - half * 0.6) / (rect.width() / 2.0 - half * 0.6).max(1.0);
-        let e = 1.0 - off.clamp(0.0, 1.0);
-        let share = e * e * (3.0 - 2.0 * e);
-        let c = t.bg.gamma_multiply(amount * share);
-        mesh.colored_vertex(egui::pos2(x, rect.top()), c);
-        mesh.colored_vertex(egui::pos2(x, rect.bottom()), c);
-    }
-    for k in 0..STEPS as u32 {
-        let i = 2 * k;
-        mesh.add_triangle(i, i + 1, i + 2);
-        mesh.add_triangle(i + 1, i + 3, i + 2);
-    }
-    ui.ctx().layer_painter(egui::LayerId::background()).add(mesh);
+    let key = egui::Id::NULL.with(("veil", wide, amount.to_bits(), t.bg, half.to_bits(), ppp.to_bits()));
+    // One texture kept, made again when what it is drawn from changes (a resize, a theme).
+    let slot = egui::Id::NULL.with("veil_texture");
+    let kept = ctx.data(|d| d.get_temp::<(egui::Id, egui::TextureHandle)>(slot)).filter(|(k, _)| *k == key).map(|(_, tex)| tex);
+    let texture = kept.unwrap_or_else(|| {
+        let centre = wide as f32 / 2.0;
+        let core = half * ppp * 0.6;
+        let reach = (centre - core).max(1.0);
+        let mut pixels = Vec::with_capacity(wide * TILE);
+        for y in 0..TILE {
+            for x in 0..wide {
+                let off = ((x as f32 + 0.5 - centre).abs() - core) / reach;
+                let e = 1.0 - off.clamp(0.0, 1.0);
+                let a = (amount * e * e * (3.0 - 2.0 * e) * 255.0).round();
+                // The noise goes in the colour, not the alpha: premultiplied, the colour adds straight to what the
+                // screen shows (a level for a level), where a 255th more alpha moves it by a tenth of a level, too
+                // little to break the steps. Triangular, a level either way, so no step survives.
+                let n = white_noise(x, y) + white_noise(x + 7919, y + 104_729) - 1.0;
+                let c = |v: u8| (f32::from(v) * a / 255.0 + n).round().clamp(0.0, 255.0) as u8;
+                pixels.push(Color32::from_rgba_premultiplied(c(t.bg.r()), c(t.bg.g()), c(t.bg.b()), a as u8));
+            }
+        }
+        let texture = ctx.load_texture("veil", egui::ColorImage::new([wide, TILE], pixels), egui::TextureOptions::NEAREST_REPEAT);
+        ctx.data_mut(|d| d.insert_temp(slot, (key, texture.clone())));
+        texture
+    });
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, rect.height() * ppp / TILE as f32));
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    ctx.layer_painter(egui::LayerId::background()).add(mesh);
 }
-
 /// How much of the picture shows through the theme's veil: from the Intensity setting, less over a light background
 /// (a picture lit up to white turns grey).
 fn picture_share(t: &Theme, s: &Settings) -> f32 {
@@ -787,9 +1001,157 @@ fn dither_depth(level: f32) -> u8 {
     (1.5 * 255.0 / level.max(8.0)).round().clamp(1.0, 24.0) as u8
 }
 
+/// A pixel's own noise, 0 to 1, with no pattern across or down (a hash of its place): for textures drawn one texel a
+/// pixel and wider than a tile (the veil, the picture), where the interleaved noise's slow drift down a column showed
+/// as stripes.
+pub fn white_noise(x: usize, y: usize) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8DA6_B343) ^ (y as u32).wrapping_mul(0xD816_3841) ^ 0x9E37_79B9;
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
 /// Interleaved gradient noise (Jimenez, 2014) at a texel, 0 to 1: no pattern the eye picks up, unlike a Bayer matrix.
 fn noise(x: usize, y: usize) -> f32 {
     (52.982_918_f32 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract()
+}
+
+/// egui's scroll bars, kept for the pointer (drag the handle, click the track) but drawn invisible: `scroll_rail`
+/// draws Pier's over them.
+fn scroll_style() -> egui::style::ScrollStyle {
+    let mut s = egui::style::ScrollStyle::floating();
+    s.bar_width = 10.0;
+    s.floating_width = 10.0;
+    s.floating_allocated_width = 0.0;
+    s.handle_min_length = 32.0;
+    s.bar_inner_margin = 2.0;
+    s.bar_outer_margin = 0.0;
+    s.dormant_background_opacity = 0.0;
+    s.active_background_opacity = 0.0;
+    s.interact_background_opacity = 0.0;
+    s.dormant_handle_opacity = 0.0;
+    s.active_handle_opacity = 0.0;
+    s.interact_handle_opacity = 0.0;
+    s
+}
+
+/// `area` shown with Pier's scroll bar on the axes it scrolls (`[across, down]`).
+pub fn scrolled<R>(
+    ui: &mut egui::Ui,
+    area: egui::ScrollArea,
+    axes: [bool; 2],
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let out = area.show(ui, add);
+    scroll_rail(ui, &out, axes);
+    out
+}
+
+/// How long the rail stays after the content last moved (seconds).
+const RAIL_LINGER: f64 = 0.9;
+
+/// Pier's scroll bar over a scroll area that has just been shown, on the axes it scrolls (`[across, down]`): a slim
+/// pill in the theme's accent, there only while you scroll or point at the area. Pointed at, it widens on a faint
+/// track, and lights up fully while dragged.
+pub fn scroll_rail<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axes: [bool; 2]) {
+    scroll_rail_in(ui, out, axes, out.inner_rect);
+}
+
+/// `scroll_rail` along the edges of `view`, a rect around the area (a panel with margins: the rail at its very edge).
+pub fn scroll_rail_in<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axes: [bool; 2], view: egui::Rect) {
+    let t = theme(ui);
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let pointer = ctx.pointer_hover_pos();
+    let down = ctx.input(|i| i.pointer.primary_down());
+    // When the content last moved: the rail shows a while after.
+    let moved_id = out.id.with("pier_rail_moved");
+    let (last, at): (egui::Vec2, f64) = ctx.data(|d| d.get_temp(moved_id)).unwrap_or((out.state.clamped_offset(), f64::MIN));
+    let at = if (last - out.state.clamped_offset()).length() > 0.5 { now } else { at };
+    ctx.data_mut(|d| d.insert_temp(moved_id, (out.state.clamped_offset(), at)));
+    let recent = now - at < RAIL_LINGER;
+    if recent {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(RAIL_LINGER));
+    }
+    for d in 0..2 {
+        let (content, size) = (out.content_size[d], out.inner_rect.size()[d]);
+        if !axes[d] || content <= size + 1.0 {
+            continue;
+        }
+        // The track, along the area's far edge, short of its ends.
+        let along = if d == 1 { view.y_range() } else { view.x_range() };
+        let track = egui::Rangef::new(along.min + 4.0, along.max - 4.0);
+        let near = |p: egui::Pos2| view.contains(p) && if d == 1 { p.x > view.right() - 14.0 } else { p.y > view.bottom() - 14.0 };
+        let on_bar = pointer.is_some_and(near);
+        let over = pointer.is_some_and(|p| view.contains(p));
+        let id = out.id.with(("pier_rail", d));
+        let wide = ctx.animate_bool_with_time(id.with("wide"), on_bar, 0.15);
+        let target = if on_bar {
+            1.0
+        } else if recent {
+            0.8
+        } else if over {
+            0.45
+        } else {
+            0.0
+        };
+        let shown = ctx.animate_value_with_time(id.with("shown"), target, 0.2);
+        if shown <= 0.0 {
+            continue;
+        }
+        let len = (track.span() * size / content).clamp(32.0_f32.min(track.span()), track.span());
+        let max = (content - size).max(1.0);
+        let start = track.min + (track.span() - len) * (out.state.clamped_offset()[d] / max).clamp(0.0, 1.0);
+        let width = 3.0 + 3.0 * wide;
+        // Close against the area's edge.
+        let edge = 1.0 + width / 2.0;
+        let rect = |from: f32, to: f32| {
+            if d == 1 {
+                egui::Rect::from_x_y_ranges(view.right() - edge - width / 2.0..=view.right() - edge + width / 2.0, from..=to)
+            } else {
+                egui::Rect::from_x_y_ranges(from..=to, view.bottom() - edge - width / 2.0..=view.bottom() - edge + width / 2.0)
+            }
+        };
+        let painter = ui.painter().with_clip_rect(view);
+        if wide > 0.0 {
+            painter.rect_filled(rect(track.min, track.max), CornerRadius::same(4), t.wash(0.06 * wide * shown));
+        }
+        let dragging = down && on_bar;
+        let color = mix(mix(t.dim, t.accent, 0.55), t.accent, if dragging { 1.0 } else { wide });
+        painter.rect_filled(rect(start, start + len), CornerRadius::same(4), color.gamma_multiply(shown));
+    }
+}
+
+/// A message on a band of its colour (`t.yellow` a warning, `t.red` an error): the alert icon, the words, then
+/// `actions` (buttons) at the right. Every warning and error in Pier looks the same this way.
+pub fn notice<R>(ui: &mut egui::Ui, color: Color32, text: &str, actions: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let t = theme(ui);
+    egui::Frame::new()
+        .fill(t.tint(color, 0.12))
+        .stroke(Stroke::new(1.0, t.tint(color, 0.28)))
+        .corner_radius(radius(ui))
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                ui.add(image(icons::CIRCLE_ALERT, 16.0).tint(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let r = actions(ui);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(t.fg)).wrap());
+                    });
+                    r
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner
 }
 
 /// A hairline down the right of `rect` (a column: the rail, the settings menu).
@@ -815,9 +1177,32 @@ pub fn radius(ui: &egui::Ui) -> u8 {
 }
 
 /// The main button of a place: Start, Allow.
+/// Add it right away: its hover is read from the widget that takes the next id.
 pub fn primary(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
     let t = theme(ui);
-    egui::Button::new(RichText::new(text).color(t.primary_fg)).fill(t.primary)
+    // A set fill replaces egui's hover and press: they are mixed into it here instead.
+    let (lit, pressed) = next_lit(ui);
+    let fill = mix(mix(t.primary, t.accent, 0.22 * lit), t.bg, 0.18 * pressed);
+    egui::Button::new(RichText::new(text).color(t.primary_fg)).fill(fill)
+}
+
+/// `primary` with text laid out by the caller (coloured `primary_fg` there).
+pub fn primary_with(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    let t = theme(ui);
+    let (lit, pressed) = next_lit(ui);
+    let fill = mix(mix(t.primary, t.accent, 0.22 * lit), t.bg, 0.18 * pressed);
+    egui::Button::new(text.into()).fill(fill)
+}
+
+/// How lit (hover, faded in) and pressed the widget about to be added is, from its response on the last frame: for
+/// buttons given a fill, which egui then draws the same in every state.
+pub fn next_lit(ui: &egui::Ui) -> (f32, f32) {
+    let id = ui.next_auto_id();
+    let r = ui.ctx().read_response(id);
+    let hovered = r.as_ref().is_some_and(|r| r.hovered() && r.enabled());
+    let pressed = r.as_ref().is_some_and(|r| r.is_pointer_button_down_on() && r.enabled());
+    let lit = super::motion::hover(ui.ctx(), id.with("pier_lit"), hovered);
+    (lit, if pressed { 1.0 } else { 0.0 })
 }
 
 /// A title in semibold.
@@ -867,7 +1252,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, hint: &str, on: bool) -
         let t = theme(ui);
         let lit = hover_fade(ui, &response, enabled && response.hovered());
         if lit > 0.0 {
-            ui.painter().rect_filled(rect, radius(ui), t.tint(t.fg, 0.08).gamma_multiply(lit));
+            ui.painter().rect_filled(rect, radius(ui), t.wash(0.08 * lit));
         }
         let color = if !enabled {
             t.tint(t.dim, 0.5)
@@ -881,9 +1266,9 @@ pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, hint: &str, on: bool) -
     response.tip(hint)
 }
 
-/// How lit a control is under the pointer, 0 to 1: a hover's tint comes in over 80 ms instead of at once.
+/// How lit a control is under the pointer, 0 to 1: a hover's tint fades in, and out a little slower.
 pub fn hover_fade(ui: &egui::Ui, response: &egui::Response, on: bool) -> f32 {
-    super::motion::toggle(ui.ctx(), response.id.with("pier_hover"), on, 0.08, super::motion::ease_out)
+    super::motion::hover(ui.ctx(), response.id.with("pier_hover"), on)
 }
 
 /// A count drawn on an icon's corner (the waiting approvals on the rail).
@@ -900,21 +1285,71 @@ pub fn badge(ui: &egui::Ui, rect: egui::Rect, count: usize) {
     ui.painter().galley(spot.center() - galley.size() / 2.0, galley, t.bg);
 }
 
-/// A project's mark: a small colored square with its first letter, the color picked from its name.
-pub fn mark(ui: &mut egui::Ui, name: &str) -> egui::Response {
+/// A project's mark: a small colored square with its first letter (or the icon it was given), the color picked
+/// from its name unless it was given one.
+pub fn mark(ui: &mut egui::Ui, folder: &std::path::Path) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-    paint_project_mark(ui.painter(), rect, name, radius(ui).min(3));
+    paint_folder_mark(ui.painter(), rect, folder, radius(ui).min(3));
     response
 }
 
-/// A project's mark painted in `rect` (16 px), with corners of `corner`.
+/// The colours a project's mark is picked among.
+pub const PROJECT_COLORS: [[u8; 3]; 8] =
+    [[124, 92, 255], [64, 140, 230], [40, 160, 120], [220, 130, 50], [210, 80, 120], [120, 120, 140], [200, 70, 60], [150, 160, 50]];
+
+/// The icons a project may show instead of its letter: key (as kept), icon, what it says.
+pub const PROJECT_ICONS: [(&str, icons::Icon, &str); 8] = [
+    ("code", icons::FILE_CODE, "Code"),
+    ("text", icons::FILE_TEXT, "Writing"),
+    ("terminal", icons::TERMINAL, "Scripts"),
+    ("cpu", icons::CPU, "Hardware"),
+    ("branch", icons::GIT_BRANCH, "Repository"),
+    ("zap", icons::ZAP, "Automation"),
+    ("palette", icons::PALETTE, "Design"),
+    ("bulb", icons::LIGHTBULB, "Ideas"),
+];
+
+/// A mark for `name` with no look of its own (Pi's), painted in `rect`, with corners of `corner`.
 pub fn paint_project_mark(painter: &egui::Painter, rect: egui::Rect, name: &str, corner: u8) {
-    const COLORS: [(u8, u8, u8); 6] = [(124, 92, 255), (64, 140, 230), (40, 160, 120), (220, 130, 50), (210, 80, 120), (120, 120, 140)];
+    paint_project_mark_as(painter, rect, name, corner, None, None);
+}
+
+/// `folder`'s mark, as the user set it (its name, icon and colour), painted in `rect`.
+pub fn paint_folder_mark(painter: &egui::Painter, rect: egui::Rect, folder: &std::path::Path, corner: u8) {
+    let name = super::folder_name(folder);
+    let look = pier::projects::look_of(folder);
+    paint_project_mark_as(painter, rect, &name, corner, look.as_ref().and_then(|l| l.color), look.as_ref().and_then(|l| l.icon.as_deref()));
+}
+
+/// A project's colour: the one it was given, else one picked from its name.
+pub fn project_color(name: &str, given: Option<[u8; 3]>, t: &Theme) -> Color32 {
     let hash = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    let (r, g, b) = COLORS[hash % COLORS.len()];
-    painter.rect_filled(rect, corner, Color32::from_rgb(r, g, b));
+    project_tone(given.unwrap_or(PROJECT_COLORS[hash % 6]), t)
+}
+
+/// A mark as `paint_project_mark` draws it, its colour and icon given (the settings' preview of a change).
+pub fn paint_project_mark_as(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    name: &str,
+    corner: u8,
+    color: Option<[u8; 3]>,
+    icon: Option<&str>,
+) {
+    let t = Theme::of(painter.ctx().global_style().visuals.dark_mode);
+    painter.rect_filled(rect, corner, project_color(name, color, &t));
+    if let Some((_, icon, _)) = icon.and_then(|k| PROJECT_ICONS.iter().find(|(key, ..)| *key == k)) {
+        let size = egui::vec2(rect.width(), rect.width()) * 0.7;
+        // Through the image loader (a painter has no `Ui` to paint an `Image` with); drawn once it is ready.
+        if let Ok(egui::load::TexturePoll::Ready { texture }) = image(*icon, size.x).load_for_size(painter.ctx(), size) {
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(texture.id, egui::Rect::from_center_size(rect.center(), size), uv, Color32::WHITE);
+        }
+        return;
+    }
     let letter = name.trim_start_matches(['~', '/', '\\', '.']).chars().next().unwrap_or('?').to_uppercase().to_string();
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::new(10.0, bold()), Color32::WHITE);
+    let font = egui::FontId::new(rect.height() * 0.625, bold());
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, letter, font, Color32::WHITE);
 }
 
 /// Quiet controls for a row of small pickers (the composer's model, thinking, mode): text only until hovered.
@@ -948,7 +1383,9 @@ pub fn dropdown_described<T: PartialEq + Copy>(
     // The button takes the next id: its menu's is known before it is drawn, so the chevron turns as the menu opens.
     let id = ui.next_auto_id();
     let chevron = turned_chevron(ui, id, 14.0).tint(t.dim);
-    let button = egui::Button::new((current, egui::Atom::grow(), chevron)).min_size(egui::vec2(184.0, 32.0)).fill(t.tint(t.accent, 0.10));
+    let (lit, pressed) = next_lit(ui);
+    let fill = t.tint(t.accent, 0.10 + 0.08 * lit + 0.06 * pressed);
+    let button = egui::Button::new((current, egui::Atom::grow(), chevron)).min_size(egui::vec2(184.0, 32.0)).fill(fill);
     super::menu::choose(ui, button, value, options, details)
 }
 
@@ -1095,8 +1532,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
             let on = *value == v;
             // The text brightens as its option is chosen, as the tint arrives.
             let lit = super::motion::toggle(&ctx, id.with(i), on, 0.2, super::motion::ease_out);
-            let text = RichText::new(label).color(mix(t.dim, t.fg, lit));
-            let r = ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).min_size(egui::vec2(0.0, 26.0)));
+            // An option not chosen brightens and takes a faint tint under the pointer.
+            let (hover, _) = next_lit(ui);
+            let text = RichText::new(label).color(mix(t.dim, t.fg, lit.max(0.7 * hover)));
+            let fill = if on { Color32::TRANSPARENT } else { t.wash(0.06 * hover) };
+            let r = ui.add(egui::Button::new(text).fill(fill).min_size(egui::vec2(0.0, 26.0)));
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
             span = span.union(r.rect);
             if on {
@@ -1170,8 +1610,10 @@ pub fn hairline_under(ui: &egui::Ui, rect: egui::Rect) {
 /// What the settings change in the look; cheap, called again on each change.
 pub fn apply_settings(ctx: &egui::Context, s: &Settings) {
     LOOK.store(s.look as u8, Ordering::Relaxed);
-    let accent = s.accent.map_or(0, |[r, g, b]| 0xFF00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b));
-    ACCENT.store(accent, Ordering::Relaxed);
+    ACCENT.store(s.accent.map_or(0, packed), Ordering::Relaxed);
+    FROM_PICTURE.store(s.accent_from_picture, Ordering::Relaxed);
+    ON_PICTURE.store(s.backdrop == Backdrop::Picture, Ordering::Relaxed);
+    PICTURE_ACCENT_DRAWN.store(PICTURE_ACCENT.load(Ordering::Relaxed), Ordering::Relaxed);
     let radius = s.corners.radius();
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true, radius));
     ctx.set_visuals_of(egui::Theme::Light, visuals(false, radius));
@@ -1203,6 +1645,23 @@ pub fn change_settings(ctx: &egui::Context, before: &Settings, s: &Settings) {
 /// Once a frame: while a theme or gradient change is under way, its next step. `true` when a theme change has just
 /// ended (what was set once from the theme, the window's own background, is set again).
 pub fn tick(ctx: &egui::Context, s: &Settings) -> bool {
+    // The accent from the picture: read even when the backdrop is the gradient; once its colour is found (or
+    // changes, as the wallpaper does), the theme fades to it.
+    if s.accent_from_picture || s.backdrop == Backdrop::Picture {
+        let _ = super::picture::texture(ctx, s.backdrop_image.as_deref());
+        let found = PICTURE_ACCENT.load(Ordering::Relaxed);
+        if found != PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed) {
+            let from = Theme::of(ctx.global_style().visuals.dark_mode);
+            PICTURE_ACCENT_DRAWN.store(found, Ordering::Relaxed);
+            if !super::motion::reduced() {
+                *FADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Fade { from, start: std::time::Instant::now() });
+            } else {
+                let radius = s.corners.radius();
+                ctx.set_visuals_of(egui::Theme::Dark, visuals(true, radius));
+                ctx.set_visuals_of(egui::Theme::Light, visuals(false, radius));
+            }
+        }
+    }
     let fading = GRADIENT_FROM
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1312,6 +1771,8 @@ struct TipSeen {
     since: f64,
     at: f64,
     slides: bool,
+    /// Along a wide row: where the pointer was when the help came, which it stays under.
+    x: Option<f32>,
 }
 
 fn tip_key() -> egui::Id {
@@ -1335,24 +1796,47 @@ fn show_tip(response: &egui::Response, text: &str) {
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
     let seen = ctx.data(|d| d.get_temp::<TipSeen>(tip_key()));
+    let same = seen.filter(|s| s.id == response.id && s.pass + 1 >= pass);
     let (since, slides) = match seen {
-        Some(s) if s.id == response.id && s.pass + 1 >= pass => (s.since, s.slides),
+        Some(s) if same.is_some() => (s.since, s.slides),
         Some(s) if now - s.at < 0.5 => (now, false),
         _ => (now, true),
     };
     // Every widget with help asks on every frame: only a help that shows asks for the next frame.
     let length = super::motion::length(0.12);
     let arrived = if slides && length > 0.0 { super::motion::ease_out((now - since) as f32 / length) } else { 1.0 };
-    let mut tip = egui::containers::Tooltip::for_enabled(response).gap(TIP_GAP + 4.0 * (1.0 - arrived)).width(TIP_WIDTH);
+    // A disabled widget says why too (Allow while it arms, Queue for after).
+    let tip = if response.enabled() {
+        egui::containers::Tooltip::for_enabled(response)
+    } else {
+        egui::containers::Tooltip::for_disabled(response)
+    };
+    let mut tip = tip.gap(TIP_GAP + 4.0 * (1.0 - arrived)).width(TIP_WIDTH);
     let rect = response.rect;
-    // In the rail, to the right; along a wide row, where the pointer is; elsewhere centred under (or over) it.
-    let anchor = match ctx.input(|i| i.pointer.hover_pos()) {
-        Some(p) if rect.width() > 160.0 => egui::Rect::from_x_y_ranges(p.x..=p.x, rect.y_range()),
-        _ => rect,
+    // In the rail, to the right; along a row wider than 400 points, where the pointer was when it came (it stays there
+    // while the pointer moves on the row); elsewhere centred under (or over) it.
+    let x = match same.and_then(|s| s.x) {
+        Some(x) => Some(x),
+        // Wider than a button can be: a settings row, a card across the page.
+        None => ctx.input(|i| i.pointer.hover_pos()).map(|p| p.x).filter(|_| rect.width() > 400.0),
+    };
+    let anchor = match x {
+        Some(x) => egui::Rect::from_x_y_ranges(x..=x, rect.y_range()),
+        None => rect,
     };
     const BESIDE: [egui::RectAlign; 3] = [egui::RectAlign::RIGHT, egui::RectAlign::BOTTOM, egui::RectAlign::TOP];
     const UNDER: [egui::RectAlign; 4] = [egui::RectAlign::BOTTOM, egui::RectAlign::TOP, egui::RectAlign::RIGHT, egui::RectAlign::LEFT];
-    let aligns: &'static [egui::RectAlign] = if rect.right() <= 56.0 { &BESIDE } else { &UNDER };
+    const OVER: [egui::RectAlign; 4] = [egui::RectAlign::TOP, egui::RectAlign::BOTTOM, egui::RectAlign::RIGHT, egui::RectAlign::LEFT];
+    // Near the window's foot (the composer, the column's last line) the help opens upwards: under, it had no room and
+    // was pushed back over its own widget.
+    let low = rect.bottom() > ctx.content_rect().bottom() - 120.0;
+    let aligns: &'static [egui::RectAlign] = if rect.right() <= 56.0 {
+        &BESIDE
+    } else if low {
+        &OVER
+    } else {
+        &UNDER
+    };
     let dark = ctx.global_style().visuals.dark_mode;
     let t = Theme::of(dark);
     // The theme's card lit with its accent, as what is chosen is: every theme shows in it, the neutral ones too.
@@ -1396,7 +1880,7 @@ fn show_tip(response: &egui::Response, text: &str) {
         if ui.is_visible() { ui.opacity() } else { 0.0 }
     });
     if shown.is_some() {
-        ctx.data_mut(|d| d.insert_temp(tip_key(), TipSeen { id: response.id, pass, since, at: now, slides }));
+        ctx.data_mut(|d| d.insert_temp(tip_key(), TipSeen { id: response.id, pass, since, at: now, slides, x }));
         if arrived < 1.0 {
             ctx.request_repaint();
         }
@@ -1541,6 +2025,31 @@ pub fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colours_go_to_hsl_and_back_and_lean_toward_the_accent() {
+        for c in [Color32::from_rgb(242, 104, 92), Color32::from_rgb(20, 200, 90), Color32::from_rgb(40, 40, 200), Color32::GRAY] {
+            let (h, s, l) = to_hsl(c);
+            let back = from_hsl(h, s, l);
+            assert!((i16::from(back.r()) - i16::from(c.r())).abs() <= 1 && (i16::from(back.b()) - i16::from(c.b())).abs() <= 1, "{c:?}");
+        }
+        // A green leans toward a blue accent, 20° at most, and stays a green.
+        let green = Color32::from_rgb(110, 190, 120);
+        let (h0, _, _) = to_hsl(green);
+        let (h1, _, _) = to_hsl(harmonize(green, Color32::from_rgb(60, 120, 250)));
+        assert!(h1 > h0 && h1 - h0 <= 20.5, "{h0} → {h1}");
+        // Pier's bright amber over a muted teal (a wallpaper's): as quiet as the teal, still an amber.
+        let amber = Color32::from_rgb(224, 170, 60);
+        let (ha, sa, _) = to_hsl(amber);
+        let (hm, sm, _) = to_hsl(harmonize(amber, Color32::from_rgb(90, 150, 150)));
+        assert!(sm < sa - 0.15 && sm >= 0.34 && (hm - ha).abs() <= 20.5, "{sa} → {sm}, {ha} → {hm}");
+        // A grey accent moves nothing.
+        assert_eq!(harmonize(green, Color32::GRAY), green);
+        // The picture's colour, light on dark and deep on light.
+        let (_, _, dark) = to_hsl(picture_accent(Color32::from_rgb(200, 80, 40), true));
+        let (_, _, light) = to_hsl(picture_accent(Color32::from_rgb(200, 80, 40), false));
+        assert!(dark > 0.65 && light < 0.45);
+    }
 
     #[test]
     fn the_light_drifts_a_little_from_where_it_starts() {

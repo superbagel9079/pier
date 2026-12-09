@@ -17,7 +17,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
 }
 
 fn waiting(tab: &mut Tab, ui: &mut egui::Ui) {
-    egui::Panel::top("queue").show(ui, |ui| {
+    egui::Panel::top(("queue", tab.id)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.weak(format!("Waiting for Pi to read ({}):", tab.t.queued().len()));
             let pending = tab.t.queue_edit_pending();
@@ -41,7 +41,7 @@ fn waiting(tab: &mut Tab, ui: &mut egui::Ui) {
 fn editor(tab: &mut Tab, ui: &mut egui::Ui) {
     let id = tab.id;
     let (mut send, mut discard) = (false, false);
-    egui::Panel::top("queue").show(ui, |ui| {
+    egui::Panel::top(("queue", tab.id)).show(ui, |ui| {
         ui.weak("Editing the queue: Pi reads none of these until you send them back. Steer: after the current tool calls. After: once Pi is done.");
         let Some(draft) = tab.t.queue_draft_mut() else { return };
         let (mut up, mut remove) = (None, None);

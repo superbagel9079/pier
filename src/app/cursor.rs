@@ -17,8 +17,8 @@ enum Kind {
     /// Top left to bottom right.
     DiagonalDown,
     DiagonalUp,
-    /// Pi works; everything still answers.
-    Busy,
+    /// Pi works; everything still answers. Its ring turns: one of BUSY_FRAMES steps of a turn.
+    Busy(u8),
     No,
     Hidden,
 }
@@ -32,12 +32,15 @@ fn kind(icon: CursorIcon) -> Kind {
         ResizeVertical | ResizeNorth | ResizeSouth | ResizeRow => Kind::UpDown,
         ResizeNwSe | ResizeNorthWest | ResizeSouthEast => Kind::DiagonalDown,
         ResizeNeSw | ResizeNorthEast | ResizeSouthWest => Kind::DiagonalUp,
-        Progress | Wait => Kind::Busy,
+        Progress | Wait => Kind::Busy(0),
         NotAllowed | NoDrop => Kind::No,
         None => Kind::Hidden,
         _ => Kind::Arrow,
     }
 }
+
+/// The busy ring's steps in a turn, a turn a second (as Pier's own spinner).
+const BUSY_FRAMES: u8 = 12;
 
 /// The drawings' square; drawn at 32 px at 100 % scale, so the arrow is about as tall as Windows' own.
 const VIEW: f32 = 28.0;
@@ -82,10 +85,11 @@ fn drawing(kind: Kind, ink: Ink) -> (String, (f32, f32)) {
         Kind::UpDown => (across(90), centre),
         Kind::DiagonalDown => (across(45), centre),
         Kind::DiagonalUp => (across(-45), centre),
-        Kind::Busy => (
+        Kind::Busy(step) => (
             format!(
-                "{}<circle cx='21' cy='21' r='4.5' fill='none' stroke='{e}' stroke-width='4'/><path d='M21 16.5a4.5 4.5 0 1 1-4.5 4.5' fill='none' stroke='{f}' stroke-width='2' stroke-linecap='round'/>",
-                arrow()
+                "{}<circle cx='21' cy='21' r='4.5' fill='none' stroke='{e}' stroke-width='4'/><path d='M21 16.5a4.5 4.5 0 1 1-4.5 4.5' fill='none' stroke='{f}' stroke-width='2' stroke-linecap='round' transform='rotate({} 21 21)'/>",
+                arrow(),
+                u32::from(step) * 360 / u32::from(BUSY_FRAMES)
             ),
             tip,
         ),
@@ -127,7 +131,16 @@ pub fn take(ctx: &egui::Context, frame: &eframe::Frame) {
     let ink = Ink { fg: t.fg, edge: t.bg, red: t.red };
     let px = (32.0 * ctx.native_pixels_per_point().unwrap_or(1.0)).round().clamp(16.0, 256.0) as u32;
     let inside = ctx.pointer_hover_pos().is_some();
-    if imp::show(frame, kind(icon), ink, px, inside) {
+    let mut kind = kind(icon);
+    if kind == Kind::Busy(0) && !super::motion::reduced() {
+        // The ring turns: the step of the turn now, the next drawn when it is due.
+        let time = ctx.input(|i| i.time);
+        kind = Kind::Busy(((time.fract() * f64::from(BUSY_FRAMES)) as u8).min(BUSY_FRAMES - 1));
+        if inside {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000 / u64::from(BUSY_FRAMES)));
+        }
+    }
+    if imp::show(frame, kind, ink, px, inside) {
         ctx.output_mut(|o| o.cursor_icon = CursorIcon::Default);
     }
 }
@@ -285,9 +298,18 @@ mod tests {
 
     #[test]
     fn every_pointer_draws_with_its_hot_spot_on_the_drawing() {
-        for kind in
-            [Kind::Arrow, Kind::Text, Kind::Move, Kind::Across, Kind::UpDown, Kind::DiagonalDown, Kind::DiagonalUp, Kind::Busy, Kind::No]
-        {
+        for kind in [
+            Kind::Arrow,
+            Kind::Text,
+            Kind::Move,
+            Kind::Across,
+            Kind::UpDown,
+            Kind::DiagonalDown,
+            Kind::DiagonalUp,
+            Kind::Busy(0),
+            Kind::Busy(5),
+            Kind::No,
+        ] {
             let (rgba, (x, y)) = render(kind, ink(), 32).expect("drawn");
             assert_eq!(rgba.len(), 32 * 32 * 4);
             let seen = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
@@ -303,7 +325,7 @@ mod tests {
     fn clickable_keeps_the_arrow_and_nothing_takes_the_accent() {
         assert_eq!(kind(CursorIcon::PointingHand), Kind::Arrow);
         // Only the text colour, its edge and, on what cannot be used, red.
-        for k in [Kind::Arrow, Kind::Across, Kind::Busy] {
+        for k in [Kind::Arrow, Kind::Across, Kind::Busy(3)] {
             let (rgba, _) = render(k, ink(), 32).unwrap();
             let solid: Vec<_> = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).map(|p| (p[0], p[1], p[2])).collect();
             assert!(solid.iter().all(|&c| c == (255, 255, 255) || c == (0, 0, 0) || c.0 == c.1 && c.1 == c.2), "{k:?}");

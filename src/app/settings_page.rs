@@ -10,13 +10,16 @@ use pier::settings::{
 };
 
 /// The pages: key, title, icon, group, what it is for.
-const PAGES: [(&str, &str, icons::Icon, &str, &str); 6] = [
+const PAGES: [(&str, &str, icons::Icon, &str, &str); 9] = [
     ("appearance", "Appearance", icons::PALETTE, "Pier", "Theme, accent, backdrop, fonts and the window."),
     ("conversations", "Conversations", icons::MESSAGE_SQUARE, "Pier", "What the conversation view shows and does."),
     ("notifications", "Notifications", icons::BELL, "Pier", "When Pier calls you back."),
+    ("projects", "Projects", icons::FOLDER, "Pi", "Each project's name, icon and colour in Pier, and how Pi works in it."),
+    ("everywhere", "Everywhere", icons::SLIDERS_HORIZONTAL, "Pi", "What Pi is told in every project."),
+    ("models", "Models", icons::CPU, "Pi", "The providers Pi may use, and the model new conversations start with."),
     ("approvals", "Approvals", icons::SHIELD, "Pi", "What Pi may do without asking, and how long a request waits for you."),
     ("restore", "Restore points", icons::HISTORY, "Pi", "The folder's files, saved before each of your messages."),
-    ("advanced", "Advanced", icons::CPU, "More", "How Pier draws its window."),
+    ("advanced", "Advanced", icons::SETTINGS, "More", "How Pier draws its window."),
 ];
 /// The page column's width at most.
 const WIDTH: f32 = 720.0;
@@ -41,6 +44,19 @@ pub(super) fn pages() -> impl Iterator<Item = (&'static str, &'static str, icons
 pub(super) fn page_id() -> egui::Id {
     egui::Id::NULL.with("settings_page")
 }
+pub(super) fn open_id() -> egui::Id {
+    egui::Id::NULL.with("settings_open_at")
+}
+
+/// Opens the settings at `page` on the next frame, from where `PierApp` is not at hand.
+pub(super) fn open_at(ctx: &egui::Context, page: &'static str) {
+    ctx.data_mut(|d| {
+        d.insert_temp(page_id(), page);
+        d.insert_temp(query_id(), String::new());
+        d.insert_temp(open_id(), true);
+    });
+}
+
 fn query_id() -> egui::Id {
     egui::Id::NULL.with("settings_query")
 }
@@ -92,8 +108,11 @@ impl PierApp {
 
         style::hairline_right(ui, nav.response.rect);
         let error_shown = self.settings_error.clone();
-        let PierApp { settings: s, settings_error: error, .. } = self;
+        let PierApp { settings: s, settings_error: error, ws, history, .. } = self;
+        let projects = history.projects.get_or_insert_with(|| pier::projects::Projects::load(pier::projects::path()));
+        let mut action = None;
         let mut rows = rows(s, error);
+        rows.extend(model_rows());
         egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 32, right: 32, top: 26, bottom: 0 })).show(ui, |ui| {
             // No scrollbar (the wheel and the fades say there is more); the content fades out at the edges.
             let mark = style::paint_mark(ui);
@@ -103,7 +122,7 @@ impl PierApp {
                 .show(ui, |ui| {
                     ui.set_max_width(WIDTH.min(ui.available_width()));
                     if let Some(e) = &error_shown {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
+                        style::notice(ui, style::theme(ui).red, e, |_| ());
                     }
                     let wanted = query.trim().to_lowercase();
                     if wanted.is_empty() {
@@ -111,7 +130,11 @@ impl PierApp {
                         ui.label(RichText::new(title).heading());
                         ui.label(RichText::new(lede).weak());
                         ui.add_space(16.0);
-                        groups(ui, rows.iter_mut().filter(|r| r.page == page));
+                        match page {
+                            "projects" => action = super::projects_page::projects(ui, ws, projects),
+                            "everywhere" => super::projects_page::everywhere(ui),
+                            _ => groups(ui, rows.iter_mut().filter(|r| r.page == page)),
+                        }
                     } else {
                         ui.label(RichText::new("Search").heading());
                         let matches = |r: &Row| r.title.to_lowercase().contains(&wanted) || r.help.to_lowercase().contains(&wanted);
@@ -134,8 +157,15 @@ impl PierApp {
             style::fade_scrolled(ui, mark, &area, 40.0);
         });
         drop(rows);
+        if let Some(super::projects_page::Action::Remove(folder)) = action {
+            self.ws.forget_folder(&folder);
+            if let Some(projects) = self.history.projects.as_mut() {
+                projects.forget(&folder);
+            }
+        }
 
-        close |= ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.memory(|m| m.focused() == Some(search_id()));
+        // Escape in a field (the search, a key being typed) leaves the field, not the settings.
+        close |= ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.memory(|m| m.focused().is_some()) && !ui.ctx().any_popup_open();
         ui.data_mut(|d| {
             d.insert_temp(page_id(), page);
             d.insert_temp(query_id(), query);
@@ -462,6 +492,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         restore_points_days,
         renderer,
         accent,
+        accent_from_picture,
         gradient,
         gradient_intensity,
         gradient_colors,
@@ -497,18 +528,33 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         under(
             "Accent colour",
             "Accent colour",
-            "Links, file names, what is selected. The theme's own, or one of yours for every theme.",
+            "Links, file names, what is selected: the theme's own, your wallpaper's (as pywal and matugen take it), or \
+             one of yours. The green, red and yellow lean to it.",
             Box::new(move |ui| {
                 let mut accent = a1.borrow_mut();
-                let mut custom = accent.is_some();
-                style::segmented(ui, &mut custom, &[(false, "Theme"), (true, "Custom")]);
-                if custom != accent.is_some() {
-                    **accent = custom.then_some(ACCENTS[0]);
+                #[derive(Clone, Copy, PartialEq)]
+                enum From {
+                    Theme,
+                    Picture,
+                    Custom,
+                }
+                let was = if *accent_from_picture {
+                    From::Picture
+                } else if accent.is_some() {
+                    From::Custom
+                } else {
+                    From::Theme
+                };
+                let mut now = was;
+                style::segmented(ui, &mut now, &[(From::Theme, "Theme"), (From::Picture, "Wallpaper"), (From::Custom, "Custom")]);
+                if now != was {
+                    *accent_from_picture = now == From::Picture;
+                    **accent = (now == From::Custom).then(|| accent.unwrap_or(ACCENTS[0]));
                 }
             }),
         ),
     ];
-    if custom_accent {
+    if custom_accent && !snapshot.accent_from_picture {
         rows.push(under(
             "Accent colour",
             "Your colour",
@@ -706,7 +752,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         row(
             "notifications",
             "When Pi finishes",
-            "Flash the taskbar, unless you are looking at that conversation.",
+            "Flash the taskbar, and show a Windows notification when Pier is not in front, unless you are looking at that conversation.",
             Box::new(move |ui| {
                 style::switch(ui, flash_when_done, "Flash the taskbar when Pi finishes");
             }),
@@ -714,7 +760,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         row(
             "notifications",
             "When an approval waits",
-            "Flash the taskbar: a tool call waits for Allow or Deny.",
+            "Flash the taskbar, and show a Windows notification when Pier is not in front: a tool call waits for Allow or Deny.",
             Box::new(move |ui| {
                 style::switch(ui, flash_when_approval, "Flash the taskbar when an approval waits");
             }),
@@ -778,6 +824,208 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         ),
     ]);
     rows
+}
+
+/// What Settings › Models reads from Pi's files (again each second, and after each change), and its own state: the
+/// provider whose key is being typed, the key, the last error.
+#[derive(Default)]
+struct PiFiles {
+    auth: serde_json::Map<String, serde_json::Value>,
+    settings: serde_json::Map<String, serde_json::Value>,
+    read_at: Option<std::time::Instant>,
+    editing: Option<&'static str>,
+    key: String,
+    error: Option<String>,
+    /// A key or sign-in changed: open conversations still use what they started with.
+    changed: bool,
+}
+
+thread_local! {
+    static PI_FILES: std::cell::RefCell<PiFiles> = std::cell::RefCell::new(PiFiles::default());
+}
+
+/// `f` on Pi's files as last read, read again when older than a second.
+fn pi_files<R>(f: impl FnOnce(&mut PiFiles) -> R) -> R {
+    use pier::pi::config;
+    PI_FILES.with_borrow_mut(|p| {
+        if p.read_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
+            p.read_at = Some(std::time::Instant::now());
+            match (config::read_object(&config::auth_path()), config::read_object(&config::settings_path())) {
+                (Ok(a), Ok(s)) => (p.auth, p.settings) = (a, s),
+                (Err(e), _) | (_, Err(e)) => p.error = Some(e),
+            }
+        }
+        f(p)
+    })
+}
+
+/// A change to Pi's files: its error kept to show, the files read again on the next frame.
+fn pi_change(result: Result<(), String>) {
+    PI_FILES.with_borrow_mut(|p| {
+        p.error = result.err();
+        p.read_at = None;
+    });
+}
+
+/// Settings › Models: the model and thinking new conversations start with, each provider's key, signing in.
+fn model_rows<'a>() -> Vec<Row<'a>> {
+    use pier::pi::config::{self, PROVIDERS};
+    let row = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
+        page: "models",
+        section,
+        wide: false,
+        title,
+        help,
+        control,
+    };
+    let mut rows = Vec::new();
+    if let Some(e) = pi_files(|p| p.error.clone()) {
+        rows.push(Row {
+            page: "models",
+            section: "",
+            wide: true,
+            title: "",
+            help: "",
+            control: Box::new(move |ui| {
+                style::notice(ui, style::theme(ui).red, &e, |_| ());
+            }),
+        });
+    }
+    let start = "New conversations";
+    rows.push(row(
+        start,
+        "Model",
+        "What a new conversation starts with; each one can change it from the box. Pi's choice is the first it has a key for.",
+        Box::new(move |ui| {
+            let current = pi_files(|p| config::default_model(&p.settings));
+            if let Some(pick) = super::catalog::picker(ui, current.as_deref(), "Pi chooses", egui::Id::NULL.with("default_model")) {
+                pi_change(config::set_default_model(&config::settings_path(), pick.as_deref()));
+            }
+        }),
+    ));
+    rows.push(row(
+        start,
+        "Thinking",
+        "How long the model thinks before it answers, where it can. Pi clamps it to what the model accepts.",
+        Box::new(move |ui| {
+            let current = pi_files(|p| config::default_thinking(&p.settings));
+            if let Some(pick) = super::catalog::thinking_picker(ui, current.as_deref(), "Pi's default") {
+                pi_change(config::set_default_thinking(&config::settings_path(), pick.as_deref()));
+            }
+        }),
+    ));
+
+    for provider in &PROVIDERS {
+        rows.push(row("API keys", provider.name, provider.help, Box::new(move |ui| provider_control(ui, provider))));
+    }
+    rows.push(row(
+        "Sign in",
+        "Subscriptions",
+        "Claude Pro or Max, ChatGPT Plus or Pro, GitHub Copilot…: opens Pi in a window, type /login there and follow it.",
+        Box::new(move |ui| {
+            if ui.button("Open Pi to sign in…").clicked() {
+                let opened = pier::pi::process::open_console().map_err(|e| format!("Cannot start Pi: {e}"));
+                if opened.is_ok() {
+                    PI_FILES.with_borrow_mut(|p| p.changed = true);
+                }
+                pi_change(opened);
+            }
+            // Signed in elsewhere: the providers auth.json holds that Pier does not list.
+            let others: Vec<String> =
+                pi_files(|p| config::stored(&p.auth)).into_iter().filter(|id| PROVIDERS.iter().all(|p| p.id != id)).collect();
+            if !others.is_empty() {
+                ui.label(RichText::new(format!("Signed in: {}", others.join(", "))).small().weak());
+            }
+        }),
+    ));
+    if pi_files(|p| p.changed) {
+        rows.push(Row {
+            page: "models",
+            section: "",
+            wide: true,
+            title: "",
+            help: "",
+            control: Box::new(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Pi reads keys when a conversation starts: open conversations keep what they had, new ones use the change.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }),
+        });
+    }
+    rows
+}
+
+/// A provider's row: what it has (a key, a sign-in, the variable), Add key / Replace / Remove, or the key being typed.
+fn provider_control(ui: &mut egui::Ui, provider: &'static pier::pi::config::Provider) {
+    use pier::pi::config::{self, Credential};
+    let t = style::theme(ui);
+    let (has, editing) = pi_files(|p| (config::credential(&p.auth, provider), p.editing == Some(provider.id)));
+    // Right to left: the buttons, then what it has.
+    if editing {
+        let mut key = PI_FILES.with_borrow(|p| p.key.clone());
+        let cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let save = ui.add_enabled(!key.trim().is_empty(), egui::Button::new("Save")).clicked();
+        let field = egui::TextEdit::singleline(&mut key).password(true).hint_text("Paste the key").desired_width(220.0);
+        let r = ui.add(field);
+        if !r.has_focus() && !r.lost_focus() && ui.memory(|m| m.focused().is_none()) {
+            r.request_focus();
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (save || enter) && !key.trim().is_empty() {
+            pi_change(config::set_key(&config::auth_path(), provider.id, &key));
+            PI_FILES.with_borrow_mut(|p| {
+                p.editing = None;
+                p.key.clear();
+                p.changed = true;
+            });
+        } else if cancel {
+            PI_FILES.with_borrow_mut(|p| {
+                p.editing = None;
+                p.key.clear();
+            });
+        } else {
+            PI_FILES.with_borrow_mut(|p| p.key = key);
+        }
+        return;
+    }
+    let start_editing = || PI_FILES.with_borrow_mut(|p| (p.editing, p.key) = (Some(provider.id), String::new()));
+    match has {
+        Credential::Key | Credential::SignedIn => {
+            if ui.button("Remove").tip("Removes it from Pi's auth.json").clicked() {
+                pi_change(config::remove(&config::auth_path(), provider.id));
+                PI_FILES.with_borrow_mut(|p| p.changed = true);
+            }
+            if has == Credential::Key && ui.button("Replace").clicked() {
+                start_editing();
+            }
+            let what = if has == Credential::Key { "Key saved" } else { "Signed in" };
+            status(ui, what, t.green);
+        }
+        Credential::Environment => {
+            if ui.button("Save a key").tip("Pi then uses it instead of the variable").clicked() {
+                start_editing();
+            }
+            status(ui, &format!("From {}", provider.env), t.dim);
+        }
+        Credential::None => {
+            if ui.button("Add key").clicked() {
+                start_editing();
+            }
+        }
+    }
+}
+
+/// A dot and a few words, at the left of a row's buttons.
+fn status(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let t = style::theme(ui);
+    ui.label(RichText::new(text).small().color(t.dim));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
 /// A font among those this PC has; a name from elsewhere shows as the first.

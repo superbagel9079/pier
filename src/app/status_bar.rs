@@ -23,7 +23,7 @@ pub fn state_style(state: State, v: &egui::Visuals) -> (&'static str, Color32) {
     match state {
         State::Ready => ("Ready", v.weak_text_color()),
         State::Running => ("Running", v.selection.bg_fill),
-        State::Blocked => ("Approval needed", v.warn_fg_color),
+        State::Blocked => ("Waiting for you", v.warn_fg_color),
         State::Completed => ("Done", ok_green(v)),
         State::Stopped => ("Stopped", v.weak_text_color()),
         State::Failed => ("Failed", v.error_fg_color),
@@ -36,7 +36,7 @@ impl PierApp {
     /// then the tabs of the open conversations, as in pier-interface.
     pub(super) fn head(&mut self, ui: &mut egui::Ui, info_shown: bool) {
         let room_for_info = ui.ctx().content_rect().width() >= super::info::MIN_WINDOW && self.info_has_content();
-        let new_page = self.new_page.is_some() || self.ws.tabs.is_empty();
+        let new_page = self.new_page.is_some() || (self.ws.tabs.is_empty() && self.file_shown.is_none());
         // The title starts where the first tab's icon does (the strip's margin plus the tab's own), not at its tint.
         let margin = egui::Margin { left: 12 + TAB_PAD as i8, right: 12, top: 0, bottom: 0 };
         let head = egui::Panel::top("head").exact_size(40.0).frame(style::clear(margin)).show(ui, |ui| {
@@ -44,6 +44,14 @@ impl PierApp {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if !info_shown {
                     ui.add_space(super::window::CONTROLS_WIDTH);
+                }
+                // Side by side: the active conversation and the next one; again to go back to one.
+                if !new_page && self.ws.tabs.len() > 1 {
+                    let on = self.split.is_some();
+                    let hint = if on { "One conversation" } else { "Two conversations side by side" };
+                    if style::icon_button(ui, icons::COLUMNS_2, hint, on).clicked() {
+                        self.split = if on { None } else { Some(self.ws.tabs[(self.ws.active + 1) % self.ws.tabs.len()].id) };
+                    }
                 }
                 if room_for_info {
                     let icon = if info_shown { icons::PANEL_RIGHT_CLOSE } else { icons::PANEL_RIGHT };
@@ -54,30 +62,21 @@ impl PierApp {
                 }
                 let tab = if new_page { None } else { self.ws.active_tab() };
                 if let Some(tab) = tab {
-                    if !info_shown {
-                        usage(tab, ui);
-                    }
-                    if tab.t.state().is_running() {
-                        let t = style::theme(ui);
-                        let stop =
-                            egui::Button::image_and_text(style::image(icons::SQUARE, 12.0).tint(t.red), "Stop").fill(t.tint(t.red, 0.16));
-                        if ui.add(stop).tip("Stops Pi's run (Escape)").clicked() {
-                            tab.stop();
-                        }
+                    // Cost and context: the ring beside the send button, and Details, say them.
+                    // A dot and a word in the state's colour, no pill: it tells without shouting. On the right, so a
+                    // long title is cut before it rather than it.
+                    let state = tab.t.state();
+                    if matches!(state, State::Blocked | State::Failed | State::Crashed) {
+                        let (label, color) = state_style(state, ui.visuals());
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(label).small().color(color));
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, color);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        // Narrow, what does not fit is cut here rather than drawn under Stop.
+                        // Narrow, what does not fit is cut here rather than drawn under the buttons.
                         ui.shrink_clip_rect(ui.max_rect());
                         ui.add(egui::Label::new(style::strong(tab.title())).truncate());
-                        let state = tab.t.state();
-                        if matches!(state, State::Blocked | State::Failed | State::Crashed) {
-                            let (label, color) = state_style(state, ui.visuals());
-                            style::chip(ui, label, color);
-                        }
-                        if tab.mode().is_none() && state != State::Crashed {
-                            ui.label(RichText::new("Not supervised: sending blocked").small().color(ui.visuals().error_fg_color))
-                                .tip("Pier's approval extension has not reported in yet.");
-                        }
                         ui.add_space(8.0);
                         ui.label(RichText::new(super::folder_name(&tab.folder)).weak()).tip(tab.folder.display().to_string());
                     });
@@ -95,22 +94,25 @@ impl PierApp {
     /// The open conversations as tabs; + opens the New conversation page.
     fn tab_strip(&mut self, ui: &mut egui::Ui, new_page: bool) {
         let (mut select, mut close, mut cancel, mut add, mut rename) = (None, None, false, false, None);
+        // Open beside (Some(id)) or close the side by side view (None), from a tab's menu.
+        let mut split_to: Option<Option<u64>> = None;
+        let (mut select_file, mut close_file) = (None, None);
         // The hairline under the strip takes its last pixel: a bottom margin of one keeps the tabs centred between the
         // two lines, TAB_GAP above and below.
         let height = TAB_H + 2.0 * TAB_GAP + 1.0;
         let margin = egui::Margin { left: 12, right: 12, top: 0, bottom: 1 };
         let strip = egui::Panel::top("tabs").exact_size(height).frame(style::clear(margin)).show(ui, |ui| {
             // The tabs share the strip, so + stays in sight: 180 px of title at most, 60 at least.
-            let count = self.ws.tabs.len() + usize::from(new_page);
+            let count = self.ws.tabs.len() + self.files.len() + usize::from(new_page);
             let max_title = ((ui.available_width() - 40.0) / count.max(1) as f32 - 64.0).clamp(60.0, 180.0);
             egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for (i, tab) in self.ws.tabs.iter().enumerate() {
-                        let active = i == self.ws.active && !new_page;
+                        let active = i == self.ws.active && !new_page && self.file_shown.is_none();
                         let title = tab.title();
                         let state = tab.t.state();
-                        let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, max_title, active, true, Some(state));
+                        let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, max_title, active, true, Some(state), false);
                         // The whole title (the tab may cut it), its folder, and what Pi is doing there.
                         let mut tip = format!("{title}\n{}", super::folder_name(&tab.folder));
                         if state != State::Ready {
@@ -121,7 +123,17 @@ impl PierApp {
                             tip = format!("{tip} · {}", doing.unwrap_or_else(|| state_style(state, ui.visuals()).0.to_owned()));
                         }
                         let r = r.tip(tip);
-                        if let Some(name) = super::sidebar::conversation_menu(&r, &title, |_| {}) {
+                        let beside = self.split == Some(tab.id);
+                        let side = |ui: &mut egui::Ui| {
+                            if i != self.ws.active || beside {
+                                let label = if beside { "Close the side by side view" } else { "Open beside this one" };
+                                if super::menu::Item::new(label).icon(icons::COLUMNS_2).show(ui).clicked() {
+                                    split_to = Some((!beside).then_some(tab.id));
+                                    ui.close();
+                                }
+                            }
+                        };
+                        if let Some(name) = super::sidebar::conversation_menu(ui, &r, &title, side) {
                             rename = Some((i, name));
                         }
                         if r.clicked() && !closed {
@@ -131,9 +143,32 @@ impl PierApp {
                             close = Some(i);
                         }
                     }
+                    // The open files, each its own tab: the dot of unsaved edits where its × is.
+                    for (j, file) in self.files.iter().enumerate() {
+                        let active = self.file_shown == Some(j) && !new_page;
+                        let icon = if super::files_view::is_markdown(&file.path) { icons::FILE_TEXT } else { icons::FILE_CODE };
+                        let id = egui::Id::NULL.with(("file_tab", &file.path)).value();
+                        let (r, closed) = tab_item(ui, id, icon, &file.name(), max_title, active, true, None, file.dirty());
+                        let r = r.tip(file.path.display().to_string());
+                        if r.clicked() && !closed {
+                            select_file = Some(j);
+                        }
+                        if closed {
+                            close_file = Some(j);
+                        }
+                    }
                     if new_page {
-                        let (_, closed) =
-                            tab_item(ui, u64::MAX, icons::SQUARE_PEN, "New conversation", max_title, true, !self.ws.tabs.is_empty(), None);
+                        let (_, closed) = tab_item(
+                            ui,
+                            u64::MAX,
+                            icons::SQUARE_PEN,
+                            "New conversation",
+                            max_title,
+                            true,
+                            !self.ws.tabs.is_empty(),
+                            None,
+                            false,
+                        );
                         cancel = closed;
                     }
                     add = style::icon_button(ui, icons::PLUS, "New conversation (Ctrl+T)", false).clicked();
@@ -144,12 +179,22 @@ impl PierApp {
         if let Some(i) = select {
             self.ws.active = i;
             self.new_page = None;
+            self.file_shown = None;
+        }
+        if let Some(j) = select_file {
+            self.show_file(j);
+        }
+        if let Some(j) = close_file {
+            self.close_file(j, true);
         }
         if let Some((i, name)) = rename {
             self.ws.tabs[i].rename(&name);
         }
+        if let Some(to) = split_to {
+            self.split = to;
+        }
         if let Some(i) = close {
-            self.ws.close(i);
+            self.close_tab(ui.ctx(), i);
         }
         if cancel {
             self.new_page = None;
@@ -179,6 +224,7 @@ fn tab_item(
     active: bool,
     closable: bool,
     state: Option<State>,
+    edited: bool,
 ) -> (egui::Response, bool) {
     let t = style::theme(ui);
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -196,7 +242,7 @@ fn tab_item(
         if active {
             ui.painter().rect_filled(rect, r, t.tint(t.accent, 0.12));
         } else if lit > 0.0 {
-            ui.painter().rect_filled(rect, r, t.tint(t.fg, 0.05).gamma_multiply(lit));
+            ui.painter().rect_filled(rect, r, t.wash(0.05 * lit));
         }
         let spot = egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, TAB_H));
         if state == Some(State::Running) {
@@ -218,12 +264,22 @@ fn tab_item(
         ui.painter().galley(egui::pos2(rect.left() + TAB_PAD + 22.0, rect.center().y - galley.size().y / 2.0), galley, color);
         if let Some(close) = &close {
             if close.hovered() {
-                ui.painter().rect_filled(close_rect, r, t.tint(t.fg, 0.10));
+                ui.painter().rect_filled(close_rect, r, t.wash(0.10));
             }
-            style::paint_icon(ui, icons::X, close_rect, 12.0, if close.hovered() { t.fg } else { t.dim });
+            // Edited, not saved: a dot in the ×'s place, the × back under the pointer.
+            if edited && !close.hovered() {
+                ui.painter().circle_filled(close_rect.center(), 3.5, t.yellow);
+            } else {
+                style::paint_icon(ui, icons::X, close_rect, 12.0, if close.hovered() { t.fg } else { t.dim });
+            }
         }
     }
-    let closed = close.is_some_and(|c| c.tip("Close (stops its Pi). Ctrl+W when it is idle").clicked());
+    let tip = match state {
+        Some(_) => "Close (stops its Pi). Ctrl+W when it is idle",
+        None if edited => "Edited, not saved: close (asks first)",
+        None => "Close",
+    };
+    let closed = close.is_some_and(|c| c.tip(tip).clicked());
     (response, closed)
 }
 
@@ -236,19 +292,23 @@ pub(super) fn context_color(percent: Option<f64>, v: &egui::Visuals) -> Color32 
     }
 }
 
+/// What a permission mode (a `MODES` key) lets Pi do, in a line.
+pub(super) fn mode_help(key: &str) -> &'static str {
+    match key {
+        "accept-edits" => "Writes inside the folder pass; outside it, and commands, ask.",
+        "plan" => "Read-only: whatever writes or runs is refused.",
+        _ => "Every tool that writes or runs waits for your approval.",
+    }
+}
+
 /// The permission mode Pier's extension reports, and the menu to switch it (applied at once, even during a run).
 pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
     let color = if current == MODES[0].1 { ui.visuals().weak_text_color() } else { ui.visuals().warn_fg_color };
     let mut pick = None;
     let button = egui::Button::new(style::picked(RichText::new(current).color(color), ui));
     let (response, _) = menu::show(ui, button, |ui| {
-        let help = [
-            "Every tool that writes or runs waits for your approval.",
-            "Writes inside the folder pass; outside it, and commands, ask.",
-            "Read-only: whatever writes or runs is refused.",
-        ];
-        for ((key, label), help) in MODES.iter().zip(help) {
-            if menu::Item::new(label).chosen(*label == current).detail(help).show(ui).clicked() {
+        for (key, label) in MODES.iter() {
+            if menu::Item::new(label).chosen(*label == current).detail(mode_help(key)).show(ui).clicked() {
                 pick = Some(*key);
                 ui.close();
             }
@@ -273,61 +333,133 @@ pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
     }
 }
 
-/// Context-window use and session cost, from Pi's session stats.
-fn usage(tab: &Tab, ui: &mut egui::Ui) {
-    let Some(stats) = &tab.t.stats() else { return };
-    ui.separator();
-    if let Some(c) = &stats.context_usage {
-        let v = ui.visuals();
-        let (text, color) = match c.percent {
-            Some(p) if p >= CONTEXT_ALERT => (format!("Context: {p:.0}%"), v.error_fg_color),
-            Some(p) if p >= CONTEXT_WARN => (format!("Context: {p:.0}%"), v.warn_fg_color),
-            Some(p) if p > 0.0 && p < 1.0 => ("Context: < 1%".to_owned(), v.text_color()), // not "0%": it is not empty
-            Some(p) => (format!("Context: {p:.0}%"), v.text_color()),
-            None => ("Context: ?".to_owned(), v.weak_text_color()), // right after a compaction
-        };
-        let tokens = c.tokens.map_or_else(|| "?".to_owned(), |t| t.to_string());
-        ui.label(RichText::new(text).color(color))
-            .tip(format!("{tokens} of {} tokens in the model's window.\nPi compacts the session as it nears the limit.", c.context_window));
+/// How full the model's window is, as a ring beside the send button: it fills as the context grows, amber near the
+/// limit, red at it. Its help gives the numbers and the session's cost.
+pub(super) fn context_ring(tab: &Tab, ui: &mut egui::Ui) {
+    let Some(stats) = tab.t.stats() else { return };
+    let Some(c) = &stats.context_usage else { return };
+    let t = style::theme(ui);
+    let v = ui.visuals();
+    let percent = c.percent;
+    let color = match percent {
+        Some(p) if p >= CONTEXT_ALERT => v.error_fg_color,
+        Some(p) if p >= CONTEXT_WARN => v.warn_fg_color,
+        _ => t.fg.gamma_multiply(0.7),
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 28.0), egui::Sense::hover());
+    let center = rect.center();
+    let radius = 7.0;
+    let painter = ui.painter();
+    painter.circle_stroke(center, radius, egui::Stroke::new(2.0, t.fg.gamma_multiply(0.15)));
+    // From the top, clockwise; at least a sliver once there is anything.
+    let share = percent.map_or(0.0, |p| (p / 100.0).clamp(0.0, 1.0) as f32);
+    let share = if share > 0.0 { share.max(0.03) } else { 0.0 };
+    if share > 0.0 {
+        let steps = (share * 48.0).ceil().max(2.0) as usize;
+        let start = -std::f32::consts::FRAC_PI_2;
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let a = start + std::f32::consts::TAU * share * i as f32 / steps as f32;
+                center + radius * egui::vec2(a.cos(), a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, egui::Stroke::new(2.0, color)));
     }
+    let used = match percent {
+        Some(p) if p > 0.0 && p < 1.0 => "< 1%".to_owned(),
+        Some(p) => format!("{p:.0}%"),
+        None => "?".to_owned(), // right after a compaction
+    };
+    let tokens = c.tokens.map_or_else(|| "?".to_owned(), |t| format!("{:.1}k", t as f64 / 1000.0));
+    let window = format!("{:.0}k", c.context_window as f64 / 1000.0);
     let cost = if stats.cost >= 0.01 { format!("${:.2}", stats.cost) } else { format!("${:.4}", stats.cost) };
-    ui.label(cost).tip("Session cost, from the model prices Pi knows.");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("Context {used}")));
+    response
+        .tip(format!("Context: {used}, {tokens} of {window} tokens\nSession cost: {cost}\nPi compacts the session as it nears the limit."));
 }
 
 /// Current model; the menu lists Pi's models (asked when it opens) with a search box, since providers can have hundreds.
 pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
-    let current = tab.t.model().map(|m| m.name.clone().unwrap_or_else(|| m.id.clone())).unwrap_or_else(|| "?".into());
+    // Pi says "unknown" when it has no model it may use.
+    let chosen = tab.t.model().filter(|m| m.id != "unknown");
+    let current = chosen.map_or_else(|| "Choose a model".to_owned(), |m| m.name.clone().unwrap_or_else(|| m.id.clone()));
+    let current_key = chosen.map(|m| m.key());
     // The filter's text is pure UI state: kept in egui's memory, not in the tab.
     let filter_id = ui.make_persistent_id(("model_filter", tab.id));
+    let known = tab.t.models_known();
     let (response, picked) = menu::show(ui, egui::Button::new(style::picked(current, ui)), |ui| {
-        ui.set_min_width(320.0);
+        ui.set_min_width(340.0);
+        if tab.t.models().is_empty() {
+            // Not asked yet or on its way; or Pi has none: no provider has a key.
+            if known {
+                menu::heading(ui, "No model yet");
+                menu::note(ui, "Pi lists the models of the providers it has a key or a sign-in for. Add one in Settings.");
+                ui.add_space(2.0);
+                if menu::Item::new("Set up a provider…").icon(icons::SETTINGS).show(ui).clicked() {
+                    super::settings_page::open_at(ui.ctx(), "models");
+                    ui.close();
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    style::spinning(ui, 12.0, style::theme(ui).dim);
+                    menu::note(ui, "Asking Pi for its models…");
+                });
+            }
+            return None;
+        }
         let mut filter = menu::Filter::show(ui, filter_id, "Search models");
-        let current = tab.t.model().map(|m| m.key());
+        // Each model under its provider, by its name; the search also finds provider/id.
         let matching: Vec<_> = tab
             .t
             .models()
             .iter()
             .filter_map(|m| {
-                let key = m.key();
-                filter.find(&key).map(|found| (m, key, found))
+                let name = m.name.clone().unwrap_or_else(|| m.id.clone());
+                let found = filter.find(&name).or_else(|| filter.find(&m.key()).map(|_| None))?;
+                Some((m, name, found))
             })
             .take(MODEL_LIST_MAX)
             .collect();
         let (lit, entered) = filter.rows(ui, matching.len());
         let mut pick = entered.map(|n| matching[n].0.clone());
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            if tab.t.models().is_empty() {
-                menu::note(ui, "Loading the list…");
-            } else if matching.is_empty() {
+        super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(360.0), [false, true], |ui| {
+            if matching.is_empty() {
                 menu::note(ui, "No model matches.");
             }
-            for (n, (m, key, found)) in matching.iter().enumerate() {
-                let item = menu::Item::new(key).chosen(current.as_deref() == Some(key.as_str())).lit(n == lit).found(found.clone());
-                if item.show(ui).clicked() {
+            let mut provider = "";
+            for (n, (m, name, found)) in matching.iter().enumerate() {
+                if m.provider != provider {
+                    if !provider.is_empty() {
+                        ui.add_space(4.0);
+                    }
+                    provider = &m.provider;
+                    menu::heading(ui, pier::pi::config::provider_name(provider));
+                }
+                let mut what = Vec::new();
+                if m.reasoning {
+                    what.push("thinks");
+                }
+                if m.input.iter().any(|i| i == "image") {
+                    what.push("images");
+                }
+                let note = what.join(" · ");
+                let key = m.key();
+                let mut item =
+                    menu::Item::new(name).chosen(current_key.as_deref() == Some(key.as_str())).lit(n == lit).found(found.clone());
+                if !note.is_empty() {
+                    item = item.note(&note);
+                }
+                if item.show(ui).tip(key).clicked() {
                     pick = Some((*m).clone());
                 }
             }
         });
+        menu::separator(ui);
+        if menu::Item::new("Providers and keys…").icon(icons::SETTINGS).show(ui).clicked() {
+            super::settings_page::open_at(ui.ctx(), "models");
+            ui.close();
+        }
         menu::Filter::footer(ui);
         if pick.is_some() {
             ui.close();

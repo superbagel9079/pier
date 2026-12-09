@@ -8,6 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The picture's width once made small: blurred, it has no detail left that would need more.
 const WIDTH: u32 = 96;
+/// The width it is drawn back up to, smoothly, before the GPU stretches it over the window.
+const SMOOTH_WIDTH: u32 = 640;
 /// How often the file is looked at again (Windows' wallpaper changes, a slideshow, the file rewritten).
 const CHECK: Duration = Duration::from_secs(3);
 
@@ -72,15 +74,24 @@ pub fn texture(ctx: &egui::Context, chosen: Option<&str>) -> Option<egui::Textur
                         // Read too late: another file was chosen meanwhile.
                         if state.source.as_ref().is_some_and(|(p, _)| *p == path) {
                             match image {
-                                Some(image) => state.ready = Some(image),
-                                None => state.texture = None,
+                                Some((image, colour)) => {
+                                    state.ready = Some(image);
+                                    super::style::set_picture_accent(colour);
+                                }
+                                None => {
+                                    state.texture = None;
+                                    super::style::set_picture_accent(None);
+                                }
                             }
                             drop(state);
                             ctx.request_repaint();
                         }
                     });
                 }
-                None => state.texture = None,
+                None => {
+                    state.texture = None;
+                    super::style::set_picture_accent(None);
+                }
             }
         }
     }
@@ -95,23 +106,70 @@ pub fn texture(ctx: &egui::Context, chosen: Option<&str>) -> Option<egui::Textur
 pub fn show(ctx: &egui::Context, image: image::RgbaImage) {
     let mut state = state();
     state.fixed = true;
-    let image = soften(&image::DynamicImage::ImageRgba8(image));
+    let image = image::DynamicImage::ImageRgba8(image);
+    super::style::set_picture_accent(colour(&image));
+    let image = soften(&image);
     state.texture = Some(ctx.load_texture("backdrop", image, egui::TextureOptions::LINEAR));
 }
 
-/// `path`'s picture, made small and blurred; `None` if it is not a picture Pier reads (JPEG, PNG, BMP).
-fn load(path: &Path) -> Option<egui::ColorImage> {
+/// `path`'s picture, made small and blurred, and its colour; `None` if it is not a picture Pier reads (JPEG, PNG,
+/// BMP).
+fn load(path: &Path) -> Option<(egui::ColorImage, Option<[u8; 3]>)> {
     let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
-    Some(soften(&image))
+    Some((soften(&image), colour(&image)))
 }
 
-/// `image` made small and blurred.
+/// The picture's colour, as pywal and matugen take one: its pixels sorted by hue into 24 bins, each weighed by how
+/// many it holds and how vivid they are; the heaviest bin's average. `None` for a grey picture (nothing to take).
+pub fn colour(image: &image::DynamicImage) -> Option<[u8; 3]> {
+    let small = image.thumbnail(64, 64).to_rgb8();
+    let mut bins = [(0.0_f32, [0.0_f32; 3]); 24];
+    for p in small.pixels() {
+        let c = egui::Color32::from_rgb(p[0], p[1], p[2]);
+        let (h, s, l) = super::style::to_hsl(c);
+        // Vivid and neither near black nor near white: how much a pixel says of the picture's colour.
+        let weight = s * (1.0 - (2.0 * l - 1.0).abs());
+        if weight < 0.08 {
+            continue;
+        }
+        let bin = &mut bins[((h / 15.0) as usize).min(23)];
+        bin.0 += weight;
+        for k in 0..3 {
+            bin.1[k] += f32::from(p[k]) * weight;
+        }
+    }
+    let total: f32 = bins.iter().map(|b| b.0).sum();
+    // Neighbouring bins count with the heaviest: a hue split by a bin's edge is still one colour.
+    let score = |i: usize| bins[i].0 + 0.5 * (bins[(i + 23) % 24].0 + bins[(i + 1) % 24].0);
+    let best = (0..24).max_by(|&a, &b| score(a).total_cmp(&score(b)))?;
+    let (weight, sum) = bins[best];
+    // Too little colour in the whole picture: a grey one.
+    if weight <= 0.0 || total < small.pixels().len() as f32 * 0.02 {
+        return None;
+    }
+    Some(sum.map(|v| (v / weight).round().clamp(0.0, 255.0) as u8))
+}
+
+/// `image` made small and blurred, then drawn back up smoothly with a touch of noise. Stretched as it was (96 pixels
+/// over a whole window), the GPU's straight-line blend from texel to texel showed as faint lines a few dozen pixels
+/// apart, and the 8-bit steps of a soft blur as bands.
 fn soften(image: &image::DynamicImage) -> egui::ColorImage {
-    let height = (WIDTH as f32 * image.height() as f32 / image.width().max(1) as f32).round().clamp(1.0, 4.0 * WIDTH as f32);
+    let ratio = image.height() as f32 / image.width().max(1) as f32;
+    let height = (WIDTH as f32 * ratio).round().clamp(1.0, 4.0 * WIDTH as f32);
     let small = image.thumbnail_exact(WIDTH, height as u32).to_rgba8();
     let blurred = image::imageops::blur(&small, 2.5);
-    let size = [blurred.width() as usize, blurred.height() as usize];
-    egui::ColorImage::from_rgba_unmultiplied(size, blurred.as_raw())
+    // Smoothly up (a Gaussian has no corners for the eye to catch), to a size the screen magnifies only a few times.
+    let up_h = (SMOOTH_WIDTH as f32 * ratio).round().clamp(1.0, 4.0 * SMOOTH_WIDTH as f32) as u32;
+    let mut smooth = image::imageops::resize(&blurred, SMOOTH_WIDTH, up_h, image::imageops::FilterType::Gaussian);
+    // About a colour level of noise, so the rounding to 8 bits falls either way from pixel to pixel.
+    for (x, y, p) in smooth.enumerate_pixels_mut() {
+        let n = super::style::white_noise(x as usize, y as usize) - 0.5;
+        for c in &mut p.0[..3] {
+            *c = (f32::from(*c) + n * 1.5).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let size = [smooth.width() as usize, smooth.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, smooth.as_raw())
 }
 
 /// Windows' wallpaper: the file the desktop names, or the copy Windows keeps of it (a slideshow's, Spotlight's).
@@ -132,4 +190,25 @@ fn wallpaper() -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn wallpaper() -> Option<PathBuf> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::colour;
+
+    #[test]
+    fn a_pictures_colour_is_its_most_vivid_and_common_hue() {
+        // Mostly a dull dark blue-grey, a large patch of orange: the orange is the colour.
+        let image =
+            image::RgbaImage::from_fn(
+                100,
+                60,
+                |x, _| if x < 40 { image::Rgba([230, 120, 40, 255]) } else { image::Rgba([40, 44, 52, 255]) },
+            );
+        let [r, g, b] = colour(&image::DynamicImage::ImageRgba8(image)).expect("a colour");
+        assert!(r > 200 && g > 90 && g < 150 && b < 70, "{r} {g} {b}");
+        // Greys only: nothing to take.
+        let grey = image::RgbaImage::from_fn(50, 50, |x, y| image::Rgba([(x * 5) as u8, (x * 5) as u8, (x * 5 + y % 2) as u8, 255]));
+        assert_eq!(colour(&image::DynamicImage::ImageRgba8(grey)), None);
+    }
 }

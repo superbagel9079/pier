@@ -1,0 +1,251 @@
+//! The sidebar's projects as the user arranged them, kept in `%APPDATA%\pier\projects.json`: their order (dragged, or
+//! a new project on top), which ones are folded, and how each looks (its name, icon and colour in Pier). Opening or
+//! closing a conversation never moves a project.
+
+use crate::recent::same;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    order: Vec<PathBuf>,
+    #[serde(default)]
+    opened: Vec<PathBuf>,
+    #[serde(default)]
+    folded: Vec<PathBuf>,
+    /// Conversations pinned at the top of the list, in the order they were pinned.
+    #[serde(default)]
+    pinned: Vec<Pin>,
+    /// The projects given a name, an icon or a colour of their own; kept when a project is removed, so adding its
+    /// folder again brings them back.
+    #[serde(default)]
+    looks: Vec<Look>,
+}
+
+/// How a project shows in Pier. Pier's own: Pi and the folder never see it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    pub folder: PathBuf,
+    /// Shown instead of the folder's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// One of Pier's project icons by key (`code`, `book`...), instead of the name's first letter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Instead of the one picked from the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+}
+
+impl Look {
+    fn is_plain(&self) -> bool {
+        self.name.is_none() && self.icon.is_none() && self.color.is_none()
+    }
+}
+
+/// The looks, for drawing anywhere (a project's name and mark are drawn from places without the store at hand).
+static LOOKS: std::sync::RwLock<Vec<Look>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether the looks were read from the file yet.
+static PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `folder`'s look, if given one. Read from the file on first use, whatever draws first (a tab, the new page).
+pub fn look_of(folder: &Path) -> Option<Look> {
+    if !PUBLISHED.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = Projects::load(path());
+    }
+    LOOKS.read().ok()?.iter().find(|l| same(&l.folder, folder)).cloned()
+}
+
+fn publish(looks: &[Look]) {
+    if let Ok(mut l) = LOOKS.write() {
+        *l = looks.to_vec();
+    }
+    PUBLISHED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A pinned conversation: Pi's session file, the folder it belongs to, its title when pinned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pin {
+    pub file: PathBuf,
+    pub folder: PathBuf,
+    pub title: String,
+}
+
+pub struct Projects {
+    file: PathBuf,
+    stored: Stored,
+}
+
+pub fn path() -> PathBuf {
+    crate::recent::path().with_file_name("projects.json")
+}
+
+impl Projects {
+    /// A missing or broken file starts with no order: projects then come as they are first seen.
+    pub fn load(file: PathBuf) -> Self {
+        let stored: Stored = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        publish(&stored.looks);
+        Self { file, stored }
+    }
+
+    /// `present`, in the user's order; a project never seen goes on top (in the order given) and is remembered.
+    pub fn arrange(&mut self, present: &[PathBuf]) -> Vec<PathBuf> {
+        let known = |p: &Path, order: &[PathBuf]| order.iter().position(|o| same(o, p));
+        let new: Vec<PathBuf> = present.iter().filter(|p| known(p, &self.stored.order).is_none()).cloned().collect();
+        if !new.is_empty() {
+            let mut order = new;
+            order.append(&mut self.stored.order);
+            self.stored.order = order;
+            self.save();
+        }
+        let mut out: Vec<PathBuf> = present.to_vec();
+        out.sort_by_key(|p| known(p, &self.stored.order));
+        out
+    }
+
+    /// Puts `folder` just before `before` (at the end when `None`).
+    pub fn move_before(&mut self, folder: &Path, before: Option<&Path>) {
+        let order = &mut self.stored.order;
+        let Some(from) = order.iter().position(|o| same(o, folder)) else { return };
+        let moved = order.remove(from);
+        let to = before.and_then(|b| order.iter().position(|o| same(o, b))).unwrap_or(order.len());
+        order.insert(to, moved);
+        self.save();
+    }
+
+    /// Whether the user unfolded (`Some(true)`) or folded the project; `None` if they never did.
+    pub fn open_state(&self, folder: &Path) -> Option<bool> {
+        if self.stored.opened.iter().any(|f| same(f, folder)) {
+            Some(true)
+        } else if self.stored.folded.iter().any(|f| same(f, folder)) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_open(&mut self, folder: &Path, open: bool) {
+        if self.open_state(folder) == Some(open) {
+            return;
+        }
+        self.stored.opened.retain(|f| !same(f, folder));
+        self.stored.folded.retain(|f| !same(f, folder));
+        let list = if open { &mut self.stored.opened } else { &mut self.stored.folded };
+        list.push(folder.to_path_buf());
+        self.save();
+    }
+
+    pub fn pinned(&self) -> &[Pin] {
+        &self.stored.pinned
+    }
+
+    pub fn is_pinned(&self, file: &Path) -> bool {
+        self.stored.pinned.iter().any(|p| same(&p.file, file))
+    }
+
+    /// Pins the conversation (its title kept fresh if already pinned), or unpins it with `on` false.
+    pub fn pin(&mut self, pin: Pin, on: bool) {
+        let at = self.stored.pinned.iter().position(|p| same(&p.file, &pin.file));
+        match (at, on) {
+            (Some(i), true) if self.stored.pinned[i].title != pin.title => self.stored.pinned[i].title = pin.title,
+            (None, true) => self.stored.pinned.push(pin),
+            (Some(i), false) => {
+                self.stored.pinned.remove(i);
+            }
+            _ => return,
+        }
+        self.save();
+    }
+
+    /// Gives `look.folder` that look (a plain one takes its own away).
+    pub fn set_look(&mut self, look: Look) {
+        let at = self.stored.looks.iter().position(|l| same(&l.folder, &look.folder));
+        match at {
+            Some(i) if look.is_plain() => {
+                self.stored.looks.remove(i);
+            }
+            Some(i) => self.stored.looks[i] = look,
+            None if look.is_plain() => return,
+            None => self.stored.looks.push(look),
+        }
+        publish(&self.stored.looks);
+        self.save();
+    }
+
+    /// Takes `folder` out of the list, its pinned conversations too (its look is kept, for when it comes back).
+    pub fn forget(&mut self, folder: &Path) {
+        self.stored.pinned.retain(|p| !same(&p.folder, folder));
+        self.stored.order.retain(|f| !same(f, folder));
+        self.stored.opened.retain(|f| !same(f, folder));
+        self.stored.folded.retain(|f| !same(f, folder));
+        self.save();
+    }
+
+    /// A write failure only costs the arrangement next time.
+    fn save(&self) {
+        if let Some(dir) = self.file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&self.stored) {
+            let _ = crate::files::write_atomic(&self.file, &bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_is_kept_new_on_top_and_moves_stick() {
+        let file = std::env::temp_dir().join(format!("pier-projects-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let (a, b, c) = (PathBuf::from("C:/a"), PathBuf::from("C:/b"), PathBuf::from("C:/c"));
+        let mut p = Projects::load(file.clone());
+        assert_eq!(p.arrange(&[a.clone(), b.clone()]), [a.clone(), b.clone()]);
+        assert_eq!(p.arrange(&[b.clone(), a.clone()]), [a.clone(), b.clone()], "a different order of tabs moves nothing");
+        assert_eq!(p.arrange(&[a.clone(), b.clone(), c.clone()]), [c.clone(), a.clone(), b.clone()], "a new project on top");
+        p.move_before(&c, None);
+        p.move_before(&b, Some(&a));
+        assert_eq!(p.arrange(&[a.clone(), b.clone(), c.clone()]), [b.clone(), a.clone(), c.clone()]);
+        p.set_open(&a, false);
+        let p = Projects::load(file.clone());
+        assert_eq!((p.open_state(&a), p.open_state(&b)), (Some(false), None), "folding is kept");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_look_is_kept_found_by_name_and_outlives_removal() {
+        let file = std::env::temp_dir().join(format!("pier-looks-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let folder = PathBuf::from("C:/work/looks-test");
+        let mut p = Projects::load(file.clone());
+        p.arrange(std::slice::from_ref(&folder));
+        p.set_look(Look { folder: folder.clone(), name: Some("Site".into()), icon: Some("code".into()), color: Some([1, 2, 3]) });
+        p.forget(&folder);
+        let p = Projects::load(file.clone());
+        assert!(p.stored.order.is_empty(), "out of the list");
+        assert_eq!(look_of(Path::new("c:/WORK/looks-test/")).and_then(|l| l.color), Some([1, 2, 3]), "kept, found whatever the case");
+        let mut p = p;
+        p.set_look(Look { folder: folder.clone(), ..Look::default() });
+        assert!(look_of(&folder).is_none(), "a plain look is no look");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn pins_are_kept_once_and_can_be_taken_off() {
+        let file = std::env::temp_dir().join(format!("pier-pins-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let pin = |t: &str| Pin { file: "C:/s/a.jsonl".into(), folder: "C:/w".into(), title: t.into() };
+        let mut p = Projects::load(file.clone());
+        p.pin(pin("Notes"), true);
+        p.pin(pin("Release notes"), true);
+        let p2 = Projects::load(file.clone());
+        assert_eq!(p2.pinned(), [pin("Release notes")], "once, with its last title");
+        let mut p = p2;
+        p.pin(pin("x"), false);
+        assert!(!Projects::load(file.clone()).is_pinned(Path::new("C:/s/a.jsonl")));
+        let _ = std::fs::remove_file(&file);
+    }
+}

@@ -40,6 +40,32 @@ fn pi_command() -> process::Command {
     cmd
 }
 
+/// Pi in a console window of its own, for what only its terminal does (signing in with /login).
+pub fn open_console() -> std::io::Result<()> {
+    let mut cmd = pi_command();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    cmd.current_dir(super::sessions::home()).spawn().map(drop)
+}
+
+/// `pi --list-models`: Pi's table of the models it has credentials for, with no window.
+pub fn list_models() -> std::io::Result<String> {
+    let mut cmd = pi_command();
+    cmd.arg("--list-models").stdin(process::Stdio::null()).stderr(process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.current_dir(super::sessions::home()).output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub(crate) const APPROVALS_EXTENSION: &str = include_str!("../../extension/pier-approvals.ts");
 
 /// FNV-1a: a stable content fingerprint (not for security, only to name the file after its content).

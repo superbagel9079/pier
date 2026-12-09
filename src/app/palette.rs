@@ -179,7 +179,7 @@ impl PierApp {
                 }
             });
             style::hairline(ui);
-            egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
+            super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]), [false, true], |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                     if list.is_empty() {
                         ui.add_space(10.0);

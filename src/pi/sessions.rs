@@ -1,4 +1,5 @@
-//! Pi's saved sessions on disk (read-only): Pier lists them, Pi itself reopens them with `--session`.
+//! Pi's saved sessions on disk: Pier lists them, Pi itself reopens them with `--session`. Pier only ever moves one to
+//! the Recycle Bin, when the user deletes it.
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Titles already read, by file and modification time: finding one reads the whole file, so only changed files are reread.
-pub type TitleCache = HashMap<PathBuf, (SystemTime, String)>;
+pub type TitleCache = HashMap<PathBuf, (SystemTime, String, String)>;
 
 const TITLE_CHARS: usize = 60;
 
@@ -18,6 +19,8 @@ pub struct SavedSession {
     pub bytes: u64,
     /// First user message, or the file name when there is none yet.
     pub title: String,
+    /// The start of Pi's last answer, on one line; empty when it has none.
+    pub last: String,
 }
 
 pub fn home() -> PathBuf {
@@ -32,6 +35,38 @@ pub fn dir_for(cwd: &Path) -> PathBuf {
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches(['/', '\\']);
     let name: String = s.trim_start_matches(['/', '\\']).chars().map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
     home().join(".pi/agent/sessions").join(format!("--{name}--"))
+}
+
+/// Moves a saved session to the Recycle Bin (deleted for good elsewhere): the one thing Pier writes in Pi's folder,
+/// on the user's confirmed Delete, and it can be put back from the bin.
+pub fn to_recycle_bin(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW,
+        };
+        // A list of paths, each ended by a nul, the list by another.
+        let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: std::ptr::null_mut(),
+            wFunc: FO_DELETE,
+            pFrom: from.as_ptr(),
+            pTo: std::ptr::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+            fAnyOperationsAborted: 0,
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: std::ptr::null(),
+        };
+        // SAFETY: `from` is a double-nul-terminated wide string that outlives the call; the struct is fully set.
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code != 0 || op.fAnyOperationsAborted != 0 {
+            return Err(std::io::Error::other(format!("Windows could not move it to the Recycle Bin (code {code})")));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    std::fs::remove_file(path)
 }
 
 /// Sessions saved for `cwd`, newest first, at most `max`.
@@ -60,15 +95,15 @@ fn list_dir(folder: &Path, max: usize, cache: &mut TitleCache) -> Vec<SavedSessi
     files
         .into_iter()
         .map(|(path, modified, bytes)| {
-            let title = match cache.get(&path) {
-                Some((at, title)) if *at == modified => title.clone(),
+            let (title, last) = match cache.get(&path) {
+                Some((at, title, last)) if *at == modified => (title.clone(), last.clone()),
                 _ => {
-                    let title = title_of(&path);
-                    cache.insert(path.clone(), (modified, title.clone()));
-                    title
+                    let (title, last) = title_of(&path);
+                    cache.insert(path.clone(), (modified, title.clone(), last.clone()));
+                    (title, last)
                 }
             };
-            SavedSession { title, path, modified, bytes }
+            SavedSession { title, last, path, modified, bytes }
         })
         .collect()
 }
@@ -89,13 +124,17 @@ fn shorten(text: &str) -> String {
     crate::text::shorten(first, TITLE_CHARS)
 }
 
-/// The session's name (its last `session_info` entry) if it has one, else its first user message.
-/// Only lines that can hold either are parsed: session files can be large.
-fn title_of(path: &Path) -> String {
+/// The session's name (its last `session_info` entry) if it has one, else its first user message; and the start of
+/// Pi's last answer. Only lines that can hold these are parsed (the last answer once, at the end): files can be large.
+fn title_of(path: &Path) -> (String, String) {
     let fallback = || path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let Ok(file) = std::fs::File::open(path) else { return fallback() };
-    let (mut name, mut first_prompt) = (None, None);
+    let Ok(file) = std::fs::File::open(path) else { return (fallback(), String::new()) };
+    let (mut name, mut first_prompt, mut last_answer) = (None, None, None);
     for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.contains(r#""role":"assistant""#) && line.contains(r#""type":"text""#) {
+            last_answer = Some(line);
+            continue;
+        }
         let maybe_name = line.contains(r#""type":"session_info""#);
         let maybe_prompt = first_prompt.is_none() && line.contains(r#""role":"user""#);
         if !maybe_name && !maybe_prompt {
@@ -107,11 +146,19 @@ fn title_of(path: &Path) -> String {
         } else if let Some(m) = l.message
             && m.role == super::protocol::Role::User
         {
-            first_prompt = Some(shorten(&m.content.text()));
+            first_prompt = Some(shorten(&crate::attach::titled(&m.content.text())));
         }
     }
-    name.map(|n| shorten(&n)).or(first_prompt).unwrap_or_else(fallback)
+    let last = last_answer
+        .and_then(|l| serde_json::from_str::<Line>(&l).ok()?.message)
+        .map(|m| m.content.text().split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|t| crate::text::shorten(&t, LAST_CHARS))
+        .unwrap_or_default();
+    (name.map(|n| shorten(&n)).or(first_prompt).unwrap_or_else(fallback), last)
 }
+
+/// Characters kept of the last answer: more than a row shows, it fades out.
+const LAST_CHARS: usize = 120;
 
 /// Characters shown on each side of a match.
 const SNIPPET_SIDE: usize = 40;
@@ -165,7 +212,7 @@ mod tests {
         assert_eq!(list_dir(&dir, 5, &mut cache)[0].title, "first");
 
         let at = std::fs::metadata(&file).unwrap().modified().unwrap();
-        cache.insert(file.clone(), (at, "from cache".into()));
+        cache.insert(file.clone(), (at, "from cache".into(), String::new()));
         assert_eq!(list_dir(&dir, 5, &mut cache)[0].title, "from cache", "unchanged file: not read again");
 
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -221,10 +268,14 @@ mod tests {
                 "\n",
                 r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"\nfix the build\nplease"}]}}"#,
                 "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Looking."}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Fixed:\n  the import was missing."}]}}"#,
+                "\n",
             ),
         )
         .unwrap();
-        assert_eq!(title_of(&path), "fix the build");
+        assert_eq!(title_of(&path), ("fix the build".to_owned(), "Fixed: the import was missing.".to_owned()), "and the last answer");
         let named = concat!(
             r#"{"type":"message","message":{"role":"user","content":"ls"}}"#,
             "\n",
@@ -236,9 +287,9 @@ mod tests {
             "\n",
         );
         std::fs::write(&path, named).unwrap();
-        assert_eq!(title_of(&path), "Parser rewrite", "the last name wins over the first prompt");
+        assert_eq!(title_of(&path).0, "Parser rewrite", "the last name wins over the first prompt");
         std::fs::write(&path, r#"{"type":"session","version":3}"#).unwrap();
-        assert_eq!(title_of(&path), path.file_stem().unwrap().to_string_lossy());
+        assert_eq!(title_of(&path), (path.file_stem().unwrap().to_string_lossy().into_owned(), String::new()));
 
         std::fs::remove_file(&path).unwrap();
     }

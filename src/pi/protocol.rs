@@ -216,16 +216,11 @@ impl Content {
         }
     }
 
-    /// The text, with ` (+N images)` when images came with it.
-    pub fn text_and_images(&self) -> String {
-        let images = match self {
-            Content::Text(_) => 0,
-            Content::Parts(parts) => parts.iter().filter(|p| p.kind == "image").count(),
-        };
-        match images {
-            0 => self.text(),
-            1 => format!("{} (+1 image)", self.text()),
-            n => format!("{} (+{n} images)", self.text()),
+    /// The images that came with it, base64.
+    pub fn images(&self) -> Vec<std::sync::Arc<str>> {
+        match self {
+            Content::Text(_) => vec![],
+            Content::Parts(parts) => parts.iter().filter(|p| p.kind == "image").filter_map(|p| p.data.as_deref().map(Into::into)).collect(),
         }
     }
 }
@@ -236,6 +231,9 @@ pub struct Part {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    /// For an image part: its bytes, base64.
+    #[serde(default)]
+    pub data: Option<String>,
 }
 
 /// A queued steer or follow-up: Pi sends either the text or a message object.
@@ -578,12 +576,12 @@ mod tests {
         );
         assert_eq!(ev(r#"{"type":"extension_ui_request","id":"u3","method":"setWidget"}"#), Event::ExtensionUiRequest(UiRequest::Other));
         let Event::MessageStart { message } = ev(
-            r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"a"},{"type":"image"},{"type":"text","text":"b"}]}}"#,
+            r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"a"},{"type":"image","data":"AAA=","mimeType":"image/png"},{"type":"text","text":"b"}]}}"#,
         ) else {
             panic!()
         };
         assert_eq!(message.content.text(), "ab");
-        assert_eq!(message.content.text_and_images(), "ab (+1 image)");
+        assert_eq!(message.content.images().len(), 1);
         assert_eq!(
             ev(r#"{"type":"message_update","assistantMessageEvent":{"type":"start"}}"#),
             Event::MessageUpdate { assistant_message_event: StreamEvent::Other }

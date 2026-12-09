@@ -142,10 +142,122 @@ fn trimmed(mut spans: Vec<Span>) -> Vec<Span> {
     spans
 }
 
-/// Text with its styles, laid out to wrap at the available width.
-fn job(ui: &egui::Ui, spans: &[Span], size: f32, base: Color32) -> LayoutJob {
+/// Whether `c` is an emoji or a pictograph (✓ ✗ ⚠ ✨ 👍 📄 …), or what joins and tints them: Pier writes none of
+/// them, the answer reads the same without. Arrows (→ ➜), stars and box drawing stay.
+fn decorative(c: char) -> bool {
+    matches!(u32::from(c),
+        0x1F000..=0x1FAFF          // emoji, pictographs, flags, skin tones
+        | 0x2600..=0x26FF          // weather, ⚠, ⚡, ☑, …
+        | 0x2705 | 0x2713..=0x2718 // ✅ ✓ ✔ ✕ ✖ ✗ ✘
+        | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2757 | 0x2764 | 0x2795..=0x2797
+        | 0x270A..=0x270F | 0x2B50 | 0x2B55 | 0x231A | 0x231B | 0x23E9..=0x23F3 | 0x23F8..=0x23FA
+        | 0x2139 | 0x203C | 0x2049
+        | 0xFE0E | 0xFE0F | 0x200D | 0x20E3 | 0xE0020..=0xE007F)
+}
+
+/// `text` without its emoji and check marks, the spaces they leave behind folded into one.
+fn undecorated(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut dropped = false;
+    for c in text.chars() {
+        if decorative(c) {
+            dropped = true;
+            continue;
+        }
+        // A space after a dropped symbol, after another space: once is enough.
+        if c == ' ' && dropped && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        dropped = false;
+        out.push(c);
+    }
+    out
+}
+
+fn root_id() -> egui::Id {
+    egui::Id::NULL.with("markdown_files_root")
+}
+
+/// The project folder the answers being drawn speak of (`None` after them): their file names open the file.
+pub fn set_root(ctx: &egui::Context, folder: Option<std::path::PathBuf>) {
+    ctx.data_mut(|d| d.insert_temp(root_id(), folder));
+}
+
+/// How long a file name is taken as found (or not) before the disk is asked again (seconds).
+const RECHECK: f64 = 2.0;
+
+/// The project's file `code` names (`src/main.rs`, `lorem.md`, `notes.txt:12`), if it is one there.
+pub(super) fn file_named(ui: &egui::Ui, code: &str) -> Option<std::path::PathBuf> {
+    let root: std::path::PathBuf = ui.data(|d| d.get_temp::<Option<std::path::PathBuf>>(root_id())).flatten()?;
+    let name = code.trim().trim_matches(['`', '"', '\'']);
+    // A line or column after the name: `main.rs:12`, `main.rs:12:4`.
+    let name = name.split_once(':').filter(|(_, at)| at.split(':').all(|n| n.chars().all(|c| c.is_ascii_digit()))).map_or(name, |(n, _)| n);
+    if name.is_empty() || name.len() > 260 || name.contains(char::is_whitespace) || name.contains(['*', '?', '<', '>', '|']) {
+        return None;
+    }
+    let now = ui.input(|i| i.time);
+    let key = egui::Id::NULL.with(("markdown_file", &root, name));
+    if let Some((at, found)) = ui.data(|d| d.get_temp::<(f64, Option<std::path::PathBuf>)>(key))
+        && now - at < RECHECK
+    {
+        return found;
+    }
+    let path = root.join(name);
+    let found = (path.is_file() && super::files_view::inside(&root, &path)).then_some(path);
+    ui.data_mut(|d| d.insert_temp(key, (now, found.clone())));
+    found
+}
+
+/// A label, wrapped even in a row (a list item, a quote): a narrow column (side by side) must not be widened by a
+/// long line. Its file names (`files`: their characters in the text) open the file on a click.
+fn label(ui: &mut egui::Ui, (job, files): (LayoutJob, Vec<(std::ops::Range<usize>, std::path::PathBuf)>)) {
+    if files.is_empty() {
+        ui.add(egui::Label::new(job).wrap());
+        return;
+    }
+    let galley = ui.painter().layout_job(job.clone());
+    let r = ui.add(egui::Label::new(job).wrap());
+    let Some(pointer) = ui.ctx().pointer_hover_pos().filter(|_| r.hovered()) else { return };
+    let at = galley.cursor_from_pos(pointer - r.rect.min).index.0;
+    let Some((range, path)) = files.iter().find(|(range, _)| range.contains(&at)) else { return };
+    // Underlined under the pointer, as a link; a click opens it in Pier.
+    let t = super::style::theme(ui);
+    let (from, to) =
+        (galley.pos_from_cursor(egui::text::CCursor::new(range.start)), galley.pos_from_cursor(egui::text::CCursor::new(range.end)));
+    if (from.top() - to.top()).abs() < 1.0 {
+        let y = r.rect.min.y + from.bottom() - 1.0;
+        ui.painter().hline(r.rect.min.x + from.left() + 2.0..=r.rect.min.x + to.left() - 2.0, y, egui::Stroke::new(1.0, t.link));
+    }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    r.clone().on_hover_text_at_pointer(format!("Open {name}"));
+    // The text is selectable, so a click is told apart by hand: pressed on this name, let go there, hardly moved
+    // (a selection dragged from elsewhere and let go over the name doesn't open it).
+    let pressed_id = r.id.with(("file pressed", path));
+    let (pressed, released, at) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
+    if pressed {
+        ui.data_mut(|d| d.insert_temp(pressed_id, at));
+    }
+    let from = if released { ui.data_mut(|d| d.remove_temp::<Option<egui::Pos2>>(pressed_id)).flatten() } else { None };
+    let still = from.zip(at).is_some_and(|(a, b)| a.distance(b) < 3.0);
+    if r.clicked() || still {
+        super::files_view::request(ui.ctx(), path.clone(), None);
+    }
+}
+
+/// Text with its styles, laid out to wrap at the available width; the file names in it (character ranges) and the
+/// files they name.
+fn job(
+    ui: &egui::Ui,
+    spans: &[Span],
+    size: f32,
+    base: Color32,
+    strip: bool,
+) -> (LayoutJob, Vec<(std::ops::Range<usize>, std::path::PathBuf)>) {
     let v = ui.visuals();
     let mut job = LayoutJob::default();
+    let mut files = Vec::new();
+    let mut chars = 0;
     for s in spans {
         let font = if s.code {
             // pier-interface's file names and code words: the text's own font, a size smaller.
@@ -165,50 +277,129 @@ fn job(ui: &egui::Ui, spans: &[Span], size: f32, base: Color32) -> LayoutJob {
         // Inline code as pier-interface shows it: the link colour on its own faint tint.
         let background = if s.code { v.hyperlink_color.gamma_multiply(0.10) } else { Color32::TRANSPARENT };
         // Spaces inside the tint, so it does not touch the letters.
-        let text = if s.code { format!("\u{2009}{}\u{2009}", s.text) } else { s.text.clone() };
+        let text = if s.code {
+            format!("\u{2009}{}\u{2009}", s.text)
+        } else if strip {
+            undecorated(&s.text)
+        } else {
+            s.text.clone()
+        };
+        let n = text.chars().count();
+        if s.code
+            && let Some(path) = file_named(ui, &s.text)
+        {
+            files.push((chars..chars + n, path));
+        }
+        chars += n;
         job.append(&text, 0.0, TextFormat { font_id: font, color, italics: s.em, background, ..Default::default() });
     }
     job.wrap.max_width = ui.available_width();
-    job
+    super::search::mark(ui, &mut job);
+    (job, files)
 }
-
 pub fn show(ui: &mut egui::Ui, text: &str) {
     let body = ui.text_style_height(&egui::TextStyle::Body);
-    let size = egui::TextStyle::Body.resolve(ui.style()).size;
-    let color = ui.visuals().text_color();
-    for (i, block) in blocks(text).iter().enumerate() {
+    for (i, block) in blocks(text).iter().filter(|b| !bare(b)).enumerate() {
         if i > 0 {
             ui.add_space(body * 0.35);
         }
-        match block {
-            Block::Heading(level, spans) => {
-                let scale = [1.35, 1.2, 1.08, 1.0][usize::from(*level).clamp(1, 4) - 1];
-                let spans: Vec<Span> = spans.iter().map(|s| Span { strong: true, ..s.clone() }).collect();
-                let job = job(ui, &spans, size * scale, ui.visuals().strong_text_color());
-                ui.label(job);
+        draw(ui, block, true);
+    }
+}
+
+/// A whole document (a file's preview): parsed once per change, each block's height kept once drawn, and only the
+/// blocks in view drawn, so a long file scrolls as lightly as a short one.
+#[derive(Default)]
+pub struct Doc {
+    /// The text's version these blocks are of, and the width their heights are at.
+    version: Option<u64>,
+    width: f32,
+    blocks: Vec<Block>,
+    heights: Vec<Option<f32>>,
+}
+
+/// Draws `text` (at `version`: a new one is parsed again) with what `doc` kept from the frames before.
+pub fn show_doc(ui: &mut egui::Ui, doc: &mut Doc, text: &str, version: u64) {
+    if doc.version != Some(version) {
+        doc.blocks = blocks(text);
+        doc.heights = vec![None; doc.blocks.len()];
+        doc.version = Some(version);
+    }
+    let width = ui.available_width();
+    if (doc.width - width).abs() > 0.5 {
+        doc.heights.iter_mut().for_each(|h| *h = None); // wrapping changed
+        doc.width = width;
+    }
+    let body = ui.text_style_height(&egui::TextStyle::Body);
+    let chars_per_line = ((width / (body * 0.5)) as usize).max(20);
+    let view = ui.clip_rect();
+    for (i, block) in doc.blocks.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(body * 0.35);
+        }
+        let top = ui.cursor().top();
+        match doc.heights[i] {
+            // Out of view: its place kept, nothing drawn.
+            Some(h) if top + h < view.top() || top > view.bottom() => ui.add_space(h),
+            // Below the view and never drawn: a guess at its height until it is.
+            None if top > view.bottom() => ui.add_space(estimate(block, body, chars_per_line)),
+            _ => {
+                draw(ui, block, false);
+                doc.heights[i] = Some(ui.cursor().top() - top);
             }
-            Block::Paragraph(spans) => {
-                ui.label(job(ui, spans, size, color));
-            }
-            Block::Quote(spans) => {
-                ui.horizontal_top(|ui| {
-                    ui.add_space(12.0);
-                    let job = job(ui, spans, size, ui.visuals().weak_text_color());
-                    ui.label(job);
-                });
-            }
-            Block::Item(depth, marker, spans) => {
-                ui.horizontal_top(|ui| {
-                    ui.add_space(14.0 * *depth as f32 - 6.0);
-                    ui.label(RichText::new(marker).color(ui.visuals().weak_text_color()));
-                    let job = job(ui, spans, size, color);
-                    ui.label(job);
-                });
-            }
-            Block::Code(language, code) => code_block(ui, language, code),
-            Block::Rule => {
-                ui.separator();
-            }
+        }
+    }
+}
+
+/// About how tall `block` is, before it is drawn.
+fn estimate(block: &Block, row: f32, chars_per_line: usize) -> f32 {
+    let lines = |spans: &[Span]| spans.iter().map(|s| s.text.len()).sum::<usize>().div_ceil(chars_per_line).max(1);
+    match block {
+        Block::Code(_, code) => code.lines().count().max(1) as f32 * row + 40.0,
+        Block::Heading(_, spans) => lines(spans) as f32 * row * 1.35,
+        Block::Paragraph(spans) | Block::Quote(spans) | Block::Item(_, _, spans) => lines(spans) as f32 * row,
+        Block::Rule => row * 0.5,
+    }
+}
+
+/// A paragraph of emoji only (a lone 😄): nothing left once they are dropped.
+fn bare(block: &Block) -> bool {
+    matches!(block, Block::Paragraph(spans) if spans.iter().all(|s| !s.code && undecorated(&s.text).trim().is_empty()))
+}
+
+/// strip: Pi's answers, drawn without emoji; a file's preview keeps its text as written.
+fn draw(ui: &mut egui::Ui, block: &Block, strip: bool) {
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let color = ui.visuals().text_color();
+    match block {
+        Block::Heading(level, spans) => {
+            let scale = [1.35, 1.2, 1.08, 1.0][usize::from(*level).clamp(1, 4) - 1];
+            let spans: Vec<Span> = spans.iter().map(|s| Span { strong: true, ..s.clone() }).collect();
+            let job = job(ui, &spans, size * scale, ui.visuals().strong_text_color(), strip);
+            label(ui, job);
+        }
+        Block::Paragraph(spans) => {
+            let job = job(ui, spans, size, color, strip);
+            label(ui, job);
+        }
+        Block::Quote(spans) => {
+            ui.horizontal_top(|ui| {
+                ui.add_space(12.0);
+                let job = job(ui, spans, size, ui.visuals().weak_text_color(), strip);
+                label(ui, job);
+            });
+        }
+        Block::Item(depth, marker, spans) => {
+            ui.horizontal_top(|ui| {
+                ui.add_space(14.0 * *depth as f32 - 6.0);
+                ui.label(RichText::new(marker).color(ui.visuals().weak_text_color()));
+                let job = job(ui, spans, size, color, strip);
+                label(ui, job);
+            });
+        }
+        Block::Code(language, code) => code_block(ui, language, code),
+        Block::Rule => {
+            ui.separator();
         }
     }
 }
@@ -255,6 +446,7 @@ fn code_block(ui: &mut egui::Ui, language: &str, code: &str) {
             let theme = CodeTheme::from_style(ui.style());
             let mut job = highlight(ui.ctx(), ui.style(), &theme, code, language);
             job.wrap.max_width = ui.available_width();
+            super::search::mark(ui, &mut job);
             ui.add(egui::Label::new(job).selectable(true));
         });
     });
@@ -266,6 +458,17 @@ mod tests {
 
     fn plain(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn emoji_and_check_marks_are_dropped() {
+        assert_eq!(undecorated("Done! \u{2713} newfile.txt was deleted."), "Done! newfile.txt was deleted.");
+        assert_eq!(
+            undecorated("Voil\u{e0}! \u{1F4C4} J'ai cr\u{e9}\u{e9} le fichier \u{1F44D}\u{FE0F}"),
+            "Voil\u{e0}! J'ai cr\u{e9}\u{e9} le fichier "
+        );
+        assert_eq!(undecorated("a \u{2192} b, x \u{279C} y"), "a \u{2192} b, x \u{279C} y");
+        assert!(bare(&Block::Paragraph(vec![Span { text: "\u{1F604}".into(), ..Default::default() }])));
     }
 
     #[test]

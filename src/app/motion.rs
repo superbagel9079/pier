@@ -128,6 +128,12 @@ pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32, secs: f32) -> f32 {
     value
 }
 
+/// What lights under the pointer: comes in quickly (120 ms), leaves slower (220 ms), from wherever it was, so
+/// sweeping across a list leaves a soft trail instead of blinking.
+pub fn hover(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
+    glide(ctx, id, if on { 1.0 } else { 0.0 }, if on { 0.12 } else { 0.22 })
+}
+
 /// How far an entrance that began at `since` has come after `delay` and over `secs`: 0 to 1, eased.
 pub fn entrance(ctx: &egui::Context, since: f64, delay: f32, secs: f32) -> f32 {
     let secs = length(secs);

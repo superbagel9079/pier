@@ -1,0 +1,493 @@
+//! Two pages of the settings. Projects lists the projects. A project's own page sets how Pier shows it (name, icon,
+//! colour), what Pi is told there (its instruction files), and takes it out of Pier. Everywhere holds what Pi is
+//! told in every project. Pier only writes Pi's own files, so Pi reads the same without Pier.
+
+use super::style::Tip;
+use super::{icons, style};
+use eframe::egui::{self, RichText};
+use pier::projects::{Look, Projects};
+use pier::recent::same;
+use pier::workspace::Workspace;
+use std::path::{Path, PathBuf};
+
+/// Something the page asks of the window.
+pub(super) enum Action {
+    /// Take this project out of Pier (none of its conversations is open).
+    Remove(PathBuf),
+}
+
+fn open_id() -> egui::Id {
+    egui::Id::NULL.with("projects_page_open")
+}
+
+/// Opens the settings at `folder`'s own page (the sidebar's right-click).
+pub(super) fn edit(ctx: &egui::Context, folder: &Path) {
+    super::settings_page::open_at(ctx, "projects");
+    ctx.data_mut(|d| d.insert_temp(open_id(), Some(folder.to_path_buf())));
+}
+
+/// The projects as the sidebar lists them: those with a conversation open, then the recent ones, in the user's order.
+fn listed(ws: &Workspace, projects: &mut Projects) -> Vec<PathBuf> {
+    let mut present: Vec<PathBuf> = Vec::new();
+    for folder in ws.tabs.iter().map(|t| &t.folder).chain(&ws.recent) {
+        if !present.iter().any(|p| same(p, folder)) && !pier::recent::is_no_folder(folder) {
+            present.push(folder.clone());
+        }
+    }
+    projects.arrange(&present)
+}
+
+/// The Projects page: the list, or the project picked in it.
+pub(super) fn projects(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects) -> Option<Action> {
+    let open: Option<PathBuf> = ui.data(|d| d.get_temp::<Option<PathBuf>>(open_id())).flatten();
+    let folders = listed(ws, projects);
+    match open.and_then(|f| folders.iter().find(|p| same(p, &f)).cloned()) {
+        Some(folder) => project(ui, ws, projects, &folder),
+        None => {
+            list(ui, ws, &folders);
+            None
+        }
+    }
+}
+
+fn list(ui: &mut egui::Ui, ws: &Workspace, folders: &[PathBuf]) {
+    let t = style::theme(ui);
+    if folders.is_empty() {
+        style::notice(ui, t.link, "No project yet: open a folder from a new conversation and it shows here.", |_| ());
+        return;
+    }
+    let mut pick = None;
+    style::card(ui).inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for folder in folders {
+            let name = super::folder_name(folder);
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::click());
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let lit = style::hover_fade(ui, &r, r.hovered());
+            if lit > 0.0 {
+                ui.painter().rect_filled(rect, style::radius(ui), t.wash(0.05 * lit));
+            }
+            let mark = egui::Rect::from_center_size(egui::pos2(rect.left() + 22.0, rect.center().y), egui::vec2(22.0, 22.0));
+            style::paint_folder_mark(ui.painter(), mark, folder, style::radius(ui).min(5));
+            let left = mark.right() + 12.0;
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let small = egui::TextStyle::Small.resolve(ui.style());
+            ui.painter().text(egui::pos2(left, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, &name, font, t.fg);
+            let open = ws.tabs.iter().filter(|tab| same(&tab.folder, folder)).count();
+            let mut detail = folder.display().to_string();
+            if open > 0 {
+                detail.push_str(&format!(" · {open} open"));
+            }
+            let missing = !folder.is_dir();
+            if missing {
+                detail.push_str(" · folder missing");
+            }
+            ui.painter().text(egui::pos2(left, rect.center().y + 10.0), egui::Align2::LEFT_CENTER, detail, small.clone(), t.dim);
+            // What Pi is told there beyond its defaults, at the right.
+            let own = files(folder).iter().filter(|f| f.path.is_file()).map(|f| f.short).collect::<Vec<_>>().join(", ");
+            let chevron = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(16.0, 16.0));
+            style::paint_icon(ui, icons::CHEVRON_RIGHT, chevron, 14.0, t.dim);
+            if !own.is_empty() {
+                let g = ui.painter().layout_no_wrap(own, small, t.dim);
+                let at = egui::pos2(chevron.left() - 8.0 - g.size().x, rect.center().y - g.size().y / 2.0);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(at, g.size()).expand2(egui::vec2(8.0, 3.0)),
+                    style::radius(ui),
+                    t.wash(0.06),
+                );
+                ui.painter().galley(at, g, t.dim);
+            }
+            if r.clicked() {
+                pick = Some(folder.clone());
+            }
+        }
+    });
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Drag projects in the sidebar to reorder them. Open a folder from a new conversation to add one.").small().weak(),
+    );
+    if let Some(folder) = pick {
+        ui.data_mut(|d| d.insert_temp(open_id(), Some(folder)));
+    }
+}
+
+/// A project's own page.
+fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &Path) -> Option<Action> {
+    let t = style::theme(ui);
+    let mut look = pier::projects::look_of(folder).unwrap_or_else(|| Look { folder: folder.to_path_buf(), ..Look::default() });
+    let before = look.clone();
+    let own_name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let shown = look.name.clone().unwrap_or_else(|| own_name.clone());
+
+    // Back, the mark as it is now, the name, and the folder at the right.
+    ui.horizontal(|ui| {
+        if style::icon_button(ui, icons::ARROW_LEFT, "All projects", false).clicked() {
+            ui.data_mut(|d| d.insert_temp::<Option<PathBuf>>(open_id(), None));
+        }
+        let (mark, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+        style::paint_project_mark_as(ui.painter(), mark, &shown, style::radius(ui).min(6), look.color, look.icon.as_deref());
+        ui.label(RichText::new(&shown).heading());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if style::icon_button(ui, icons::FOLDER_OPEN, &format!("Open {} in Explorer", folder.display()), false).clicked() {
+                let _ = super::open_in_editor(folder);
+            }
+        });
+    });
+    ui.label(RichText::new(folder.display().to_string()).weak());
+    ui.add_space(16.0);
+
+    section(ui, "Look");
+    style::card(ui).inner_margin(egui::Margin::symmetric(16, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        line(ui, "Name", "Shown in Pier; the folder keeps its own.", |ui| {
+            // What is typed is kept as typed while the field has focus (a space at the end, the folder's own name
+            // on its way to another); the name itself is set from it, trimmed.
+            let buffer_id = egui::Id::NULL.with(("project name field", folder));
+            let mut name = ui.data(|d| d.get_temp::<String>(buffer_id)).unwrap_or_else(|| look.name.clone().unwrap_or_default());
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .hint_text(&own_name)
+                    .desired_width(200.0)
+                    .background_color(t.wash(0.06))
+                    .margin(egui::vec2(8.0, 6.0)),
+            );
+            if field.changed() {
+                let trimmed = name.trim();
+                look.name = (!trimmed.is_empty() && trimmed != own_name).then(|| trimmed.to_owned());
+            }
+            if field.has_focus() {
+                ui.data_mut(|d| d.insert_temp(buffer_id, name));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(buffer_id));
+            }
+        });
+        divider(ui);
+        line(ui, "Icon", "Its first letter, or an icon for what it is.", |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // Laid out right to left: the icons in reverse, so they read in order, the letter first.
+            for (key, icon, what) in style::PROJECT_ICONS.iter().rev() {
+                let on = look.icon.as_deref() == Some(*key);
+                if style::icon_button(ui, *icon, what, on).clicked() {
+                    look.icon = Some((*key).to_owned());
+                }
+            }
+            let letter = shown.chars().next().unwrap_or('?').to_uppercase().to_string();
+            let on = look.icon.is_none();
+            if ui
+                .add(egui::Button::selectable(on, RichText::new(letter).strong()).min_size(egui::vec2(28.0, 28.0)))
+                .tip("Its first letter")
+                .clicked()
+            {
+                look.icon = None;
+            }
+        });
+        divider(ui);
+        line(ui, "Colour", "Its mark's colour; Auto picks one from its name.", |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for c in style::PROJECT_COLORS.iter().rev() {
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                let on = look.color == Some(*c);
+                ui.painter().circle_filled(rect.center(), 9.0, style::project_tone(*c, &t));
+                if on {
+                    ui.painter().circle_stroke(rect.center(), 11.0, egui::Stroke::new(1.5, t.fg));
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    look.color = Some(*c);
+                }
+            }
+            if ui.add(egui::Button::selectable(look.color.is_none(), "Auto")).clicked() {
+                look.color = None;
+            }
+        });
+    });
+    if look != before {
+        projects.set_look(look);
+    }
+
+    ui.add_space(20.0);
+    section(ui, "How Pi works here");
+    instructions(ui, &files(folder), "this project", Some(folder));
+
+    ui.add_space(20.0);
+    let open = ws.tabs.iter().filter(|tab| same(&tab.folder, folder)).count();
+    // Armed only while the page stays in sight: leaving it (Back, another page, the settings closed) disarms it.
+    let confirm_id = egui::Id::NULL.with(("remove project", folder));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let confirming = ui.data(|d| d.get_temp::<u64>(confirm_id)).is_some_and(|at| at + 1 >= frame);
+    if confirming {
+        ui.data_mut(|d| d.insert_temp(confirm_id, frame));
+    }
+    let mut action = None;
+    style::card(ui).inner_margin(egui::Margin::symmetric(16, 4)).stroke(egui::Stroke::new(1.0, t.tint(t.red, 0.35))).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let help = if open > 0 {
+            "Close its conversations first."
+        } else {
+            "Out of the sidebar and of Pier's lists. Its files, instructions and Pi's conversations stay; opening the folder again brings it back as it was."
+        };
+        line(ui, "Remove from Pier", help, |ui| {
+            if open > 0 {
+                ui.add_enabled(false, egui::Button::new("Remove")).tip(format!("{open} conversation(s) open in it"));
+            } else if confirming {
+                let red = egui::Button::new(RichText::new("Remove").color(egui::Color32::WHITE)).fill(t.red);
+                if ui.add(red).clicked() {
+                    action = Some(Action::Remove(folder.to_path_buf()));
+                    ui.data_mut(|d| {
+                        d.remove::<u64>(confirm_id);
+                        d.insert_temp::<Option<PathBuf>>(open_id(), None);
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    ui.data_mut(|d| d.remove::<u64>(confirm_id));
+                }
+            } else if ui.add(egui::Button::new(RichText::new("Remove").color(t.red))).clicked() {
+                ui.data_mut(|d| d.insert_temp(confirm_id, frame));
+            }
+        });
+    });
+    action
+}
+
+/// The Everywhere page: what Pi is told in every project.
+pub(super) fn everywhere(ui: &mut egui::Ui) {
+    let dir = pier::pi::config::agent_dir();
+    section(ui, "How Pi works everywhere");
+    instructions(ui, &files_in(&dir, &dir, true), "every project", None);
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new(
+            "Instructions add up: Pi reads these, then the ones of each folder up to the project. A project's own \"Add to \
+             the prompt\" or \"Replace the prompt\" file is used instead of the one here, not with it.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// One of Pi's instruction files.
+struct File {
+    path: PathBuf,
+    /// Its name, for the list.
+    short: &'static str,
+    /// The segmented control's label.
+    label: &'static str,
+    help: &'static str,
+}
+
+fn files(folder: &Path) -> [File; 3] {
+    files_in(folder, &folder.join(".pi"), false)
+}
+
+/// The three files: instructions in `context`, the prompt's addition and replacement in `config`. `everywhere`: the
+/// agent folder's, read in every project.
+fn files_in(context: &Path, config: &Path, everywhere: bool) -> [File; 3] {
+    // The file Pi reads is the one edited: AGENTS.override.md over all, else AGENTS.md, else a CLAUDE.md where
+    // there is no AGENTS.md (not a second file beside it).
+    let (path, short) = if context.join("AGENTS.override.md").is_file() {
+        (context.join("AGENTS.override.md"), "AGENTS.override.md")
+    } else {
+        match context.join("CLAUDE.md") {
+            claude if claude.is_file() && !context.join("AGENTS.md").is_file() => (claude, "CLAUDE.md"),
+            _ => (context.join("AGENTS.md"), "AGENTS.md"),
+        }
+    };
+    [
+        File {
+            path,
+            short,
+            label: "Instructions",
+            help: if everywhere {
+                "Read at the start of every conversation in every project, before the project's own: how you work, what \
+                 to avoid."
+            } else {
+                "Read at the start of every conversation here, after the instructions from everywhere: conventions, \
+                 commands, what to avoid."
+            },
+        },
+        File {
+            path: config.join("APPEND_SYSTEM.md"),
+            short: "APPEND_SYSTEM.md",
+            label: "Add to the prompt",
+            help: "Added at the end of Pi's system prompt: rules it holds to more firmly than instructions.",
+        },
+        File {
+            path: config.join("SYSTEM.md"),
+            short: "SYSTEM.md",
+            label: "Replace the prompt",
+            help: "Replaces Pi's whole system prompt, its description of its tools included. For experts: Pi may work \
+                   worse without its own.",
+        },
+    ]
+}
+
+/// A file being edited: its text, and the text on disk to tell what changed.
+#[derive(Clone)]
+struct Draft {
+    text: String,
+    saved: String,
+    error: Option<String>,
+    /// The file is there but could not be read (not UTF-8, locked): nothing may be saved over it.
+    unreadable: bool,
+    /// When the disk was last read (seconds of the window's clock).
+    read_at: f64,
+}
+
+/// How often an untouched file is read again (Pi may write it too).
+const REREAD: f64 = 2.0;
+
+impl Draft {
+    fn read(path: &Path, now: f64) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(saved) => Self { text: saved.clone(), saved, error: None, unreadable: false, read_at: now },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self { text: String::new(), saved: String::new(), error: None, unreadable: false, read_at: now }
+            }
+            Err(e) => Self {
+                text: String::new(),
+                saved: String::new(),
+                error: Some(format!("{} can't be read here ({e}); it is left as it is.", path.display())),
+                unreadable: true,
+                read_at: now,
+            },
+        }
+    }
+}
+
+/// The three files of a place: which one (a segmented control), what it does, its text, and Save. Saving empty
+/// deletes the file, so Pi goes back to its own (an empty SYSTEM.md would leave it with no prompt at all).
+/// `project`: the folder, whose `.pi` files Pi only reads once the project is trusted.
+fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Option<&Path>) {
+    let t = style::theme(ui);
+    // Keyed by the place's own prompt file, which does not move (the instructions may: AGENTS.md, CLAUDE.md).
+    let which_id = egui::Id::NULL.with(("instructions file", &files[2].path));
+    let mut which: usize = ui.data(|d| d.get_temp(which_id)).unwrap_or(0);
+    style::card(ui).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let options: Vec<(usize, &str)> = files.iter().enumerate().map(|(i, f)| (i, f.label)).collect();
+        style::segmented(ui, &mut which, &options);
+        let file = &files[which];
+        ui.add_space(8.0);
+        ui.label(RichText::new(file.help).small().weak());
+        ui.add_space(8.0);
+        let id = egui::Id::NULL.with(("instructions draft", &file.path));
+        let now = ui.input(|i| i.time);
+        let kept = ui.data(|d| d.get_temp::<Draft>(id));
+        // Untouched, it follows the disk; being edited, it is left alone.
+        let mut draft = match kept {
+            Some(d) if d.text != d.saved || now - d.read_at < REREAD => d,
+            _ => Draft::read(&file.path, now),
+        };
+        let hint = match which {
+            0 => format!("## Conventions\n- How Pi should work in {place}…"),
+            1 => "- A rule Pi must always follow…".to_owned(),
+            _ => "You are…".to_owned(),
+        };
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        ui.add(
+            egui::TextEdit::multiline(&mut draft.text)
+                .id_salt(("instructions editor", &file.path))
+                .interactive(!draft.unreadable)
+                .font(font)
+                .desired_rows(10)
+                .desired_width(f32::INFINITY)
+                .hint_text(hint)
+                .background_color(t.wash(0.04)),
+        );
+        ui.add_space(8.0);
+        let changed = draft.text != draft.saved && !draft.unreadable;
+        let save_keys = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+        ui.horizontal(|ui| {
+            let exists = file.path.is_file();
+            let status = match (changed, exists) {
+                _ if draft.unreadable => "Can't be read",
+                (true, _) => "Not saved",
+                (false, true) => "Saved",
+                (false, false) => "No file: Pi uses its own",
+            };
+            let (spot, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            style::paint_icon(ui, icons::FILE, spot, 14.0, t.dim);
+            ui.label(RichText::new(file.path.display().to_string()).small().weak()).tip(status);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save = ui.add_enabled(changed, style::primary(ui, "Save")).tip("Ctrl+S").clicked() || (save_keys && changed);
+                if changed && ui.button("Revert").clicked() {
+                    draft.text = draft.saved.clone();
+                }
+                ui.label(RichText::new(status).small().color(if changed { t.accent } else { t.dim }));
+                if save {
+                    draft.error = write(&file.path, &draft.text).err();
+                    if draft.error.is_none() {
+                        draft.saved = draft.text.clone();
+                    }
+                }
+            });
+        });
+        if let Some(e) = &draft.error {
+            style::notice(ui, t.red, e, |_| ());
+        }
+        if which > 0 && project.is_some() && !draft.text.trim().is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Pi reads a project's .pi files once you trust the project: it asks the first time.").small().weak());
+        }
+        ui.data_mut(|d| d.insert_temp(id, draft));
+    });
+    ui.data_mut(|d| d.insert_temp(which_id, which));
+}
+
+/// Writes `text` to `path` (its folder made if needed), or deletes the file when `text` is blank.
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    let said = |e: std::io::Error| format!("{}: {e}", path.display());
+    if text.trim().is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(said(e)),
+            _ => Ok(()),
+        };
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(said)?;
+    }
+    pier::files::write_atomic(path, text.as_bytes()).map_err(said)
+}
+
+/// A section's heading over its card.
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).small().weak());
+    ui.add_space(6.0);
+}
+
+/// A row of a card: what it is on the left, its control on the right.
+fn line(ui: &mut egui::Ui, title: &str, help: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(56.0);
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 360.0).max(180.0));
+            ui.add_space(10.0);
+            ui.label(style::strong(title));
+            ui.add(egui::Label::new(RichText::new(help).small().weak()).wrap());
+            ui.add_space(10.0);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+}
+
+fn divider(ui: &mut egui::Ui) {
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range().expand(16.0), y, egui::Stroke::new(1.0, style::theme(ui).line));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_blank_deletes_the_file_and_text_makes_its_folder() {
+        let dir = std::env::temp_dir().join(format!("pier-instructions-{}", std::process::id()));
+        let file = dir.join(".pi").join("SYSTEM.md");
+        write(&file, "You are careful.").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "You are careful.");
+        write(&file, "  \n").unwrap();
+        assert!(!file.exists(), "blank: Pi goes back to its own prompt");
+        write(&file, "").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

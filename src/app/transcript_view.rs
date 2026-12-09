@@ -7,12 +7,15 @@ use super::{diff_view, icons, style};
 use eframe::egui::{self, RichText};
 use pier::session::transcript::{Entry, Kind, Run, is_step, runs, step_verb, tool_summary};
 use pier::workspace::Tab;
-use std::time::Instant;
 
 /// Width of the reading column, shared with the message card.
 pub const COLUMN: f32 = 860.0;
+/// The least room between the reading column and the conversation's sides.
+const SIDE: f32 = 24.0;
 /// Space above the conversation's first line.
 const TOP: f32 = 16.0;
+/// Space under the last line, above the composer.
+const BOTTOM: f32 = 28.0;
 
 /// Height of each entry as last drawn at `width`; entries not drawn yet are estimated.
 #[derive(Clone, Default)]
@@ -28,7 +31,11 @@ fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
         Kind::Thinking | Kind::Tool | Kind::ToolResult => row,
         // Shown under its message, not as a line of its own.
         Kind::Checkpoint => 0.0,
-        Kind::User => row * lines as f32 + 28.0,
+        Kind::User => {
+            let files = if pier::attach::leading_mentions(&e.text).0.is_empty() { 0.0 } else { 36.0 };
+            let pictures = if e.images.is_empty() { 0.0 } else { SENT_THUMB + 8.0 };
+            row * lines as f32 + 28.0 + files + pictures
+        }
         _ => row * lines as f32,
     }
 }
@@ -71,7 +78,9 @@ pub(super) fn confirm_id(tab_id: u64) -> egui::Id {
 }
 
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
-    egui::CentralPanel::default().frame(style::clear(egui::Margin::symmetric(24, 0))).show(ui, |ui| {
+    // No side margin: the scroll area spans the conversation, so its bar runs at the very right; the reading column
+    // keeps its own 24 points (SIDE) from the edges inside it.
+    egui::CentralPanel::default().frame(style::clear(egui::Margin::ZERO)).show(ui, |ui| {
         // The checkpoint whose Restore was clicked, waiting for the user to confirm.
         let confirm_id = confirm_id(tab.id);
         let checkpoints = tab.checkpoints_by_message();
@@ -82,6 +91,11 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             confirming: ui.data(|d| d.get_temp(confirm_id)),
             restore: None,
             edit: None,
+            answer_ends: Vec::new(),
+            tab_id: tab.id,
+            ends: std::collections::HashMap::new(),
+            review: None,
+            target: None,
         };
 
         let heights_id = ui.make_persistent_id(("transcript_heights", tab.id));
@@ -99,56 +113,103 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
 
         let live = tab.t.state().is_running();
         let runs = runs(entries);
+        // Ctrl+F: before anything is drawn, so the text drawn below tints what it looks for.
+        let (find, found) = super::search::bar(ui, tab.id, entries, ui.max_rect());
+        let target = (find.open && !found.is_empty()).then(|| found[find.current.min(found.len() - 1)]).filter(|t| *t < entries.len());
+        if let Some(t) = target.filter(|_| find.jump) {
+            // The match's run unfolded, and its step open when the words are inside it.
+            if let Some(run) = runs.iter().find(|r| t > r.user && t < r.end) {
+                ui.data_mut(|d| d.insert_temp(run_id(tab.id, run.user), true));
+            }
+            if matches!(entries[t].kind, Kind::Thinking | Kind::Tool) {
+                ui.data_mut(|d| d.insert_temp(step_id(tab.id, t), true));
+            }
+        }
+        act.target = target;
         let places = places(ui, tab.id, entries, &runs, live, fold);
+        // Copy under the last answer of each run, once Pi is done with it.
+        act.answer_ends = runs
+            .iter()
+            .enumerate()
+            .filter(|(r, _)| !(live && *r == runs.len() - 1))
+            .filter_map(|(_, run)| (run.user + 1..run.end).rev().find(|&i| entries[i].kind == Kind::Assistant))
+            .collect();
+        // What each finished run did, for the line under its last answer.
+        for run in &runs {
+            if let Some(&last) = act.answer_ends.iter().find(|&&i| i > run.user && i < run.end) {
+                let mut end = run_end(entries, run);
+                end.took = tab.t.run_time(run.user, run.end);
+                end.checkpoint = act.checkpoints.get(entries[run.user].text.trim()).map(|c| (*c).to_owned());
+                act.ends.insert(last, end);
+            }
+        }
         for (h, p) in heights.rows.iter_mut().zip(&places) {
             if *p == Place::Hidden {
                 *h = 0.0;
             }
         }
 
-        // Per tab: its own scroll position and unfolded sections.
-        egui::ScrollArea::vertical().id_salt(("transcript", tab.id)).stick_to_bottom(true).auto_shrink(false).show_viewport(
-            ui,
-            |ui, viewport| {
-                // A reading column in the middle, not a line across a wide window.
-                let pad = ((ui.available_width() - COLUMN) / 2.0).max(0.0);
-                ui.horizontal_top(|ui| {
-                    ui.add_space(pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width().min(COLUMN));
-                        // Room under the tabs before the first line.
-                        let mut y = TOP;
-                        let mut i = 0;
-                        while i < entries.len() && y + heights.rows[i] < viewport.min.y {
-                            y += heights.rows[i];
-                            i += 1;
-                        }
-                        ui.add_space(y);
-                        while i < entries.len() && y < viewport.max.y {
-                            if places[i] != Place::Hidden {
-                                let top = ui.cursor().top();
-                                ui.push_id((tab.id, i), |ui| {
-                                    if let Place::Summary { run, open } = places[i] {
-                                        summary_line(ui, tab.id, &runs[run], open);
-                                    }
-                                    if !matches!(places[i], Place::Summary { open: false, .. }) {
-                                        entry(ui, i, &entries[i], &mut act);
-                                    }
-                                });
-                                heights.rows[i] = ui.cursor().top() - top;
+        // Per tab: its own scroll position and unfolded sections. Faded at an edge with more beyond.
+        let mark = style::paint_mark(ui);
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("transcript", tab.id)).stick_to_bottom(true).auto_shrink(false);
+        // Toward a match not drawn yet, from the heights known; once drawn, it is brought to the middle exactly.
+        if let Some(t) = target.filter(|_| find.jump) {
+            let above: f32 = TOP + heights.rows[..t].iter().sum::<f32>();
+            scroll = scroll.vertical_scroll_offset((above - ui.available_height() / 3.0).max(0.0));
+        }
+        let area = scroll.show_viewport(ui, |ui, viewport| {
+            // A reading column in the middle, not a line across a wide window.
+            let pad = ((ui.available_width() - COLUMN) / 2.0).max(SIDE);
+            ui.horizontal_top(|ui| {
+                ui.add_space(pad);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - SIDE).min(COLUMN));
+                    // Room under the tabs before the first line.
+                    let mut y = TOP;
+                    let mut i = 0;
+                    while i < entries.len() && y + heights.rows[i] < viewport.min.y {
+                        y += heights.rows[i];
+                        i += 1;
+                    }
+                    ui.add_space(y);
+                    while i < entries.len() && y < viewport.max.y {
+                        if places[i] != Place::Hidden {
+                            let top = ui.cursor().top();
+                            ui.push_id((tab.id, i), |ui| {
+                                if let Place::Summary { run, open } = places[i] {
+                                    summary_line(ui, tab.id, &runs[run], open);
+                                }
+                                if !matches!(places[i], Place::Summary { open: false, .. }) {
+                                    entry(ui, i, &entries[i], &mut act);
+                                }
+                            });
+                            // The current match: a mark in the margin, and in sight once it is drawn.
+                            if act.target == Some(i) {
+                                let rect = egui::Rect::from_x_y_ranges(
+                                    ui.max_rect().left() - 14.0..=ui.max_rect().left() - 11.0,
+                                    top..=ui.cursor().top(),
+                                );
+                                ui.painter().rect_filled(rect, 2, style::theme(ui).yellow);
+                                if find.jump {
+                                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                    super::search::jumped(ui.ctx(), tab.id);
+                                }
                             }
-                            y += heights.rows[i];
-                            i += 1;
+                            heights.rows[i] = ui.cursor().top() - top;
                         }
-                        ui.add_space(heights.rows[i..].iter().sum());
-                        if live {
-                            working(ui, tab.t.run_started(), current_step(entries));
-                        }
-                        // The pending approval is pinned above the composer (approvals.rs), not drawn here.
-                    });
+                        y += heights.rows[i];
+                        i += 1;
+                    }
+                    ui.add_space(heights.rows[i..].iter().sum());
+                    // What the run is doing shows above the composer (composer.rs), always in sight.
+                    // The pending approval is pinned above the composer (approvals.rs), not drawn here.
+                    // Air between the last line and the composer, scrolled to the bottom.
+                    ui.add_space(BOTTOM);
                 });
-            },
-        );
+            });
+        });
+        style::fade_scrolled(ui, mark, &area, 24.0);
+        style::scroll_rail(ui, &area, [false, true]);
         ui.data_mut(|d| {
             d.insert_temp(heights_id, heights);
             match &act.confirming {
@@ -159,6 +220,15 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             }
         });
         let restore = act.restore;
+        // Review: the run's steps unfolded, and each of its changes open.
+        if let Some(end) = act.review.take() {
+            ui.data_mut(|d| {
+                d.insert_temp(run_id(tab.id, end.user), true);
+                for i in &end.diffs {
+                    d.insert_temp(diff_id(tab.id, *i), true);
+                }
+            });
+        }
         // The message text and which occurrence of it: what Pi's list is matched by.
         let edit = act.edit.map(|(i, with_files)| {
             let text = entries[i].text.trim().to_owned();
@@ -175,20 +245,9 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
     });
 }
 
-/// "Working · 0:42 · Reading src/main.rs" under a live run: the time it has taken, and the step under way if any;
-/// repaints once a second for the clock.
-fn working(ui: &mut egui::Ui, since: Option<Instant>, step: Option<String>) {
-    let secs = since.map_or(0, |t| t.elapsed().as_secs());
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        style::spinning(ui, 14.0, style::theme(ui).dim);
-        let mut text = format!("Working · {}:{:02}", secs / 60, secs % 60);
-        if let Some(step) = step {
-            text = format!("{text} · {step}");
-        }
-        ui.add(egui::Label::new(RichText::new(text).weak()).truncate());
-    });
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+/// How many steps (tool calls) the run under way has taken so far.
+pub(super) fn steps_so_far(entries: &[Entry]) -> usize {
+    entries.iter().rev().take_while(|e| e.kind != Kind::User).filter(|e| e.kind == Kind::Tool).count()
 }
 
 /// The step Pi is on: its last tool call still running ("Reading src/main.rs").
@@ -198,8 +257,12 @@ pub(super) fn current_step(entries: &[Entry]) -> Option<String> {
         return None;
     }
     let (name, target) = tool_summary(&e.text);
-    // Under way, so not step_verb's past.
-    let verb = match name {
+    Some(format!("{} {target}", verb_now(name)).trim().to_owned())
+}
+
+/// A tool step under way: step_verb's present ("Running", not "Ran").
+fn verb_now(tool: &str) -> &str {
+    match tool {
         "read" => "Reading",
         "write" => "Writing",
         "edit" => "Editing",
@@ -208,8 +271,7 @@ pub(super) fn current_step(entries: &[Entry]) -> Option<String> {
         "find" => "Looking for",
         "ls" => "Listing",
         other => other,
-    };
-    Some(format!("{verb} {target}").trim().to_owned())
+    }
 }
 
 /// Where a run's open or folded state is kept: the same wherever it is read from.
@@ -232,50 +294,280 @@ fn summary_line(ui: &mut egui::Ui, tab_id: u64, run: &Run, open: bool) {
     job.append(&quiet, 0.0, egui::TextFormat::simple(font.clone(), v.weak_text_color()));
     job.append(&loud, 0.0, egui::TextFormat::simple(font, v.error_fg_color));
     ui.add_space(6.0);
-    let clicked = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let chevron = if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
-            let icon = ui.add(style::image(chevron, 14.0).tint(style::theme(ui).dim).sense(egui::Sense::click()));
-            let text = ui.add(egui::Label::new(job).sense(egui::Sense::click()));
-            icon.clicked() || text.clicked()
-        })
-        .inner;
-    if clicked {
+    if fold_header(ui, egui::Id::NULL.with(("run_head", tab_id, run.user)), open, 14.0, job, false).clicked() {
         ui.data_mut(|d| d.insert_temp(run_id(tab_id, run.user), !open));
     }
 }
 
+/// The line that opens or folds a section: its chevron and text as one target, lit under the pointer as the
+/// column's rows are (a tint behind it, faded in), so it reads as something to click.
+fn fold_header(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    open: bool,
+    chevron_size: f32,
+    text: impl Into<egui::WidgetText>,
+    truncate: bool,
+) -> egui::Response {
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let t = style::theme(ui);
+    // Read from last frame, so the chevron brightens with the tint behind.
+    let lit = ui.ctx().read_response(id).map_or(0.0, |r| style::hover_fade(ui, &r, r.hovered()));
+    // The chevron turns down as the section opens (160 ms).
+    let turn = super::motion::toggle(ui.ctx(), id.with("turn"), open, 0.16, super::motion::ease_out);
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let chevron = style::image(icons::CHEVRON_RIGHT, chevron_size).tint(style::mix(t.dim, t.fg, 0.6 * lit));
+        ui.add(chevron.rotate(turn * std::f32::consts::FRAC_PI_2, egui::Vec2::splat(0.5)));
+        // Wrapped (or cut): a long line must not widen a narrow column (side by side).
+        let label = egui::Label::new(text).selectable(false);
+        ui.add(if truncate { label.truncate() } else { label.wrap() });
+    });
+    // The whole line across the column: moving along it, or past the end of its text, keeps it lit.
+    let rect = line_rect(ui, row.response.rect);
+    let r = ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    // Faint: it says "you can open this", it is not a selection.
+    let lit = style::hover_fade(ui, &r, r.hovered());
+    if lit > 0.0 {
+        ui.painter().set(behind, egui::Shape::rect_filled(rect, style::radius(ui).min(6), t.wash(0.035 * lit)));
+    }
+    r
+}
+
+/// A clickable line's target and tint: the column's width, a little room above and below its text.
+fn line_rect(ui: &egui::Ui, text: egui::Rect) -> egui::Rect {
+    let x = ui.max_rect().x_range();
+    egui::Rect::from_x_y_ranges(x.min - 6.0..=x.max + 6.0, text.top() - 1.0..=text.bottom() + 1.0)
+}
+
 /// A section that opens and closes when its header text is clicked; the open state lives in egui's memory.
-fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, body: impl FnOnce(&mut egui::Ui)) {
+fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, tip: Option<&str>, body: impl FnOnce(&mut egui::Ui)) {
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let clicked = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let chevron = if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
-            let icon = ui.add(style::image(chevron, 12.0).tint(style::theme(ui).dim).sense(egui::Sense::click()));
-            let text =
-                ui.add(egui::Label::new(header).truncate().sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
-            icon.clicked() || text.clicked()
-        })
-        .inner;
-    if clicked {
+    let head = fold_header(ui, id.with("head"), open, 12.0, header, true);
+    let head = match tip {
+        Some(tip) => head.tip(tip),
+        None => head,
+    };
+    if head.clicked() {
         open = !open;
         ui.data_mut(|d| d.insert_temp(id, open));
     }
+    // Faded in as it opens, so the text below does not jump in all at once.
+    let shown = super::motion::toggle(ui.ctx(), id.with("shown"), open, 0.18, super::motion::ease_out);
     if open {
         // The open section's body, behind a thin line under its chevron.
         let top = ui.cursor().top();
-        let r = ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            ui.vertical(body);
+        let r = ui.scope(|ui| {
+            ui.set_opacity(shown);
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.vertical(body);
+            })
+            .response
         });
         let t = style::theme(ui);
-        let x = r.response.rect.left() + 6.0;
-        ui.painter().vline(x, top..=r.response.rect.bottom(), egui::Stroke::new(1.0, t.line));
+        let x = r.inner.rect.left() + 6.0;
+        ui.painter().vline(x, top..=r.inner.rect.bottom(), egui::Stroke::new(1.0, t.line.gamma_multiply(shown)));
     }
 }
 
+/// One of Pi's steps in an open run: an icon saying what kind of step, its line, and a chevron that shows under the
+/// pointer (or while open); a click on the line opens what it holds, faded in, under the text.
+fn step(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    (icon, failed): (icons::Icon, bool),
+    header: egui::text::LayoutJob,
+    tip: Option<&str>,
+    // Whether opening shows anything the line does not: if not, the line is not a button.
+    openable: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let mut open = openable && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let t = style::theme(ui);
+    let head_id = id.with("head");
+    // Last frame's hover, so the icon and chevron light with the tint behind.
+    let lit = ui.ctx().read_response(head_id).map_or(0.0, |r| style::hover_fade(ui, &r, openable && r.hovered()));
+    let turn = super::motion::toggle(ui.ctx(), id.with("turn"), open, 0.16, super::motion::ease_out);
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let tint = if failed { t.red } else { style::mix(t.dim, t.fg, 0.5 * lit) };
+        ui.add(style::image(icon, 14.0).tint(tint));
+        ui.add(egui::Label::new(header).selectable(false).truncate());
+        let shown = lit.max(turn);
+        if shown > 0.01 {
+            let chevron = style::image(icons::CHEVRON_RIGHT, 12.0).tint(t.dim.gamma_multiply(shown));
+            ui.add(chevron.rotate(turn * std::f32::consts::FRAC_PI_2, egui::Vec2::splat(0.5)));
+        }
+    });
+    let rect = line_rect(ui, row.response.rect);
+    let head = if openable {
+        ui.interact(rect, head_id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        ui.interact(rect, head_id, egui::Sense::hover())
+    };
+    let lit = style::hover_fade(ui, &head, openable && head.hovered());
+    if lit > 0.0 {
+        ui.painter().set(behind, egui::Shape::rect_filled(rect, style::radius(ui).min(6), t.wash(0.035 * lit)));
+    }
+    let head = match tip {
+        Some(tip) => head.tip(tip),
+        None => head,
+    };
+    if head.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    let shown = super::motion::toggle(ui.ctx(), id.with("shown"), open, 0.18, super::motion::ease_out);
+    if open {
+        // Under the text, with a thin line down from the icon tying it to its step.
+        let top = ui.cursor().top();
+        let r = ui.scope(|ui| {
+            ui.set_opacity(shown);
+            ui.horizontal(|ui| {
+                // A block's text, inside its 10 px of padding, starts under the step's text (22 px in).
+                ui.add_space(STEP_BODY);
+                ui.vertical(body);
+            })
+            .response
+        });
+        let x = row.response.rect.left() + 7.0;
+        ui.painter().vline(x, top..=r.inner.rect.bottom(), egui::Stroke::new(1.0, t.line.gamma_multiply(shown)));
+        ui.add_space(4.0);
+    }
+}
+
+/// Where an open step's body starts, and the padding inside its blocks: together, the step's text column (icon 14
+/// and a gap of 8), so a command's text lines up with the line above it.
+const BLOCK_PAD: f32 = 10.0;
+/// An open step's body: a block's text, inside its padding, starts under the step's verb (icon 14 and a gap of 8).
+const STEP_BODY: f32 = 22.0 - BLOCK_PAD;
+
+/// What the step line already shows whole is not shown again when it opens: a value this short, on one line.
+const SHOWN_WHOLE: usize = 60;
+
+/// A tool call's arguments as its open step shows them: the name (none for the command, which needs none) and the
+/// text, leaving out the one its line already shows whole. Whatever is not JSON comes as it is.
+fn arg_rows(args: &str) -> Vec<(Option<String>, String)> {
+    const ON_THE_LINE: [&str; 5] = ["command", "path", "pattern", "query", "url"];
+    let Some(map) = serde_json::from_str::<serde_json::Value>(args).ok().and_then(|v| v.as_object().cloned()) else {
+        return if args.trim().is_empty() { vec![] } else { vec![(None, args.to_owned())] };
+    };
+    let on_the_line = ON_THE_LINE.iter().find(|k| map.get(**k).is_some_and(|v| v.is_string()));
+    let mut rows = Vec::new();
+    for (key, value) in &map {
+        let text = match value {
+            serde_json::Value::Null => continue,
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let whole = !text.contains('\n') && text.chars().count() <= SHOWN_WHOLE;
+        if on_the_line.is_some_and(|k| *k == key) && whole {
+            continue;
+        }
+        rows.push(((key != "command").then(|| key.clone()), text));
+    }
+    rows
+}
+
+/// Text in an open step's body that is not in a block: moved in by a block's padding, to line up with it.
+fn in_step_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.add_space(BLOCK_PAD);
+        add(ui);
+    });
+}
+
+/// Lines of a long argument (a whole written file) shown before "N more lines".
+const ARG_LINES: usize = 24;
+
+/// An open tool step's rows (`arg_rows`): the command, and long texts, as blocks; the rest as "name value" lines.
+fn tool_args(ui: &mut egui::Ui, rows: Vec<(Option<String>, String)>) {
+    let t = style::theme(ui);
+    let block = |ui: &mut egui::Ui, text: &str| {
+        let total = text.lines().count();
+        let mut shown: String = text.lines().take(ARG_LINES).collect::<Vec<_>>().join("\n");
+        if total > ARG_LINES {
+            shown.push_str(&format!("\n… {} more lines", total - ARG_LINES));
+        }
+        egui::Frame::new()
+            .fill(t.wash(0.05))
+            .corner_radius(style::radius(ui).min(6))
+            .inner_margin(egui::Margin::symmetric(BLOCK_PAD as i8, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(shown).monospace().color(style::mix(t.dim, t.fg, 0.6))).wrap());
+            });
+    };
+    ui.spacing_mut().item_spacing.y = 6.0;
+    for (key, text) in rows {
+        match key {
+            // The command (or arguments that are not JSON): a block, no name needed.
+            None => block(ui, &text),
+            Some(key) if text.contains('\n') || text.chars().count() > 80 => {
+                in_step_column(ui, |ui| {
+                    ui.label(RichText::new(key).small().color(t.dim));
+                });
+                block(ui, &text);
+            }
+            // "timeout 5": one line of text, the name and its value the same size on the same baseline.
+            Some(key) => in_step_column(ui, |ui| {
+                let size = egui::TextStyle::Small.resolve(ui.style()).size;
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&key, 0.0, egui::TextFormat::simple(egui::FontId::proportional(size), t.dim));
+                let value = egui::TextFormat::simple(egui::FontId::monospace(size), style::mix(t.dim, t.fg, 0.45));
+                job.append(&text, 8.0, value);
+                ui.add(egui::Label::new(job).wrap());
+            }),
+        }
+    }
+}
+
+/// Lines of a thought shown before "Show all".
+const THOUGHT_ROWS: usize = 6;
+
+/// About how many sentences a thought has ("1.9" and "e.g." aside, near enough for a size).
+fn sentences(text: &str) -> usize {
+    let text = text.trim();
+    // A stop followed by a space or the end; a last sentence without one counts too.
+    let ends = text
+        .char_indices()
+        .filter(|&(k, c)| matches!(c, '.' | '!' | '?') && text[k + c.len_utf8()..].chars().next().is_none_or(char::is_whitespace))
+        .count();
+    let open_end = !text.is_empty() && !text.ends_with(['.', '!', '?']);
+    ends + usize::from(open_end)
+}
+
+/// An open thought, as one thinks it: grey italics behind the step's thin line, cut after a few lines with Show all.
+fn thought(ui: &mut egui::Ui, id: egui::Id, text: &str) {
+    let all_id = id.with("all");
+    let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
+    in_step_column(ui, |ui| {
+        ui.vertical(|ui| {
+            let t = style::theme(ui);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let format = egui::TextFormat { italics: true, ..egui::TextFormat::simple(font, style::mix(t.dim, t.fg, 0.35)) };
+            let mut job = egui::text::LayoutJob::single_section(text.trim().to_owned(), format);
+            job.wrap.max_width = ui.available_width();
+            super::search::mark(ui, &mut job);
+            if !all {
+                job.wrap.max_rows = THOUGHT_ROWS;
+            }
+            let galley = ui.painter().layout_job(job);
+            let cut = galley.elided;
+            ui.add(egui::Label::new(galley).selectable(true));
+            if cut || all {
+                let label = if all { "Show less" } else { "Show all" };
+                let link = ui.add(egui::Label::new(RichText::new(label).small().color(t.dim)).sense(egui::Sense::click()));
+                let link = link.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if link.clicked() {
+                    ui.data_mut(|d| d.insert_temp(all_id, !all));
+                }
+            }
+        });
+    });
+}
 /// What the entries can do, and what the user asked for this frame.
 struct Actions<'a> {
     can_restore: bool,
@@ -287,6 +579,194 @@ struct Actions<'a> {
     restore: Option<String>,
     /// Edit on entry i, with the files put back or not.
     edit: Option<(usize, bool)>,
+    /// The last answer of each finished run: Copy goes under it.
+    answer_ends: Vec<usize>,
+    tab_id: u64,
+    /// By last answer: what its run did (files, lines, time), said under it.
+    ends: std::collections::HashMap<usize, RunEnd>,
+    /// The run whose Review was clicked.
+    review: Option<RunEnd>,
+    /// The search's current match.
+    target: Option<usize>,
+}
+
+/// Where a step's open state is kept: the same from its line and from the search.
+fn step_id(tab_id: u64, i: usize) -> egui::Id {
+    egui::Id::NULL.with(("step_open", tab_id, i))
+}
+
+/// What a finished run changed and how long it took: the line under its last answer.
+#[derive(Clone, Default)]
+struct RunEnd {
+    user: usize,
+    files: Vec<String>,
+    added: usize,
+    removed: usize,
+    /// The entries holding its changes (to open on Review).
+    diffs: Vec<usize>,
+    took: Option<std::time::Duration>,
+    /// The checkpoint taken before its message: Undo all goes back there.
+    checkpoint: Option<String>,
+}
+
+/// The files a run wrote or edited, and the lines its edits added and removed.
+fn run_end(entries: &[Entry], run: &Run) -> RunEnd {
+    let mut end = RunEnd { user: run.user, ..Default::default() };
+    for (i, e) in entries.iter().enumerate().take(run.end).skip(run.user + 1) {
+        match e.kind {
+            Kind::Tool if e.ok == Some(true) => {
+                let (name, target) = tool_summary(&e.text);
+                if matches!(name, "write" | "edit") && !target.is_empty() && !end.files.contains(&target) {
+                    end.files.push(target);
+                }
+            }
+            Kind::ToolResult if e.diff.is_some() => {
+                end.added += e.diff_counts.0;
+                end.removed += e.diff_counts.1;
+                end.diffs.push(i);
+            }
+            _ => {}
+        }
+    }
+    end
+}
+
+/// Where an edit's change is kept open or folded: the same from the step and from Review.
+fn diff_id(tab_id: u64, i: usize) -> egui::Id {
+    egui::Id::NULL.with(("diff_open", tab_id, i))
+}
+
+/// "2 files +24 −6 · 1 m 12 s", Review and Undo all, under a run's last answer when it changed files.
+fn run_end_line(ui: &mut egui::Ui, end: &RunEnd, act: &mut Actions) {
+    let t = style::theme(ui);
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    let n = end.files.len();
+    job.append(&if n == 1 { "1 file".to_owned() } else { format!("{n} files") }, 0.0, egui::TextFormat::simple(small.clone(), t.dim));
+    if end.added + end.removed > 0 {
+        job.append(&format!("+{}", end.added), 8.0, egui::TextFormat::simple(small.clone(), t.green));
+        job.append(&format!("−{}", end.removed), 6.0, egui::TextFormat::simple(small.clone(), t.red));
+    }
+    if let Some(took) = end.took {
+        let s = took.as_secs();
+        let time = if s < 60 { format!("· {s} s") } else { format!("· {} min {:02} s", s / 60, s % 60) };
+        job.append(&time, 8.0, egui::TextFormat::simple(small, t.dim));
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(job).tip(end.files.join("\n"));
+        ui.add_space(8.0);
+        style::quiet(ui);
+        let small = |s: &str| egui::Button::new(RichText::new(s).small()).frame_when_inactive(false);
+        if !end.diffs.is_empty() && ui.add(small("Review")).tip("Open this run's steps and its changes").clicked() {
+            act.review = Some(end.clone());
+        }
+        if let Some(id) = &end.checkpoint
+            && act.can_restore
+            && ui.add(small("Undo all")).tip("Put the folder's files back as they were before this message").clicked()
+        {
+            act.confirming = Some(format!("end:{id}"));
+        }
+    });
+    if let Some(id) = &end.checkpoint
+        && act.confirming.as_deref() == Some(&format!("end:{id}"))
+    {
+        confirm_restore(ui, id, act);
+    }
+}
+
+/// Where Pi's part starts, under your message: its mark and name, so a reply reads as one.
+fn pi_header(ui: &mut egui::Ui) {
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+        style::paint_project_mark(ui.painter(), rect, "Pi", style::radius(ui).min(5));
+        ui.label(style::strong("Pi").color(style::theme(ui).dim));
+    });
+    ui.add_space(2.0);
+}
+
+/// Under a finished answer: Copy, quiet until hovered ("Copied" for a moment once clicked).
+fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(-6.0);
+        let id = egui::Id::NULL.with(("answer_copied", i, text.len()));
+        let now = ui.input(|t| t.time);
+        let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.5);
+        let (icon, hint) = if copied { (icons::CHECK, "Copied") } else { (icons::COPY, "Copy the answer") };
+        if style::icon_button(ui, icon, hint, false).clicked() {
+            ui.ctx().copy_text(text.to_owned());
+            ui.data_mut(|d| d.insert_temp(id, now));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+        }
+    });
+}
+
+/// A sent picture's side in the conversation, in points.
+const SENT_THUMB: f32 = 120.0;
+
+/// Above a message of yours, on the right: the pictures sent with it, then its files and folders as chips (a file
+/// of the project opens on a click). Returns the row's rect.
+fn sent_attachments(ui: &mut egui::Ui, named: &[pier::attach::Attached], images: &[std::sync::Arc<str>], max: f32) -> egui::Rect {
+    let t = style::theme(ui);
+    let width = ui.available_width();
+    let row =
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::right_to_left(egui::Align::Max).with_main_wrap(true), |ui| {
+            ui.set_max_width(max.max(SENT_THUMB));
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            // Right to left: the last first, so they read in the order they were added.
+            for a in named.iter().rev() {
+                let path = std::path::Path::new(&a.name);
+                let (icon, color) = super::composer::kind_look(path, a.folder, &t);
+                let file = if a.folder { None } else { super::markdown::file_named(ui, &a.name) };
+                let hint = if file.is_some() { format!("Open {}", a.name) } else { a.name.clone() };
+                if super::composer::chip(ui, icon, color, a.short(), &hint, false)
+                    && let Some(path) = file
+                {
+                    super::files_view::request(ui.ctx(), path, None);
+                }
+            }
+            for data in images.iter().rev() {
+                match sent_texture(ui, data) {
+                    Some(texture) => {
+                        if super::composer::thumbnail(ui, &texture, SENT_THUMB, "", false).1 {
+                            super::viewer::open(ui.ctx(), data, "");
+                        }
+                    }
+                    None => {
+                        super::composer::chip(ui, icons::FILE, t.dim, "image", "An image Pier cannot show (GIF or WebP)", false);
+                    }
+                }
+            }
+        });
+    row.response.rect
+}
+
+/// A sent picture's texture, made once (`None` kept too, so an unreadable one is not decoded every frame).
+/// The id of a thumbnail's texture, from the picture's data: the same picture, attached or sent, reloaded or not,
+/// has one texture.
+pub(super) fn picture_id(data: &str) -> egui::Id {
+    // Its length and a few kilobytes from each end (a picture can be megabytes, hashed every frame): two pictures
+    // alike there are the same picture.
+    const SAMPLE: usize = 4096;
+    let head = data.get(..SAMPLE.min(data.len())).unwrap_or("");
+    let tail = data.get(data.len().saturating_sub(SAMPLE)..).unwrap_or("");
+    egui::Id::NULL.with(("picture_thumb", data.len(), head, tail))
+}
+
+fn sent_texture(ui: &egui::Ui, data: &std::sync::Arc<str>) -> Option<egui::TextureHandle> {
+    let id = picture_id(data).with("sent");
+    if let Some(found) = ui.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return found;
+    }
+    let texture = pier::attach::Thumb::from_base64(data).map(|th| {
+        let image = egui::ColorImage::from_rgba_unmultiplied([th.width as usize, th.height as usize], &th.rgba);
+        ui.ctx().load_texture("sent_thumb", image, egui::TextureOptions::LINEAR)
+    });
+    ui.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
 }
 
 fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
@@ -300,16 +780,33 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let max = ui.available_width() * 0.78;
                 let t = style::theme(ui);
-                let body = egui::TextStyle::Body.resolve(ui.style());
-                let width = ui.painter().layout(e.text.clone(), body, t.fg, max).size().x.ceil();
-                let bubble = egui::Frame::new().fill(t.bubble).corner_radius(style::radius(ui)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_width(width);
-                        ui.add(egui::Label::new(&e.text).wrap());
-                    });
-                });
-                // To the bubble's left, level with its first line, while the pointer is over the message's row.
-                let rect = bubble.response.rect;
+                // Files and folders added with the + menu lead the text as `@path`: shown as chips, with the pictures.
+                let (named, words) = pier::attach::leading_mentions(&e.text);
+                let mut rect = None;
+                let mut words_rect = None;
+                if !named.is_empty() || !e.images.is_empty() {
+                    rect = Some(sent_attachments(ui, &named, &e.images, max));
+                    ui.add_space(4.0);
+                }
+                if !words.is_empty() {
+                    let body = egui::TextStyle::Body.resolve(ui.style());
+                    let width = ui.painter().layout(words.to_owned(), body, t.fg, max).size().x.ceil();
+                    let bubble =
+                        egui::Frame::new().fill(t.bubble).corner_radius(style::radius(ui)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                            ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(width);
+                                let job = super::search::text(ui, words, egui::TextStyle::Body.resolve(ui.style()), t.fg, width);
+                                ui.add(egui::Label::new(job).wrap());
+                            });
+                        });
+                    words_rect = Some(bubble.response.rect);
+                    rect = Some(rect.map_or(bubble.response.rect, |r: egui::Rect| r.union(bubble.response.rect)));
+                }
+                // Beside the bubble, centred on its first line (beside the pictures, centred on them, when there are no
+                // words), while the pointer is over the message's row.
+                let rect = rect.unwrap_or_else(|| egui::Rect::from_min_size(ui.cursor().right_top(), egui::Vec2::ZERO));
+                let beside = words_rect.unwrap_or(rect);
+                let level = beside.top() + (beside.height() / 2.0).min(22.0);
                 let mut actions = vec![(icons::GIT_BRANCH, "Fork from here", None)];
                 if let Some(id) = &checkpoint
                     && act.can_restore
@@ -318,11 +815,15 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
                     actions.push((icons::UNDO_2, "Restore files…", Some(id.clone())));
                 }
                 let row = egui::Rect::from_min_max(egui::pos2(rect.left() - 30.0 * actions.len() as f32 - 8.0, rect.top()), rect.max);
-                if act.can_edit && ui.rect_contains_pointer(row) {
+                // Faded in and slid a few pixels toward the bubble, then out a little slower.
+                let shown = super::motion::hover(ui.ctx(), egui::Id::NULL.with(("message_actions", i)), ui.rect_contains_pointer(row));
+                if act.can_edit && shown > 0.0 {
                     let fork = "A new conversation goes on from just before this message, with its text back in the editor. This one stays in History.";
                     for (k, (icon, name, restore)) in actions.into_iter().enumerate() {
-                        let spot = egui::Rect::from_center_size(egui::pos2(rect.left() - 20.0 - 30.0 * k as f32, rect.top() + 20.0), egui::vec2(28.0, 28.0));
+                        let x = beside.left() - 20.0 - 30.0 * k as f32 - 6.0 * (1.0 - shown);
+                        let spot = egui::Rect::from_center_size(egui::pos2(x, level), egui::vec2(28.0, 28.0));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(spot));
+                        child.set_opacity(shown);
                         let hint = match (&restore, k) {
                             (Some(_), _) => format!("{name}
 The folder's files as they were before this message."),
@@ -345,15 +846,29 @@ The folder's files as they were before this message."),
             {
                 confirm_restore(ui, &id, act);
             }
+            pi_header(ui);
         }
         Kind::Assistant => {
             ui.add_space(2.0);
             super::markdown::show(ui, &e.text);
+            if act.answer_ends.contains(&i) {
+                answer_footer(ui, i, &e.text);
+                if let Some(end) = act.ends.get(&i).filter(|e| !e.files.is_empty()).cloned() {
+                    run_end_line(ui, &end, act);
+                }
+            }
         }
         Kind::Thinking => {
-            fold(ui, ui.make_persistent_id((i, "thinking")), RichText::new("Thinking").weak(), |ui| {
-                ui.label(RichText::new(&e.text).weak());
-            });
+            // "Thought · 2 sentences": how long, not its words, which show once open (said once, not twice).
+            let t = style::theme(ui);
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let mut header = egui::text::LayoutJob::default();
+            header.append("Thought", 0.0, egui::TextFormat::simple(body.clone(), v.weak_text_color()));
+            let n = sentences(&e.text);
+            let size = if n == 1 { "· 1 sentence".to_owned() } else { format!("· {n} sentences") };
+            header.append(&size, 6.0, egui::TextFormat::simple(body, t.dim.gamma_multiply(0.75)));
+            let id = step_id(act.tab_id, i);
+            step(ui, id, (icons::LIGHTBULB, false), header, None, !e.text.trim().is_empty(), |ui| thought(ui, id, &e.text));
         }
         Kind::Tool => {
             let (name, target) = tool_summary(&e.text);
@@ -366,22 +881,42 @@ The folder's files as they were before this message."),
             let mut header = egui::text::LayoutJob::default();
             let body = egui::TextStyle::Body.resolve(ui.style());
             let mono = egui::TextStyle::Monospace.resolve(ui.style());
-            header.append(step_verb(name), 0.0, egui::TextFormat::simple(body, color));
+            let verb = if e.ok.is_none() { verb_now(name) } else { step_verb(name) };
+            header.append(verb, 0.0, egui::TextFormat::simple(body, color));
             header.append(&target, 6.0, egui::TextFormat::simple(mono, color));
-            ui.scope(|ui| {
-                fold(ui, ui.make_persistent_id((i, "tool")), header, |ui| {
-                    let args = e.text.split_once(' ').map_or("", |(_, a)| a);
-                    ui.label(RichText::new(args).monospace().weak());
-                });
-            })
-            .response
-            .tip(state);
+            let icon = match name {
+                "bash" | "powershell" => icons::TERMINAL,
+                "read" => icons::FILE_TEXT,
+                "write" | "edit" => icons::PENCIL,
+                "grep" | "find" => icons::SEARCH,
+                "ls" => icons::FOLDER,
+                _ => icons::ZAP,
+            };
+            let icon = if e.ok == Some(false) { icons::CIRCLE_X } else { icon };
+            // Who let it run, when it had to ask: a quiet tag rather than a line of its own.
+            let tip = match &e.allowed {
+                Some(who) => {
+                    let t = style::theme(ui);
+                    let small = egui::TextStyle::Small.resolve(ui.style());
+                    let tag = egui::TextFormat { background: t.wash(0.07), ..egui::TextFormat::simple(small, t.dim) };
+                    header.append(&format!(" {who} "), 8.0, tag);
+                    format!("{state}\nNeeded a permission: {who}.")
+                }
+                None => state.to_owned(),
+            };
+            // Its state as the header's help only, not over the open body.
+            let rows = arg_rows(e.text.split_once(' ').map_or("", |(_, a)| a));
+            let openable = !rows.is_empty();
+            super::search::mark(ui, &mut header);
+            step(ui, step_id(act.tab_id, i), (icon, e.ok == Some(false)), header, Some(&tip), openable, |ui| {
+                tool_args(ui, rows);
+            });
         }
         Kind::ToolResult => {
             if let Some(diff) = &e.diff {
                 let (added, removed) = e.diff_counts;
                 let header = RichText::new(format!("Changes  +{added} −{removed}")).weak();
-                fold(ui, ui.make_persistent_id((i, "diff")), header, |ui| diff_view::show(ui, ("entry_diff", i), diff, 400.0));
+                fold(ui, diff_id(act.tab_id, i), header, None, |ui| diff_view::show(ui, ("entry_diff", i), diff, 400.0));
             }
         }
         Kind::Notice => {
@@ -453,7 +988,7 @@ fn error(ui: &mut egui::Ui, i: usize, text: &str) {
                 }
             });
             if message != text.trim() {
-                fold(ui, ui.make_persistent_id((i, "error")), RichText::new("Details").small().weak(), |ui| {
+                fold(ui, ui.make_persistent_id((i, "error")), RichText::new("Details").small().weak(), None, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).small().monospace().weak()).wrap());
                 });
             }
@@ -464,6 +999,26 @@ fn error(ui: &mut egui::Ui, i: usize, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_thought_is_counted_in_sentences() {
+        use super::sentences;
+        assert_eq!(sentences("The user said \"hello\". This is a greeting."), 2);
+        assert_eq!(sentences("Since 1.9 three sections; I will read it"), 1);
+        assert_eq!(sentences("Done! Next?  Then this"), 3);
+        assert_eq!(sentences("  "), 0);
+    }
+
+    #[test]
+    fn an_open_step_shows_only_what_its_line_does_not() {
+        use super::arg_rows;
+        assert!(arg_rows(r#"{"command":"ls -la","timeout":null}"#).is_empty(), "a short command is on the line already");
+        let long = "cargo test --locked --all-targets -- --nocapture --test-threads 1 x";
+        assert_eq!(arg_rows(&format!(r#"{{"command":"{long}"}}"#)), [(None, long.to_owned())]);
+        let rows = arg_rows(r#"{"path":"a.py","content":"import os\nprint(1)"}"#);
+        assert_eq!(rows, [(Some("content".to_owned()), "import os\nprint(1)".to_owned())]);
+        assert_eq!(arg_rows("raw"), [(None, "raw".to_owned())]);
+    }
+
     #[test]
     fn a_provider_error_says_its_message() {
         let raw = r#"401: {"message":"API key expired.","code":401,"metadata":{"headers":{}}}"#;

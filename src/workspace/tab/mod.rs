@@ -29,6 +29,11 @@ pub const NAME_MAX: usize = 80;
 /// What a new tab starts from.
 pub enum Launch<'a> {
     New,
+    /// New, with the model (`provider/id`) and thinking level chosen on the New conversation page.
+    With {
+        model: Option<&'a str>,
+        thinking: Option<&'a str>,
+    },
     /// A saved Pi session file to reopen, with its history.
     Resume(&'a Path),
     Preset(&'a Preset),
@@ -72,6 +77,9 @@ pub struct Tab {
     fork_after_restore: Option<String>,
     /// Images to send with the next message.
     pub images: Vec<Image>,
+    /// Files and folders added to the next message (the + menu): shown as chips, named to Pi as `@path` at the
+    /// start of the message when it is sent.
+    pub attached: Vec<crate::attach::Attached>,
     /// The project's files, for `@` mentions; reread each time a new mention starts.
     files: Vec<String>,
     files_asked: bool,
@@ -79,6 +87,8 @@ pub struct Tab {
     pub queued_images: bool,
     /// Send the editor text as soon as Pier's approval extension reports in (a message typed before Pi was up).
     pub send_when_ready: bool,
+    /// A permission mode (a `MODES` key) to switch to as soon as the extension reports in.
+    pub start_mode: Option<String>,
     /// An Edit waiting for Pi's list of messages: text, occurrence, restore the files.
     edit_pending: Option<(String, usize, bool)>,
     /// Images being prepared on their own thread, and where they arrive.
@@ -104,6 +114,14 @@ impl Tab {
         let (mut cwd, mut label) = (folder, None);
         match launch {
             Launch::New => {}
+            Launch::With { model, thinking } => {
+                if let Some(m) = model {
+                    args.extend(["--model".into(), m.into()]);
+                }
+                if let Some(level) = thinking {
+                    args.extend(["--thinking".into(), level.into()]);
+                }
+            }
             Launch::Resume(path) => {
                 args.extend(["--session".into(), path.as_os_str().to_owned()]); // as is: non-UTF-8 paths survive
                 t.session_file = Some(path.to_path_buf()); // listed as open before get_state answers
@@ -146,10 +164,12 @@ impl Tab {
             restoring: false,
             fork_after_restore: None,
             images: vec![],
+            attached: vec![],
             files: vec![],
             files_asked: false,
             queued_images: false,
             send_when_ready: false,
+            start_mode: None,
             edit_pending: None,
             preparing_images: 0,
             image_tx: image_channel.0.clone(),
@@ -174,7 +194,7 @@ impl Tab {
         let Some(first) = self.t.entries.iter().find(|e| e.kind == Kind::User) else {
             return self.label.clone().unwrap_or_else(|| "New session".into());
         };
-        first.text.lines().next().unwrap_or_default().chars().take(TITLE_CHARS).collect()
+        crate::attach::titled(&first.text).lines().next().unwrap_or_default().chars().take(TITLE_CHARS).collect()
     }
 
     /// Runs every frame for every tab, visible or not: background sessions keep streaming, answering and expiring.
@@ -191,6 +211,12 @@ impl Tab {
         }
         if self.edit_pending.is_some() {
             self.edit_ready();
+        }
+        // The mode chosen on the New conversation page, once the extension is up: before the first message.
+        if self.mode().is_some()
+            && let Some(mode) = self.start_mode.take()
+        {
+            self.set_mode(&mode);
         }
         if self.send_when_ready && self.mode().is_some() {
             self.send_when_ready = false;
@@ -214,7 +240,7 @@ impl Tab {
         // A refused message's images come back with it (their file names were not kept).
         for content in std::mem::take(&mut self.t.restored_images) {
             let bytes = content.data.len() / 4 * 3; // base64: about the file's size
-            self.images.push(Image { name: "image (not sent)".into(), bytes, content });
+            self.images.push(Image { name: "image (not sent)".into(), bytes, content, thumb: None });
         }
     }
 
@@ -285,7 +311,14 @@ impl Tab {
     }
 
     fn send_input(&mut self, after: bool) {
-        let text = self.input.trim().to_owned();
+        let typed = self.input.trim();
+        // The files and folders added, named first, as Pi reads mentions.
+        let named: Vec<String> = self.attached.iter().map(crate::attach::Attached::mention).collect();
+        let text = match (named.is_empty(), typed.is_empty()) {
+            (true, _) => typed.to_owned(),
+            (false, true) => named.join(" "),
+            (false, false) => format!("{}\n\n{typed}", named.join(" ")),
+        };
         if text.is_empty() && self.images.is_empty() {
             return;
         }
@@ -309,6 +342,7 @@ impl Tab {
         self.queued_images |= behavior.is_some() && !images.is_empty();
         self.dispatch(Command::Prompt { message: text, streaming_behavior: behavior, images });
         self.input.clear();
+        self.attached.clear();
     }
 
     /// The permission mode Pier's extension reports (its label), once supervised.
@@ -484,10 +518,12 @@ impl Tab {
             restoring: false,
             fork_after_restore: None,
             images: vec![],
+            attached: vec![],
             files: vec![],
             files_asked: false,
             queued_images: false,
             send_when_ready: false,
+            start_mode: None,
             edit_pending: None,
             preparing_images: 0,
             image_tx: image_channel.0.clone(),

@@ -8,6 +8,22 @@ pub fn path() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("recent.json")
 }
 
+/// Where a conversation with "No folder" runs: an empty folder of Pier's, as Pi always needs one. Made on first use.
+pub fn no_folder() -> PathBuf {
+    let dir = no_folder_path();
+    let _ = std::fs::create_dir_all(&dir); // if it fails, Pi says so when it starts there
+    dir
+}
+
+fn no_folder_path() -> PathBuf {
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("no-folder")
+}
+
+/// Whether `folder` is the "No folder" one.
+pub fn is_no_folder(folder: &Path) -> bool {
+    same(folder, &no_folder_path())
+}
+
 /// A missing or unreadable file gives an empty list: it is a convenience, losing it costs one folder pick.
 /// Folders that no longer exist are left out.
 pub fn load(file: &Path) -> Vec<PathBuf> {
@@ -16,7 +32,7 @@ pub fn load(file: &Path) -> Vec<PathBuf> {
 }
 
 /// Windows paths ignore case and a trailing separator.
-fn same(a: &Path, b: &Path) -> bool {
+pub fn same(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase();
     if cfg!(windows) { norm(a) == norm(b) } else { a == b }
 }
@@ -31,6 +47,14 @@ pub fn remember(file: &Path, folder: &Path) -> std::io::Result<Vec<PathBuf>> {
         std::fs::create_dir_all(dir)?;
     }
     // Atomic: another Pier window may read or write the list at the same moment.
+    crate::files::write_atomic(file, &serde_json::to_vec_pretty(&list)?)?;
+    Ok(list)
+}
+
+/// Takes `folder` out of the list, and saves. Returns the new list.
+pub fn forget(file: &Path, folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut list = load(file);
+    list.retain(|p| !same(p, folder));
     crate::files::write_atomic(file, &serde_json::to_vec_pretty(&list)?)?;
     Ok(list)
 }

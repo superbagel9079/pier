@@ -41,7 +41,7 @@ pub fn controls(ui: &mut egui::Ui) {
         let hot = response.hovered();
         let close = matches!(glyph, Glyph::Close);
         if hot {
-            let fill = if close { egui::Color32::from_rgb(196, 43, 28) } else { t.tint(t.fg, 0.10) };
+            let fill = if close { egui::Color32::from_rgb(196, 43, 28) } else { t.wash(0.10) };
             ui.painter().rect_filled(rect, 0, fill);
         }
         let color = if hot && close {

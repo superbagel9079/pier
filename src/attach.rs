@@ -15,6 +15,63 @@ pub struct Image {
     pub bytes: usize,
     /// Ready to send: encoded once, when attached.
     pub content: ImageContent,
+    /// A small copy to show before it is sent (THUMB at most on its longer side), RGBA; None when Pier cannot
+    /// read the format (GIF, WebP) or it came back from a refused message.
+    pub thumb: Option<Thumb>,
+}
+
+/// An image made small, to show: its size and RGBA pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thumb {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// The thumbnails' longer side, in pixels: sharp on a 2× screen at the composer's 64 points, and in a hover's 160.
+pub const THUMB: u32 = 320;
+
+impl Thumb {
+    /// From an image's bytes as Pi keeps them (base64); `None` when they are not a picture Pier reads.
+    pub fn from_base64(data: &str) -> Option<Self> {
+        image::load_from_memory(&unbase64(data)?).ok().map(|i| thumb(&i))
+    }
+}
+
+fn thumb(image: &image::DynamicImage) -> Thumb {
+    let small = image.thumbnail(THUMB, THUMB).to_rgba8();
+    Thumb { width: small.width(), height: small.height(), rgba: small.into_raw() }
+}
+
+/// A file or folder added to a message: named to Pi as `@path` (relative to the project when in it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attached {
+    /// The path as Pi gets it: `src/main.rs`, `docs/` for a folder, the whole path outside the project.
+    pub name: String,
+    pub folder: bool,
+}
+
+impl Attached {
+    pub fn new(path: &Path, project: &Path, folder: bool) -> Self {
+        let name = match path.strip_prefix(project) {
+            // The project itself: `./`, not an empty name (which would read `@/`, the drive's root).
+            Ok(p) if p.as_os_str().is_empty() => ".".to_owned(),
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => path.to_string_lossy().into_owned(),
+        };
+        let name = if folder && !name.ends_with('/') { format!("{name}/") } else { name };
+        Self { name, folder }
+    }
+
+    /// `@path`, quoted when it has a space.
+    pub fn mention(&self) -> String {
+        if self.name.contains(char::is_whitespace) { format!("@\"{}\"", self.name) } else { format!("@{}", self.name) }
+    }
+
+    /// Its last part, for its chip: `main.rs`, `docs`.
+    pub fn short(&self) -> &str {
+        self.name.trim_end_matches('/').rsplit(['/', '\\']).next().unwrap_or(&self.name)
+    }
 }
 
 /// The image type, read from the file's first bytes (an extension can lie).
@@ -34,7 +91,8 @@ fn too_big(name: &str, bytes: usize) -> String {
 
 impl Image {
     fn new(name: String, mime: &'static str, data: &[u8]) -> Self {
-        Self { name, bytes: data.len(), content: ImageContent { kind: "image", data: base64(data), mime_type: mime.into() } }
+        let thumb = image::load_from_memory(data).ok().map(|i| thumb(&i));
+        Self { name, bytes: data.len(), content: ImageContent { kind: "image", data: base64(data), mime_type: mime.into() }, thumb }
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
@@ -62,6 +120,64 @@ impl Image {
     }
 }
 
+/// The files and folders named at the start of a message (`@src/main.rs @"my docs/"`, as Pier puts them when it
+/// sends the + menu's files), and the rest of the message.
+pub fn leading_mentions(text: &str) -> (Vec<Attached>, &str) {
+    let mut found = vec![];
+    let mut rest = text.trim_start();
+    while let Some(after) = rest.strip_prefix('@') {
+        let (name, tail) = if let Some(quoted) = after.strip_prefix('"') {
+            match quoted.find('"') {
+                Some(end) => (&quoted[..end], &quoted[end + 1..]),
+                None => break,
+            }
+        } else {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            (&after[..end], &after[end..])
+        };
+        // Only a whole mention: `@` alone, `@pi,` or `@x.` (a name in a sentence) are words.
+        if name.is_empty()
+            || name.ends_with([',', '.', ';', ':', '!', '?', ')'])
+            || !tail.is_empty() && !tail.starts_with(char::is_whitespace)
+        {
+            break;
+        }
+        found.push(Attached { name: name.to_owned(), folder: name.ends_with('/') });
+        rest = tail.trim_start();
+    }
+    (found, rest)
+}
+
+/// A message as a title: its words without the files named first, or those files' names when it is only them.
+pub fn titled(text: &str) -> String {
+    let (named, words) = leading_mentions(text);
+    if words.is_empty() { named.iter().map(Attached::short).collect::<Vec<_>>().join(", ") } else { words.to_owned() }
+}
+
+/// Decodes standard base64 (padding and line breaks allowed); `None` on any other character.
+pub fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Standard base64 with padding.
 pub fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -78,6 +194,36 @@ pub fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_named_from_the_project_and_images_keep_a_thumbnail() {
+        let project = Path::new("C:/work/app");
+        let f = Attached::new(Path::new("C:/work/app/src/main.rs"), project, false);
+        assert_eq!((f.name.as_str(), f.mention(), f.short()), ("src/main.rs", "@src/main.rs".to_owned(), "main.rs"));
+        let d = Attached::new(Path::new("C:/work/app/my docs"), project, true);
+        assert_eq!((d.mention(), d.short()), ("@\"my docs/\"".to_owned(), "my docs"));
+        let out = Attached::new(Path::new("D:/elsewhere/notes.txt"), project, false);
+        assert_eq!(out.name, "D:/elsewhere/notes.txt");
+        // The project folder itself: `./`, never `@/` (the drive's root).
+        assert_eq!(Attached::new(project, project, true).mention(), "@./");
+        // A pasted image: its thumbnail fits in THUMB and keeps its proportions.
+        let image = Image::from_rgba(800, 400, &vec![200; 800 * 400 * 4]).unwrap();
+        let th = image.thumb.expect("a thumbnail");
+        assert_eq!((th.width, th.height, th.rgba.len()), (THUMB, THUMB / 2, (THUMB * THUMB / 2 * 4) as usize));
+        // As Pi gives it back: the same picture.
+        assert_eq!(Thumb::from_base64(&image.content.data), Some(th));
+        assert_eq!(unbase64(&base64(b"hello!?")).as_deref(), Some(&b"hello!?"[..]));
+    }
+
+    #[test]
+    fn mentions_at_the_start_are_split_from_the_words() {
+        let (found, rest) = leading_mentions("@src/main.rs @\"my docs/\"\n\nlook at these");
+        assert_eq!(found.iter().map(|a| (a.name.as_str(), a.folder)).collect::<Vec<_>>(), [("src/main.rs", false), ("my docs/", true)]);
+        assert_eq!(rest, "look at these");
+        assert_eq!(leading_mentions("@pi, look").0.len(), 0, "a word, not a file");
+        assert_eq!(leading_mentions("hi @a.rs"), (vec![], "hi @a.rs"));
+        assert_eq!((titled("@a/b.rs\n\nfix it"), titled("@a/b.rs @docs/")), ("fix it".to_owned(), "b.rs, docs".to_owned()));
+    }
 
     #[test]
     fn base64_matches_the_standard_vectors() {
