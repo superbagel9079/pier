@@ -598,6 +598,20 @@ fn preview_features() {
     git.run_steps(4);
     save(&mut git, "git-sign-in");
     pier::forge::show_for_preview(None);
+    // A repository just started (no commit, no remote): the chip's menu and the Git view say why there is no Push.
+    let fresh = std::env::temp_dir().join("pier-preview-fresh-repo");
+    let _ = std::fs::create_dir_all(&fresh);
+    let _ = pier::git::git(&fresh, &["init", "-b", "master"]);
+    let fresh_tab = fresh.to_string_lossy().into_owned();
+    let mut menu = harness(egui::vec2(1300.0, 700.0), true, |_| {}, move |app| app.ws.tabs = vec![Tab::offline(&fresh_tab)]);
+    menu.get_by_label("Git").click();
+    for _ in 0..20 {
+        menu.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    menu.get_all_by_label("master").last().expect("the chip").click();
+    menu.run_steps(4);
+    save(&mut menu, "git-chip-fresh");
     // A Markdown file rendered, and a Rust file's source.
     let readme = project.join("README.md");
     shoot_on(

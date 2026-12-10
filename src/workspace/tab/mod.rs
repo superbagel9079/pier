@@ -36,6 +36,8 @@ pub enum Launch<'a> {
     },
     /// A saved Pi session file to reopen, with its history.
     Resume(&'a Path),
+    /// A saved session copied into a new one in this tab's folder, with its history (it goes on elsewhere).
+    Fork(&'a Path),
     Preset(&'a Preset),
 }
 
@@ -126,6 +128,9 @@ impl Tab {
                 args.extend(["--session".into(), path.as_os_str().to_owned()]); // as is: non-UTF-8 paths survive
                 t.session_file = Some(path.to_path_buf()); // listed as open before get_state answers
             }
+            Launch::Fork(path) => {
+                args.extend(["--fork".into(), path.as_os_str().to_owned()]);
+            }
             Launch::Preset(p) => {
                 args.extend(p.args().into_iter().map(OsString::from));
                 cwd = p.cwd.as_deref().unwrap_or(folder);
@@ -133,6 +138,7 @@ impl Tab {
             }
         }
         let resumed = matches!(launch, Launch::Resume(_));
+        let forked = matches!(launch, Launch::Fork(_));
         let folder = cwd.to_path_buf();
         t.journal.push(Record::TabOpened {
             preset: label.clone(),
@@ -180,7 +186,7 @@ impl Tab {
         tab.send(Command::GetAvailableThinkingLevels);
         tab.send(Command::GetSessionStats);
         tab.send(Command::GetCommands);
-        if resumed {
+        if resumed || forked {
             tab.send(Command::GetMessages);
         }
         tab

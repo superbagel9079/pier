@@ -166,14 +166,21 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
                 vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()]
             };
             let can_push = repo.branch.is_some() && (repo.upstream.is_none() || repo.ahead > 0);
-            if ui.add_enabled(enabled && can_push, egui::Button::new(push)).on_hover_text(format!("git {}", push_args.join(" "))).clicked()
+            if pushable(&repo)
+                && ui
+                    .add_enabled(enabled && can_push, egui::Button::new(push))
+                    .on_hover_text(format!("git {}", push_args.join(" ")))
+                    .clicked()
             {
                 act(ui.ctx(), folder, push, push_args);
             }
-            if ui.add_enabled(enabled, egui::Button::new("Fetch")).on_hover_text("git fetch --all --prune").clicked() {
+            if repo.has_origin && ui.add_enabled(enabled, egui::Button::new("Fetch")).on_hover_text("git fetch --all --prune").clicked() {
                 act(ui.ctx(), folder, "Fetch", vec!["fetch".into(), "--all".into(), "--prune".into()]);
             }
         });
+        if let Some(why) = not_pushable(&repo) {
+            ui.label(RichText::new(why).small().weak());
+        }
         status_line(ui, running.as_deref(), said.as_ref());
         if let Some(web) = &repo.remote {
             let label = format!("{} · {}", git::forge(web).unwrap_or("Remote"), web.trim_start_matches("https://"));
@@ -208,6 +215,10 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
         }
     });
 
+    // Nothing to list before the first commit.
+    if repo.commits.is_empty() {
+        return;
+    }
     // The branches: a click switches.
     super::info::section(ui, "Branches", &repo.branches.len().to_string(), |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -248,6 +259,22 @@ fn account_line(ui: &mut egui::Ui, web: &str) {
             }
         }
     });
+}
+
+/// Pushing can work: a branch with a commit, and a remote to push it to.
+fn pushable(repo: &Repo) -> bool {
+    repo.branch.is_some() && !repo.commits.is_empty() && repo.has_origin
+}
+
+/// Why there is no Push, when there is none.
+fn not_pushable(repo: &Repo) -> Option<&'static str> {
+    if repo.commits.is_empty() {
+        Some("No commit yet: commit once to push.")
+    } else if !repo.has_origin {
+        Some("No remote yet: add one (origin) to push.")
+    } else {
+        None
+    }
 }
 
 fn letter(xy: &str, t: &style::Theme) -> (&'static str, Color32) {
@@ -394,7 +421,12 @@ pub(super) fn chip(ui: &mut egui::Ui, folder: &Path) {
     let button = egui::Button::image_and_text(style::image(icons::GIT_BRANCH, 12.0).tint(t.dim), label).frame_when_inactive(false);
     let running = job(folder);
     menu::show(ui, button, |ui| {
-        menu::heading(ui, "Branches");
+        ui.set_min_width(240.0);
+        if repo.branches.is_empty() {
+            menu::note(ui, "No commit yet: the branch starts with the first one.");
+        } else {
+            menu::heading(ui, "Branches");
+        }
         for b in &repo.branches {
             let item = menu::Item::new(&b.name).chosen(b.current);
             if item.show(ui).clicked() {
@@ -407,7 +439,7 @@ pub(super) fn chip(ui: &mut egui::Ui, folder: &Path) {
         menu::separator(ui);
         let id = new_branch_id(folder);
         let mut typed: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-        let field = menu::field(ui, &mut typed, "New branch from here", icons::PLUS, 80);
+        let field = menu::field(ui, &mut typed, "New branch", icons::PLUS, 80);
         let wanted = typed.trim().to_owned();
         if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && git::valid_branch(&wanted) {
             act(ui.ctx(), folder, &format!("New branch {wanted}"), vec!["switch".into(), "-c".into(), wanted]);
@@ -418,7 +450,10 @@ pub(super) fn chip(ui: &mut egui::Ui, folder: &Path) {
         }
         ui.data_mut(|d| d.insert_temp(id, typed));
         menu::separator(ui);
-        if repo.upstream.is_some() && menu::Item::new("Pull").icon(icons::ARROW_LEFT).note("--ff-only").show(ui).clicked() {
+        if let Some(job) = &running {
+            menu::note(ui, &format!("{job}…"));
+        }
+        if repo.upstream.is_some() && menu::Item::new("Pull").icon(icons::DOWNLOAD).show(ui).clicked() {
             act(ui.ctx(), folder, "Pull", vec!["pull".into(), "--ff-only".into()]);
             ui.close();
         }
@@ -427,7 +462,7 @@ pub(super) fn chip(ui: &mut egui::Ui, folder: &Path) {
         } else {
             ("Publish the branch", vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()])
         };
-        if repo.branch.is_some() && menu::Item::new(push).icon(icons::ARROW_UP).show(ui).clicked() {
+        if pushable(&repo) && menu::Item::new(push).icon(icons::ARROW_UP).show(ui).clicked() {
             act(ui.ctx(), folder, push, args);
             ui.close();
         }

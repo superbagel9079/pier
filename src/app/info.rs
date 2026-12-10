@@ -117,6 +117,10 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
                 ui.spacing_mut().item_spacing.y = 12.0;
                 // A sign-in going on (Pi asked for one, or a button): its code and progress on top, in every view.
                 super::accounts_page::sign_in_card(ui);
+                // Pi cloned a repository: work there, or stay.
+                if !new_page {
+                    clone_offer(ws, ui);
+                }
                 let tab = if new_page { None } else { ws.active_tab().map(|t| t.id) };
                 if view == View::Files {
                     match tab.and_then(|id| ws.tabs.iter().find(|t| t.id == id)) {
@@ -175,6 +179,92 @@ fn empty(ui: &mut egui::Ui) {
         ui.label(style::strong("Open a conversation"));
         ui.label(RichText::new("What Pi waits for, the files it changed and its context show here.").small().weak());
     });
+}
+
+/// The folder the active conversation's last successful `git clone` made, when it is a repository of its own
+/// (not the conversation's folder). Read once per new entry, not every frame.
+fn cloned(ui: &egui::Ui, tab: &Tab) -> Option<std::path::PathBuf> {
+    let entries = tab.t.entries();
+    let key = egui::Id::NULL.with(("cloned", tab.id));
+    if let Some((n, found)) = ui.data(|d| d.get_temp::<(usize, Option<std::path::PathBuf>)>(key))
+        && n == entries.len()
+    {
+        return found;
+    }
+    let found = entries
+        .iter()
+        .rev()
+        .filter(|e| e.kind == Kind::Tool && e.ok == Some(true))
+        .find_map(|e| {
+            let (name, args) = e.text.split_once(' ')?;
+            if !matches!(name, "bash" | "powershell") {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(args).ok()?;
+            pier::git::cloned_into(v.get("command")?.as_str()?, &tab.folder)
+        })
+        .filter(|p| p.join(".git").exists() && !pier::recent::same(p, &tab.folder));
+    ui.data_mut(|d| d.insert_temp(key, (entries.len(), found.clone())));
+    found
+}
+
+/// After Pi cloned a repository: continue this conversation in it, start a new one there, or stay here.
+fn clone_offer(ws: &mut Workspace, ui: &mut egui::Ui) {
+    let i = ws.active;
+    let Some(tab) = ws.tabs.get(i) else { return };
+    let Some(path) = cloned(ui, tab) else { return };
+    let dismissed = egui::Id::NULL.with(("clone offer done", tab.id, &path));
+    if ui.data(|d| d.get_temp::<bool>(dismissed).unwrap_or(false)) {
+        return;
+    }
+    let t = style::theme(ui);
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let session = tab.t.session_file().cloned();
+    let busy = tab.busy();
+    enum Choice {
+        Continue,
+        New,
+        Stay,
+    }
+    let mut choice = None;
+    section(ui, &format!("Pi cloned {name}"), "", |ui| {
+        ui.add(egui::Label::new(RichText::new(path.display().to_string()).small().monospace().color(t.dim)).wrap());
+        ui.label(RichText::new("Work in it as this conversation's project? Its Git view, files and restore points follow.").small());
+        ui.horizontal_wrapped(|ui| {
+            if session.is_some() {
+                let b = ui.add_enabled(!busy, style::primary(ui, "Continue there"));
+                let b = if busy {
+                    b.on_disabled_hover_text("When Pi has finished")
+                } else {
+                    b.on_hover_text("This conversation, carried over to it")
+                };
+                if b.clicked() {
+                    choice = Some(Choice::Continue);
+                }
+            }
+            if ui.button("New conversation there").clicked() {
+                choice = Some(Choice::New);
+            }
+            if ui.button("Stay here").clicked() {
+                choice = Some(Choice::Stay);
+            }
+        });
+    });
+    let Some(choice) = choice else { return };
+    ui.data_mut(|d| d.insert_temp(dismissed, true));
+    let wake = super::waker(ui.ctx());
+    match choice {
+        Choice::Continue => {
+            // Pi resumes a session in the folder it began in: a fork carries it over to the clone, and the
+            // conversation here closes (its file stays, in the history of the first project).
+            if let Some(file) = session {
+                ws.close(i);
+                ws.open(&path, pier::workspace::Launch::Fork(&file), wake);
+            }
+        }
+        Choice::New => ws.open(&path, pier::workspace::Launch::New, wake),
+        Choice::Stay => {}
+    }
 }
 
 /// A card with its title and, at its right, a dim note.

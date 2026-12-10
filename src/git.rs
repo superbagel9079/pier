@@ -23,6 +23,8 @@ pub struct Repo {
     pub graph: Vec<GraphRow>,
     /// The `origin` remote, as a web address when it is one ("https://github.com/owner/repo").
     pub remote: Option<String>,
+    /// There is an `origin` remote to push to (a web address or not).
+    pub has_origin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,8 +71,21 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
         let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
-        Err(said.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git failed").trim().to_owned())
+        Err(reason(&said))
     }
+}
+
+/// What git said went wrong, in a line: its first `fatal:` or `error:` (the cause; the last one is often only
+/// "failed to push some refs"), else its last line.
+fn reason(said: &str) -> String {
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let cause = lines.iter().find(|l| l.starts_with("fatal:")).or_else(|| lines.iter().find(|l| l.starts_with("error:"))).or(lines.last());
+    let line = cause.map_or("git failed", |l| l.trim_start_matches("fatal:").trim_start_matches("error:").trim());
+    let mut out = line.to_owned();
+    if let Some(first) = out.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    out
 }
 
 /// The repository `folder` is in; `Ok(None)` when it is in none.
@@ -94,7 +109,9 @@ pub fn read(folder: &Path) -> Result<Option<Repo>, String> {
     let log = git(&root, &["log", "--all", "--topo-order", &n, "--format=%H%x1f%P%x1f%h%x1f%cr%x1f%an%x1f%D%x1f%s"]).unwrap_or_default();
     repo.commits = log.lines().filter_map(commit).collect();
     repo.graph = graph(&repo.commits);
-    repo.remote = git(&root, &["remote", "get-url", "origin"]).ok().and_then(|u| web_address(u.trim()));
+    let origin = git(&root, &["remote", "get-url", "origin"]).ok();
+    repo.has_origin = origin.is_some();
+    repo.remote = origin.and_then(|u| web_address(u.trim()));
     Ok(Some(repo))
 }
 
@@ -235,6 +252,58 @@ pub fn forge(web: &str) -> Option<&'static str> {
     }
 }
 
+/// Where a shell command's `git clone` puts the repository: its folder argument, or the address's last part,
+/// from the folder the command `cd`s to before it (else `cwd`). `None` when the command clones nothing.
+pub fn cloned_into(command: &str, cwd: &Path) -> Option<PathBuf> {
+    // Options of `git clone` that take a value as the next word.
+    const VALUED: [&str; 12] =
+        ["-b", "--branch", "-o", "--origin", "--depth", "-c", "--config", "--reference", "-j", "--jobs", "-u", "--upload-pack"];
+    let mut base = cwd.to_path_buf();
+    for part in command.split(['\n', ';', '|']).flat_map(|p| p.split("&&")) {
+        let words: Vec<String> = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_owned()).collect();
+        let Some(first) = words.first() else { continue };
+        if (first == "cd" || first.eq_ignore_ascii_case("set-location")) && words.len() >= 2 {
+            let to = PathBuf::from(words[1..].join(" ").trim_start_matches("/d ").trim());
+            base = if to.is_absolute() { to } else { base.join(to) };
+            continue;
+        }
+        // git [-C dir] clone ...
+        let mut i = 0;
+        if !first.eq_ignore_ascii_case("git") && !first.to_ascii_lowercase().ends_with("git.exe") {
+            continue;
+        }
+        i += 1;
+        let mut at = base.clone();
+        while i + 1 < words.len() && words[i] == "-C" {
+            at = at.join(&words[i + 1]);
+            i += 2;
+        }
+        if words.get(i).map(String::as_str) != Some("clone") {
+            continue;
+        }
+        let mut plain = vec![];
+        let mut k = i + 1;
+        while k < words.len() {
+            let w = &words[k];
+            if VALUED.contains(&w.as_str()) {
+                k += 2;
+                continue;
+            }
+            if !w.starts_with('-') {
+                plain.push(w.clone());
+            }
+            k += 1;
+        }
+        let url = plain.first()?;
+        let dir = match plain.get(1) {
+            Some(d) => PathBuf::from(d),
+            None => PathBuf::from(url.trim_end_matches('/').rsplit(['/', ':', '\\']).next()?.trim_end_matches(".git")),
+        };
+        return Some(if dir.is_absolute() { dir } else { at.join(dir) });
+    }
+    None
+}
+
 /// A branch name git takes: no spaces, no `..`, none of `~^:?*[\`, not starting with `-` or ending with `.lock`.
 pub fn valid_branch(name: &str) -> bool {
     !name.is_empty()
@@ -284,6 +353,46 @@ mod tests {
         );
         assert_eq!((r.branch.as_deref(), r.ahead, r.behind), (Some("main"), 2, 1));
         assert_eq!(r.changed, vec![(" M".to_owned(), "src/lib.rs".to_owned()), ("??".to_owned(), "new.txt".to_owned())]);
+    }
+
+    #[test]
+    fn a_clone_says_where_it_goes() {
+        let here = Path::new("C:/work/test");
+        assert_eq!(cloned_into("git clone https://github.com/acme/shop.git", here), Some(PathBuf::from("C:/work/test/shop")));
+        assert_eq!(
+            cloned_into("cd C:/Users/me/Documents && git clone https://github.com/acme/shop.git", here),
+            Some(PathBuf::from("C:/Users/me/Documents/shop"))
+        );
+        assert_eq!(
+            cloned_into("git clone --depth 1 -b dev git@github.com:acme/shop.git app", here),
+            Some(PathBuf::from("C:/work/test/app"))
+        );
+        assert_eq!(cloned_into("git clone https://x.org/a/b C:/elsewhere/b2", here), Some(PathBuf::from("C:/elsewhere/b2")));
+        assert_eq!(cloned_into("git status", here), None);
+        assert_eq!(cloned_into("echo git clone", here), None);
+    }
+
+    #[test]
+    fn git_says_why_in_one_line() {
+        let push = "fatal: your current branch 'master' does not have any commits yet
+error: src refspec HEAD does not match any
+error: failed to push some refs to 'origin'
+";
+        assert_eq!(reason(push), "Your current branch 'master' does not have any commits yet");
+        assert_eq!(
+            reason(
+                "error: a
+error: failed to push some refs"
+            ),
+            "A"
+        );
+        assert_eq!(
+            reason(
+                "Already up to date.
+"
+            ),
+            "Already up to date."
+        );
     }
 
     #[test]
