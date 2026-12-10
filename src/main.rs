@@ -18,8 +18,15 @@ fn main() -> eframe::Result {
         // the one DXGI swap chain with an alpha channel. Solid keeps the plain one, as before.
         // Without Windows' transparency effects, Windows would fill it with grey: opaque.
         let see_through = settings.material.see_through() && renderer == Renderer::Wgpu && app::window::transparency_effects();
-        let viewport = eframe::egui::ViewportBuilder::default().with_decorations(false).with_transparent(see_through);
+        let viewport = eframe::egui::ViewportBuilder::default()
+            .with_decorations(false)
+            .with_transparent(see_through)
+            // Below this, a conversation's composer and a page's bar no longer fit.
+            .with_min_inner_size([640.0, 420.0]);
         let mut options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
+        // One frame queued, not two: what the hand does shows a frame sooner (Pier's frames are light). Through
+        // DirectComposition, Windows' compositor adds one more of its own.
+        options.wgpu_options.surface = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
         if see_through && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
             setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }

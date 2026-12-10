@@ -21,6 +21,42 @@ pub enum Node {
     Split { across: bool, ratio: f32, a: Box<Node>, b: Box<Node> },
 }
 
+/// The least a pane gets where the room allows: a conversation's composer fits, a page's bar too.
+const MIN_W: f32 = 340.0;
+const MIN_H: f32 = 220.0;
+
+impl Node {
+    /// Each pane at least MIN_W across and MIN_H down in `room` (halves where even that does not fit).
+    fn fit(&mut self, room: Vec2) {
+        if let Node::Split { across, ratio, a, b } = self {
+            let span = if *across { room.x } else { room.y };
+            let least = ((if *across { MIN_W } else { MIN_H }) / span.max(1.0)).min(0.5);
+            *ratio = ratio.clamp(least, 1.0 - least);
+            let (ra, rb) = if *across {
+                (vec2(room.x * *ratio, room.y), vec2(room.x * (1.0 - *ratio), room.y))
+            } else {
+                (vec2(room.x, room.y * *ratio), vec2(room.x, room.y * (1.0 - *ratio)))
+            };
+            a.fit(ra);
+            b.fit(rb);
+        }
+    }
+
+    /// Whether `room` is too small for this layout's panes side by side or above one another.
+    fn cramped(&self, room: Vec2) -> bool {
+        match self {
+            Node::Leaf(_) => false,
+            Node::Split { across, a, b, .. } => {
+                let (span, least) = if *across { (room.x, MIN_W * 0.8) } else { (room.y, MIN_H * 0.8) };
+                span < 2.0 * least || {
+                    let half = if *across { vec2(room.x / 2.0, room.y) } else { vec2(room.x, room.y / 2.0) };
+                    a.cramped(half) || b.cramped(half)
+                }
+            }
+        }
+    }
+}
+
 /// Where on a pane something is dropped: an edge opens it there, the middle takes the pane's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Zone {
@@ -432,6 +468,28 @@ fn glided(ctx: &egui::Context, id: u64, to: Rect, secs: f32) -> Rect {
     Rect::from_min_max(pos2(g("x0", to.min.x), g("y0", to.min.y)), pos2(g("x1", to.max.x), g("y1", to.max.y)))
 }
 
+/// A new pane comes in from the edge it is against, as the others make room: from nothing there, so no two panes
+/// ever overlap on the way. Not against an edge (or alone): it lands.
+fn arrive(ctx: &egui::Context, id: u64, to: Rect) {
+    let (left, right) = (to.min.x <= 0.001, to.max.x >= 0.999);
+    let (top, bottom) = (to.min.y <= 0.001, to.max.y >= 0.999);
+    let mut from = to;
+    if right && !left {
+        from.min.x = 1.0;
+    } else if left && !right {
+        from.max.x = 0.0;
+    } else if bottom && !top {
+        from.min.y = 1.0;
+    } else if top && !bottom {
+        from.max.y = 0.0;
+    } else {
+        return land(ctx, id);
+    }
+    for (k, v) in [("x0", from.min.x), ("y0", from.min.y), ("x1", from.max.x), ("y1", from.max.y)] {
+        motion::place(ctx, egui::Id::NULL.with(("pane share", id, k)), v);
+    }
+}
+
 /// Lands a pane's share where it is going, with no move: it was not in sight.
 fn land(ctx: &egui::Context, id: u64) {
     for k in ["x0", "y0", "x1", "y1"] {
@@ -453,7 +511,7 @@ impl PierApp {
     fn sync_panes(&mut self) {
         let Some(mut node) = self.panes.take() else { return };
         for id in node.leaves() {
-            if !self.is_conversation(id) && self.file_index(id).is_none() {
+            if !self.is_conversation(id) && self.file_index(id).is_none() && self.browsers.index(id).is_none() {
                 match node.without(id) {
                     Some(n) => node = n,
                     None => return,
@@ -486,6 +544,35 @@ impl PierApp {
         self.panes = Some(base.dropped(id, self.pane_focus_id(), zone));
     }
 
+    /// A browser tab shown: beside the active conversation, on its right (in the last pane when four show already).
+    pub(super) fn show_browser(&mut self, id: u64) {
+        self.file_shown = None;
+        self.new_page = None;
+        if self.ws.tabs.is_empty() || self.in_pane(id) {
+            return;
+        }
+        self.open_in_pane(id, Zone::Right);
+        if !self.in_pane(id) {
+            let mut node = self.layout();
+            let active = self.pane_focus_id();
+            if let Some(&last) = node.leaves().iter().rev().find(|&&l| l != active) {
+                node.replace(last, id);
+                self.panes = Some(node);
+            }
+        }
+    }
+
+    /// A new browser tab, beside the active conversation, its address field ready to type in.
+    pub(super) fn new_browser(&mut self, ctx: &egui::Context, url: &str) {
+        let id = self.browsers.open(ctx, url);
+        self.show_browser(id);
+    }
+
+    pub(super) fn close_browser(&mut self, id: u64) {
+        self.close_pane(id);
+        self.browsers.close(id);
+    }
+
     /// `id`'s pane closed, its neighbour taking the room.
     pub(super) fn close_pane(&mut self, id: u64) {
         self.panes = self.panes.take().and_then(|n| n.without(id));
@@ -505,7 +592,8 @@ impl PierApp {
             icon: if super::files_view::is_markdown(&f.path) { icons::FILE_TEXT } else { icons::FILE_CODE },
             dot: None,
         });
-        talks.chain(files).collect()
+        let pages = self.browsers.pages.iter().map(|p| Shown { id: p.id, title: p.title(), icon: icons::GLOBE, dot: None });
+        talks.chain(files).chain(pages).collect()
     }
 
     fn is_conversation(&self, id: u64) -> bool {
@@ -610,7 +698,14 @@ impl PierApp {
                 self.sync_panes();
             }
         }
-        let shown = plan.clone().unwrap_or_else(|| self.layout());
+        let mut shown = plan.clone().unwrap_or_else(|| self.layout());
+        // Too little room for the panes side by side: the active one alone, the others wait in their tabs.
+        if plan.is_none() && shown.cramped(room.size()) {
+            let leaves = shown.leaves();
+            let active = self.pane_focus_id();
+            shown = Node::Leaf(if leaves.contains(&active) { active } else { leaves[0] });
+        }
+        shown.fit(room.size());
         let many = shown.leaves().len() > 1;
         let mut cuts = Vec::new();
         shown.cuts(UNIT, &mut Vec::new(), &mut cuts);
@@ -629,11 +724,27 @@ impl PierApp {
         let choices = self.choices(ui.visuals());
         super::search::keys_to(&ctx, if many { hovered.or(Some(active)) } else { None });
         let (mut focus, mut close, mut choose, mut lift) = (None, None, None, None);
-        for (id, share) in &placed {
-            if !seen.contains(id) {
-                land(&ctx, *id);
-            }
-            let rect = on_screen(room, glided(&ctx, *id, *share, secs));
+        let rects: Vec<Rect> = placed
+            .iter()
+            .map(|(id, share)| {
+                if !seen.contains(id) {
+                    // Panes were in sight: this one comes in beside them. None (Pier opening): it is just there.
+                    if seen.is_empty() || resizing {
+                        land(&ctx, *id);
+                    } else {
+                        arrive(&ctx, *id, *share);
+                    }
+                }
+                on_screen(room, glided(&ctx, *id, *share, secs))
+            })
+            .collect();
+        // While panes move, a page (a window over Pier's) would sit where its pane is going, over the others: it shows
+        // once they are in place.
+        let moving = placed.iter().zip(&rects).any(|((_, share), r)| {
+            let to = on_screen(room, *share);
+            (r.min - to.min).length() > 0.5 || (r.max - to.max).length() > 0.5
+        });
+        for ((id, _), rect) in placed.iter().zip(rects.iter().copied()) {
             if rect.right() < room.right() - 0.5 {
                 ui.painter().vline(rect.right() + 0.5, rect.y_range(), egui::Stroke::new(1.0, t.line));
             }
@@ -688,6 +799,15 @@ impl PierApp {
                     let diffs = tab.map(|t| super::files_view::pi_diffs(t.t.entries(), &t.folder, &self.files[j].path)).unwrap_or_default();
                     // Escape does not close it here: Escape is the other panes' too; its × does.
                     super::files_view::show(&mut self.files[j], ui, &diffs, false);
+                } else if let Some(k) = self.browsers.index(*id) {
+                    // Pi drives every page of the browser: the band shows on each.
+                    let driver = self.ws.tabs.iter().position(super::browser::driving);
+                    let title = driver.map(|i| self.ws.tabs[i].title());
+                    if super::browser::show(&mut self.browsers.pages[k], ui, title.as_deref(), !moving)
+                        && let Some(i) = driver
+                    {
+                        self.ws.tabs[i].stop();
+                    }
                 }
             });
         }
@@ -713,7 +833,10 @@ impl PierApp {
                 {
                     let to = if *across { (p.x - node.left()) / node.width() } else { (p.y - node.top()) / node.height() };
                     if let Some(panes) = self.panes.as_mut() {
-                        panes.set_ratio(path, to.clamp(0.2, 0.8));
+                        // Each side keeps room for a conversation's composer: 340 px across, 220 down, at least.
+                        let span = if *across { node.width() } else { node.height() };
+                        let least = (if *across { 340.0 } else { 220.0 } / span.max(1.0)).clamp(0.2, 0.5);
+                        panes.set_ratio(path, to.clamp(least, 1.0 - least));
                     }
                 }
             }

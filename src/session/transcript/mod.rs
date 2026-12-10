@@ -54,7 +54,8 @@ pub struct Entry {
     pub before: Option<String>,
     /// For a tool call that needed a permission: who allowed it ("allowed by you", "allowlist", a mode's name).
     pub allowed: Option<String>,
-    /// For a message of the user's: the images sent with it, base64 (shared, so copies of the entry stay cheap).
+    /// For a message of the user's: the images sent with it; for a tool's result: the pictures it gave Pi (a
+    /// screenshot). Base64, shared, so copies of the entry stay cheap.
     pub images: Vec<std::sync::Arc<str>>,
 }
 
@@ -519,7 +520,8 @@ impl Transcript {
             }
             Event::ToolExecutionEnd { tool_call_id, tool_name, is_error, result } => {
                 let patch = result.as_ref().and_then(|r| patch_of(&r.details));
-                self.tool_result(tool_call_id.as_deref(), tool_name, *is_error, patch);
+                let images = result.as_ref().map(|r| r.content.images()).unwrap_or_default();
+                self.tool_result(tool_call_id.as_deref(), tool_name, *is_error, patch, images);
             }
             Event::QueueUpdate { steering, follow_up } => self.queued = items(steering, follow_up),
             Event::AutoRetryStart { attempt } => {
@@ -643,8 +645,8 @@ impl Transcript {
                         self.push(Kind::Error, error_message.unwrap_or_else(|| "provider error".into()));
                     }
                 }
-                Ok(HistoryMessage::ToolResult { tool_call_id, tool_name, is_error, details }) => {
-                    self.tool_result(tool_call_id.as_deref(), &tool_name, is_error, patch_of(&details));
+                Ok(HistoryMessage::ToolResult { tool_call_id, tool_name, is_error, details, content }) => {
+                    self.tool_result(tool_call_id.as_deref(), &tool_name, is_error, patch_of(&details), content.images());
                 }
                 Ok(HistoryMessage::Other) => {}
                 Err(e) => {
@@ -731,7 +733,7 @@ impl Transcript {
 
     /// A tool finished: marks its call entry and adds a result line tagged with the call id.
     /// An edit's exact patch goes on the result line, where the transcript shows it.
-    fn tool_result(&mut self, id: Option<&str>, tool_name: &str, is_error: bool, patch: Option<String>) {
+    fn tool_result(&mut self, id: Option<&str>, tool_name: &str, is_error: bool, patch: Option<String>, images: Vec<std::sync::Arc<str>>) {
         if let Some(id) = id
             && let Some(call) = self.entries.iter_mut().rev().find(|e| e.tool_id.as_deref() == Some(id) && e.ok.is_none())
         {
@@ -744,6 +746,7 @@ impl Transcript {
         let patch = patch.map(|p| diff::cap_lines(p, PATCH_MAX_LINES));
         self.entries[i].diff_counts = patch.as_deref().map(diff::counts).unwrap_or_default();
         self.entries[i].diff = patch;
+        self.entries[i].images = images;
     }
 
     fn apply_stream(&mut self, e: &StreamEvent) {

@@ -107,9 +107,17 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                             style::quiet(ui);
                             ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
                             if let Some(mode) = tab.mode().map(str::to_owned) {
-                                super::status_bar::mode_menu(tab, ui, &mode);
-                                super::status_bar::model_menu(tab, ui);
-                                super::status_bar::thinking_menu(tab, ui);
+                                // A narrow pane keeps what fits beside the send button: thinking goes first, then the model.
+                                let room = ui.available_width();
+                                if room >= 250.0 {
+                                    super::status_bar::mode_menu(tab, ui, &mode);
+                                }
+                                if room >= 380.0 {
+                                    super::status_bar::model_menu(tab, ui);
+                                }
+                                if room >= 560.0 {
+                                    super::status_bar::thinking_menu(tab, ui);
+                                }
                             } else if tab.t.state() != State::Crashed {
                                 // Pi starting: nothing is sent before Pier's approval extension reports in.
                                 let t = style::theme(ui);

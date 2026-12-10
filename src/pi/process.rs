@@ -31,12 +31,19 @@ pub struct Process {
 
 /// `pi` on Windows is a .ps1/.cmd shim: run node and the launcher directly so no cmd.exe sits in between.
 // shortcut: paths are the default managed-install ones, add a setting when another install layout shows up.
+/// The address of Pier's browser for Pi (`PIER_BROWSER`), set once Pier listens for it: Pi's `pier-browser`
+/// server drives the page in Pier's pane through it.
+pub static BROWSER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn pi_command() -> process::Command {
     let home = super::sessions::home();
     let launcher = home.join(".pi/agent/bin/pi-launcher.js");
     let bundled_node = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("pi-node/current/node.exe");
     let mut cmd = process::Command::new(if bundled_node.is_file() { bundled_node } else { PathBuf::from("node") });
     cmd.arg(launcher);
+    if let Some(endpoint) = BROWSER.get() {
+        cmd.env("PIER_BROWSER", endpoint);
+    }
     cmd
 }
 

@@ -128,9 +128,65 @@ pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32, secs: f32) -> f32 {
     value
 }
 
+/// The glide `id` set at `value`: its next call moves from there, as if it had been there all along.
+pub fn place(ctx: &egui::Context, id: egui::Id, value: f32) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(id, Glide { from: value, to: value, start: now }));
+}
+
 /// The glide `id` forgotten: its next call lands on its target, with no move.
 pub fn land(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<Glide>(id));
+}
+
+/// The wheel, without its jumps: what egui hands on moves at once (no added delay) up to a speed well above a quick
+/// scroll; only a burst beyond it (a free-spinning wheel, thousands of points in a frame) is spread over the next
+/// frames, easing out over a tenth of a second, instead of jumping there in one frame.
+/// Called once per pass, before anything reads the wheel.
+pub fn ease_wheel(ctx: &egui::Context) {
+    let id = egui::Id::NULL.with("eased wheel");
+    let mut g: WheelGlide = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    // The real time since the last frame: a late frame moves as far as the time that passed.
+    let (given, dt, height) = ctx.input(|i| (i.smooth_scroll_delta, i.unstable_dt.clamp(0.001, 0.05), i.content_rect().height()));
+    let out = g.step(given, dt, height);
+    ctx.input_mut(|i| i.smooth_scroll_delta = out);
+    // For the frame meter: what egui gave, and what went on.
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("wheel seen"), (given.y, out.y)));
+    ctx.data_mut(|d| d.insert_temp(id, g));
+    if g.left != egui::Vec2::ZERO {
+        ctx.request_repaint();
+    }
+}
+
+/// What the wheel asked for beyond what a frame takes, still to cover.
+#[derive(Clone, Copy, Default, Debug)]
+struct WheelGlide {
+    left: egui::Vec2,
+}
+
+impl WheelGlide {
+    /// Up to this speed, everything moves at once (points per second). A quick scroll measured at 240 Hz: about
+    /// 9,000; a hard one, 50,000; a free-spinning wheel's burst, hundreds of thousands.
+    const AT_ONCE: f32 = 24_000.0;
+    /// Beyond it, what is left eases out over about this long (seconds).
+    const SPREAD: f32 = 0.1;
+
+    /// `given` more asked for, over a frame of `dt` seconds in a window `height` tall: how far to move now.
+    fn step(&mut self, given: egui::Vec2, dt: f32, height: f32) -> egui::Vec2 {
+        let mut out = egui::Vec2::ZERO;
+        for d in 0..2 {
+            // Turned the other way: what was left of the last spin goes.
+            if given[d] * self.left[d] < 0.0 {
+                self.left[d] = 0.0;
+            }
+            // No more than two screens ahead, or a long spin would keep going long after the hand stopped.
+            self.left[d] = (self.left[d] + given[d]).clamp(-2.0 * height, 2.0 * height);
+            let top = (Self::AT_ONCE * dt).max(self.left[d].abs() * dt / Self::SPREAD);
+            out[d] = self.left[d].clamp(-top, top);
+            self.left[d] -= out[d];
+        }
+        out
+    }
 }
 
 /// What lights under the pointer: comes in quickly (120 ms), leaves slower (220 ms), from wherever it was, so
@@ -155,6 +211,35 @@ pub fn entrance(ctx: &egui::Context, since: f64, delay: f32, secs: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use super::WheelGlide;
+
+    #[test]
+    fn a_quick_scroll_moves_at_once_and_a_burst_is_spread() {
+        let dt = 1.0 / 240.0;
+        let mut g = WheelGlide::default();
+        // A quick scroll, 50 points a frame at 240 Hz: no delay at all.
+        for _ in 0..20 {
+            assert_eq!(g.step(egui::vec2(0.0, 50.0), dt, 1000.0).y, 50.0);
+        }
+        // A free-spinning wheel's burst: spread over frames, all of it, none of them a jump.
+        let mut steps = vec![];
+        for frame in 0..240 {
+            let given = if frame == 0 { egui::vec2(0.0, 1800.0) } else { egui::Vec2::ZERO };
+            steps.push(g.step(given, dt, 1000.0).y);
+        }
+        assert!((steps.iter().sum::<f32>() - 1800.0).abs() < 0.01, "all of it, no more");
+        assert!(steps.iter().all(|s| *s < 120.0), "no jump: {steps:?}");
+        assert!(steps.iter().filter(|s| **s > 0.0).count() < 60, "over a quarter second at most");
+    }
+
+    #[test]
+    fn turning_the_wheel_back_drops_what_was_left() {
+        let mut g = WheelGlide::default();
+        g.step(egui::vec2(0.0, 600.0), 1.0 / 60.0, 900.0);
+        let out = g.step(egui::vec2(0.0, -40.0), 1.0 / 60.0, 900.0);
+        assert!(out.y <= 0.0 && g.left.y <= 0.0, "{out:?} {g:?}");
+    }
+
     use super::*;
 
     #[test]

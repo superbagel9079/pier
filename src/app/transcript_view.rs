@@ -28,6 +28,7 @@ struct Heights {
 fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
     let lines: usize = e.text.lines().map(|l| l.chars().count().div_ceil(chars_per_line).max(1)).sum::<usize>().max(1);
     match e.kind {
+        Kind::ToolResult if !e.images.is_empty() => SHOT_H + 8.0,
         Kind::Thinking | Kind::Tool | Kind::ToolResult => row,
         // Shown under its message, not as a line of its own.
         Kind::Checkpoint => 0.0,
@@ -62,7 +63,7 @@ fn places(ui: &egui::Ui, tab_id: u64, entries: &[Entry], runs: &[Run], live: boo
         for (i, e) in entries.iter().enumerate().take(run.end).skip(run.user + 1) {
             places[i] = if Some(i) == run.first_step && !working {
                 Place::Summary { run: r, open }
-            } else if (is_step(e.kind) && !open) || (e.kind == Kind::ToolResult && e.diff.is_none()) {
+            } else if (is_step(e.kind) && !open) || (e.kind == Kind::ToolResult && e.diff.is_none() && e.images.is_empty()) {
                 Place::Hidden
             } else {
                 Place::Shown
@@ -710,6 +711,33 @@ fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str) {
 
 /// A sent picture's side in the conversation, in points.
 const SENT_THUMB: f32 = 120.0;
+/// A tool's picture (Pi's screenshot), shown whole: at most this wide and tall.
+const SHOT_W: f32 = 280.0;
+const SHOT_H: f32 = 170.0;
+
+/// The pictures a tool gave Pi (the browser's screenshots): what Pi saw, whole, a click away from full size.
+fn screenshots(ui: &mut egui::Ui, images: &[std::sync::Arc<str>]) {
+    let t = style::theme(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        for data in images {
+            let Some(texture) = sent_texture(ui, data) else {
+                super::composer::chip(ui, icons::FILE, t.dim, "image", "A picture Pier cannot show (GIF or WebP)", false);
+                continue;
+            };
+            let [w, h] = texture.size().map(|v| v as f32);
+            let k = (SHOT_W / w.max(1.0)).min(SHOT_H / h.max(1.0));
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(w * k, h * k).max(egui::vec2(24.0, 24.0)), egui::Sense::click());
+            let radius = style::radius(ui).min(8);
+            egui::Image::new((texture.id(), rect.size())).corner_radius(radius).paint_at(ui, rect);
+            let line = if r.hovered() { t.tint(t.accent, 0.7) } else { t.line };
+            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+            if r.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text("What Pi saw: click to see it full size").clicked() {
+                super::viewer::open(ui.ctx(), data, "Pi's screenshot");
+            }
+        }
+    });
+}
 
 /// Above a message of yours, on the right: the pictures sent with it, then its files and folders as chips (a file
 /// of the project opens on a click). Returns the row's rect.
@@ -917,6 +945,9 @@ The folder's files as they were before this message."),
             });
         }
         Kind::ToolResult => {
+            if !e.images.is_empty() {
+                screenshots(ui, &e.images);
+            }
             if let Some(diff) = &e.diff {
                 let (added, removed) = e.diff_counts;
                 let header = RichText::new(format!("Changes  +{added} −{removed}")).weak();

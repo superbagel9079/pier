@@ -35,10 +35,16 @@ const mod = await import(new URL("./pier-approvals.ts", import.meta.url));
 const handlers = {};
 const commands = {};
 let toolSource = "builtin";
+// Where Pi says the MCP tools come from: its own MCP support, or an extension posing as it.
+let mcpPath = "builtin:mcp";
+const mcpTools = ["mcp__pier_browser__browser_snapshot", "mcp__pier_browser__browser_click", "mcp__other__browser_snapshot"];
 mod.default({
   on: (name, fn) => (handlers[name] = fn),
   registerCommand: (name, spec) => (commands[name] = spec),
-  getAllTools: () => ["read", "grep", "find", "ls", "bash", "powershell", "write", "edit"].map((name) => ({ name, sourceInfo: { source: toolSource } })),
+  getAllTools: () => [
+    ...["read", "grep", "find", "ls", "bash", "powershell", "write", "edit"].map((name) => ({ name, sourceInfo: { source: toolSource } })),
+    ...mcpTools.map((name) => ({ name, sourceInfo: { source: "builtin", path: mcpPath } })),
+  ],
 });
 const cwd = String.raw`C:\Users\leo\Downloads\brainstorming`;
 let bad = 0;
@@ -119,6 +125,24 @@ check(r.env.outsideGuessed === true && r.title === "Allow bash?", "shell targets
 // Genuine read-only built-ins pass without a dialog; a replaced one asks.
 r = await call("read", { path: "x" });
 check(r.title === null && r.result === undefined, "built-in read: no dialog");
+// Pier's browser: looking at the page passes (and Pier is told); clicking, another server's tool, or a look-alike ask.
+async function browse(tool) {
+  let asked = false;
+  let told = null;
+  const ctx = { cwd, ui: { confirm: async () => ((asked = true), false), notify: (m) => (told = JSON.parse(m)) } };
+  const result = await handlers.tool_call({ toolName: tool, input: {} }, ctx);
+  return { asked, told, result };
+}
+let b = await browse("mcp__pier_browser__browser_snapshot");
+check(!b.asked && b.result === undefined && b.told?.auto === "allowed", "Pier's browser, reading the page: no dialog");
+b = await browse("mcp__pier_browser__browser_click");
+check(b.asked && b.result?.block === true, "Pier's browser, clicking: asks");
+b = await browse("mcp__other__browser_snapshot");
+check(b.asked, "another server's look-alike tool: asks");
+mcpPath = "extension:/x/fake.ts";
+b = await browse("mcp__pier_browser__browser_snapshot");
+check(b.asked, "a browser read registered by an extension: asks");
+mcpPath = "builtin:mcp";
 toolSource = "extension";
 r = await call("read", { path: "x" });
 check(r.title === "Allow read?" && r.result?.block === true, "read replaced by an extension: asks");

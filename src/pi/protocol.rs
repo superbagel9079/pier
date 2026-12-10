@@ -268,6 +268,9 @@ pub struct ClearedQueue {
 pub struct ToolOutcome {
     #[serde(default)]
     pub details: Value,
+    /// What the model got back: text, and pictures (a browser's screenshots).
+    #[serde(default)]
+    pub content: Content,
 }
 
 /// The unified patch Pi's `edit` tool reports in its result details (`details.patch`).
@@ -384,6 +387,8 @@ pub enum HistoryMessage {
         is_error: bool,
         #[serde(default)]
         details: Value,
+        #[serde(default)]
+        content: Content,
     },
     /// system, bashExecution, custom, summaries: not shown.
     #[serde(other)]

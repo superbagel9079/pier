@@ -556,3 +556,19 @@ fn runs_group_steps_and_say_what_they_did() {
     assert_eq!(step_verb("bash"), "Ran");
     assert_eq!(step_verb("mcp__x"), "mcp__x");
 }
+
+#[test]
+fn a_tools_pictures_stay_on_its_result() {
+    let mut t = Transcript::default();
+    feed(
+        &mut t,
+        &[
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"s1","toolName":"mcp__pier_browser__browser_take_screenshot"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"s1","toolName":"mcp__pier_browser__browser_take_screenshot","isError":false,"result":{"content":[{"type":"text","text":"Took it"},{"type":"image","data":"iVBORw0K","mimeType":"image/png"}],"details":{}}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"b1","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"ok"}],"details":{}}}"#,
+        ],
+    );
+    let shot = t.entries.iter().find(|e| e.kind == Kind::ToolResult && e.tool_id.as_deref() == Some("s1")).unwrap();
+    assert_eq!(shot.images.iter().map(|i| &**i).collect::<Vec<_>>(), ["iVBORw0K"]);
+    assert!(t.entries.iter().find(|e| e.tool_id.as_deref() == Some("b1")).unwrap().images.is_empty());
+}

@@ -8,6 +8,7 @@ use pier::session::diff::{LineKind, classify};
 pub fn show(ui: &mut egui::Ui, id: impl egui::AsIdSalt, diff: &str, max_height: f32) {
     let lines = classify(diff);
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    let mark = super::style::paint_mark(ui);
     let out = egui::ScrollArea::both().id_salt(id).max_height(max_height).auto_shrink([false, true]).show_rows(
         ui,
         row_height,
@@ -28,5 +29,6 @@ pub fn show(ui: &mut egui::Ui, id: impl egui::AsIdSalt, diff: &str, max_height: 
             }
         },
     );
+    super::style::fade_scrolled(ui, mark, &out, super::style::EDGE_FADE);
     super::style::scroll_rail(ui, &out, [true, true]);
 }

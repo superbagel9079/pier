@@ -97,13 +97,14 @@ impl PierApp {
         let (shown, room) = (self.pane_count(), self.pane_count() < super::panes::MOST);
         let in_pane: Vec<bool> = self.ws.tabs.iter().map(|t| self.in_pane(t.id)).collect();
         let (mut select_file, mut close_file) = (None, None);
+        let (mut select_page, mut close_page, mut new_browser) = (None, None, false);
         // The hairline under the strip takes its last pixel: a bottom margin of one keeps the tabs centred between the
         // two lines, TAB_GAP above and below.
         let height = TAB_H + 2.0 * TAB_GAP + 1.0;
         let margin = egui::Margin { left: 12, right: 12, top: 0, bottom: 1 };
         let strip = egui::Panel::top("tabs").exact_size(height).frame(style::clear(margin)).show(ui, |ui| {
             // The tabs share the strip, so + stays in sight: 180 px of title at most, 60 at least.
-            let count = self.ws.tabs.len() + self.files.len() + usize::from(new_page);
+            let count = self.ws.tabs.len() + self.files.len() + self.browsers.pages.len() + usize::from(new_page);
             let max_title = ((ui.available_width() - 40.0) / count.max(1) as f32 - 64.0).clamp(60.0, 180.0);
             egui::ScrollArea::horizontal()
                 .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
@@ -184,6 +185,32 @@ Drag it beside a conversation to see both",
                                 close_file = Some(j);
                             }
                         }
+                        // The browser tabs: each in a pane beside a conversation.
+                        for page in &self.browsers.pages {
+                            let title = page.title();
+                            let active = self.in_pane(page.id) && !new_page && self.file_shown.is_none();
+                            let (r, closed) = tab_item(ui, page.id, icons::GLOBE, &title, max_title, active, true, None, false);
+                            if r.drag_started()
+                                && let Some(at) = r.interact_pointer_pos()
+                            {
+                                lifted = Some((page.id, title.clone(), r.rect, at));
+                            }
+                            let url = page.url();
+                            let r = r.tip(if url.is_empty() {
+                                title.clone()
+                            } else {
+                                format!(
+                                    "{title}
+{url}"
+                                )
+                            });
+                            if r.clicked() && !closed {
+                                select_page = Some(page.id);
+                            }
+                            if closed {
+                                close_page = Some(page.id);
+                            }
+                        }
                         if new_page {
                             let (_, closed) = tab_item(
                                 ui,
@@ -198,7 +225,31 @@ Drag it beside a conversation to see both",
                             );
                             cancel = closed;
                         }
-                        add = style::icon_button(ui, icons::PLUS, "New conversation (Ctrl+T)", false).clicked();
+                        // A click that adds a tab moves these buttons: the one that slides under the pointer stays
+                        // unlit and deaf until the pointer moves (a second click must not open something else).
+                        let still_id = egui::Id::NULL.with("tab buttons still");
+                        let pointer = ui.input(|i| i.pointer.latest_pos());
+                        let still = ui.data(|d| d.get_temp::<egui::Pos2>(still_id)).is_some_and(|p| Some(p) == pointer);
+                        if !still {
+                            ui.data_mut(|d| d.remove::<egui::Pos2>(still_id));
+                        }
+                        let button = |ui: &mut egui::Ui, icon, hint: &str| {
+                            if still {
+                                style::icon_still(ui, icon);
+                                false
+                            } else {
+                                style::icon_button(ui, icon, hint, false).clicked()
+                            }
+                        };
+                        add = button(ui, icons::PLUS, "New conversation (Ctrl+T)");
+                        if !self.ws.tabs.is_empty() {
+                            new_browser = button(ui, icons::GLOBE, "New browser tab, beside the conversation");
+                        }
+                        if (add || new_browser)
+                            && let Some(p) = pointer
+                        {
+                            ui.data_mut(|d| d.insert_temp(still_id, p));
+                        }
                     });
                 });
         });
@@ -216,6 +267,15 @@ Drag it beside a conversation to see both",
             } else {
                 self.show_file(j);
             }
+        }
+        if let Some(id) = select_page {
+            self.show_browser(id);
+        }
+        if let Some(id) = close_page {
+            self.close_browser(id);
+        }
+        if new_browser {
+            self.new_browser(ui.ctx(), "");
         }
         if let Some(j) = close_file {
             self.close_file(j, true);

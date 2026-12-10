@@ -8,6 +8,15 @@ import { fileURLToPath } from "node:url";
 
 // Built-in tools that only read. Skipped only when they are still Pi's own (an extension can replace one by name).
 const READ_ONLY = new Set(["read", "grep", "find", "ls"]);
+// Tools of Pier's browser (its `pier-browser` MCP server) that only look at the page: they change nothing, here or
+// on the site, so they run without asking. Clicking, typing and opening pages still ask.
+const BROWSER_READS = new Set([
+	"browser_snapshot",
+	"browser_take_screenshot",
+	"browser_console_messages",
+	"browser_network_requests",
+	"browser_wait_for",
+]);
 // Shell tools: their paths can only be guessed from the command text.
 const SHELLS = new Set(["bash", "powershell"]);
 // Pi auto-resolves the dialog to "not confirmed" after this; Pier shows the countdown. Pier's setting, passed in the
@@ -359,6 +368,14 @@ function deepFreeze<T>(value: T): T {
 }
 
 /** Pi's own built-in, not an extension tool registered under the same name. */
+/** One of Pier's browser tools that only look, registered by Pi's own MCP support (not an extension's look-alike). */
+function isBrowserRead(pi: any, name: string): boolean {
+	const m = /^mcp__pier[-_]browser__(.+)$/.exec(name);
+	if (!m || !BROWSER_READS.has(m[1])) return false;
+	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
+	return tool?.sourceInfo?.source === "builtin" && tool?.sourceInfo?.path === "builtin:mcp";
+}
+
 function isBuiltin(pi: any, name: string): boolean {
 	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
 	return tool?.sourceInfo?.source === "builtin";
@@ -403,6 +420,11 @@ export default function (pi: any) {
 			const networkRead = typeof input.path === "string" && isNetworkPath(normalize(input.path));
 			if (READ_ONLY.has(event.toolName) && isBuiltin(pi, event.toolName) && !networkRead) return undefined;
 			const what = detail(event.toolName, input, true);
+			// Looking at the page in Pier's browser: shown as allowed, never asked, in every mode.
+			if (isBrowserRead(pi, event.toolName)) {
+				tellPier(ctx, "allowed", event.toolName, what, "read-only");
+				return undefined;
+			}
 			if (mode === "plan") {
 				tellPier(ctx, "denied", event.toolName, what, MODES[mode]);
 				return { block: true, reason: "Plan mode in Pier: read-only. Do not change anything; describe the change instead." };

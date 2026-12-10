@@ -137,6 +137,7 @@ fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a
         panes: None,
         pane_focus: 0,
         lift: None,
+        browsers: Default::default(),
     };
     setup(&mut app);
     let settings = app.settings.clone();
@@ -592,6 +593,18 @@ fn preview_features() {
         app.files.push(super::files_view::FilePage::open(main.clone(), sample_project(), None));
         let ids = [app.ws.tabs[0].id, super::panes::file_id(&main)];
         app.panes = Some(super::panes::Preset::Columns.build(&ids));
+    });
+    // A browser beside the conversation (its page is a window of its own: only the bar shows here).
+    shoot("browser-beside", egui::vec2(1400.0, 820.0), true, |app| {
+        in_project(app);
+        let id = app.browsers.open(&egui::Context::default(), "localhost:5173");
+        app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
+    });
+    // The same, narrow: the bar keeps the address, the page stays in its pane.
+    shoot("browser-narrow", egui::vec2(900.0, 700.0), true, |app| {
+        in_project(app);
+        let id = app.browsers.open(&egui::Context::default(), "localhost:5173");
+        app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
     });
     let empty = project.join("docs").join("empty.txt");
     shoot_on("file-empty", egui::vec2(1300.0, 820.0), true, move |ctx| super::files_view::request(ctx, empty.clone(), None), in_project);

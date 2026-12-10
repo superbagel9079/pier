@@ -72,7 +72,7 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
             ui.horizontal(|ui| {
                 pulsing_dot(ui, t.yellow);
                 ui.add_space(2.0);
-                ui.label(style::strong(heading(a)));
+                // The countdown first, on the right; the title in what is left, cut short in a narrow pane.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(d) = a.deadline {
                         let left = d.saturating_duration_since(now);
@@ -84,6 +84,10 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
                     if waiting > 0 {
                         ui.label(RichText::new(format!("{waiting} more waiting ·")).small().color(t.dim));
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let title = heading(a);
+                        ui.add(egui::Label::new(style::strong(&title)).truncate()).on_hover_text(a.tool.clone().unwrap_or(title));
+                    });
                 });
             });
             // Risks as chips with an icon: red alone would not tell a colour-blind reader.
@@ -175,6 +179,33 @@ pub(super) fn heading(a: &Approval) -> String {
         Some("bash" | "powershell") => "Pi wants to run a command".into(),
         Some("write") => "Pi wants to write a file".into(),
         Some("edit") => "Pi wants to edit a file".into(),
+        Some(tool) if tool.starts_with("mcp__pier_browser__") || tool.starts_with("mcp__pier-browser__") => {
+            let action = tool.rsplit("__").next().unwrap_or(tool).trim_start_matches("browser_");
+            let what = match action {
+                "navigate" | "navigate_back" => "open a page",
+                "click" | "double_click" => "click",
+                "type" | "fill_form" | "press_key" => "type",
+                "snapshot" => "read the page",
+                "take_screenshot" => "take a screenshot",
+                "select_option" => "choose an option",
+                "hover" => "point at something",
+                "drag" => "drag something",
+                "evaluate" => "run a script on the page",
+                "file_upload" => "upload a file",
+                "handle_dialog" => "answer a dialog",
+                "wait_for" => "wait for the page",
+                "tabs" => "use the tabs",
+                "console_messages" | "network_requests" => "read what the page logged",
+                _ => return format!("Pi wants to use the browser ({action})"),
+            };
+            format!("Pi wants to {what} in the browser")
+        }
+        // Another MCP server's tool: the tool, and the server it comes from.
+        Some(tool) if tool.starts_with("mcp__") => {
+            let mut parts = tool.trim_start_matches("mcp__").splitn(2, "__");
+            let (server, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(tool));
+            format!("Pi wants to use {name} from {server}")
+        }
         Some(tool) => format!("Pi wants to use {tool}"),
         // Another extension's dialog: its own title.
         None => a.title.clone(),

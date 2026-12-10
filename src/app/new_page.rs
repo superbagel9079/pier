@@ -157,7 +157,8 @@ impl PierApp {
         egui::CentralPanel::default().frame(style::clear(egui::Margin::symmetric(16, 0))).show(ui, |ui| {
             // No scrollbar, as on the settings page: over a material it showed as a line down the page's right.
             let hidden = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
-            egui::ScrollArea::vertical().auto_shrink(false).scroll_bar_visibility(hidden).show(ui, |ui| {
+            let mark = style::paint_mark(ui);
+            let area = egui::ScrollArea::vertical().auto_shrink(false).scroll_bar_visibility(hidden).show(ui, |ui| {
                 let pad = ((ui.available_width() - WIDTH) / 2.0).max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.add_space(pad);
@@ -355,6 +356,7 @@ impl PierApp {
                     });
                 });
             });
+            style::fade_scrolled(ui, mark, &area, 40.0);
         });
         // The presets, in a menu under their row; read again each time it opens.
         if let Some(row) = presets_row {

@@ -677,7 +677,7 @@ fn card(ui: &mut egui::Ui, found: &Found, size: egui::Vec2) -> egui::Response {
     let spot = egui::Rect::from_center_size(cover.center(), egui::vec2(40.0, 40.0));
     match found.picture().filter(|u| picture(ui.ctx(), u)) {
         Some(url) => {
-            egui::Image::new(url).corner_radius(8).fit_to_exact_size(spot.size()).paint_at(ui, spot);
+            egui::Image::new(url).corner_radius(style::radius(ui)).fit_to_exact_size(spot.size()).paint_at(ui, spot);
         }
         None => style::paint_icon(ui, kind.icon(), spot, 26.0, tint),
     }
@@ -720,11 +720,11 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
         let (spot, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
         match found.picture().filter(|u| picture(ui.ctx(), u)) {
             Some(url) => {
-                egui::Image::new(url).corner_radius(10).fit_to_exact_size(spot.size()).paint_at(ui, spot);
+                egui::Image::new(url).corner_radius(style::radius(ui)).fit_to_exact_size(spot.size()).paint_at(ui, spot);
             }
             None => {
                 let kind = found.kind();
-                ui.painter().rect_filled(spot, 10, t.tint(kind.color(&t), 0.14));
+                ui.painter().rect_filled(spot, style::radius(ui), t.tint(kind.color(&t), 0.14));
                 style::paint_icon(ui, kind.icon(), spot, 24.0, kind.color(&t));
             }
         }
@@ -799,7 +799,11 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
             for (name, value) in &mut v.env {
                 let var = m.env.iter().find(|e| &e.name == name);
                 ui.horizontal(|ui| {
-                    ui.add_sized([180.0, 22.0], egui::Label::new(RichText::new(name.as_str()).monospace().small()).truncate());
+                    // The name at the left of a fixed column, so the fields line up.
+                    ui.allocate_ui_with_layout(egui::vec2(180.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(180.0);
+                        ui.add(egui::Label::new(RichText::new(name.as_str()).monospace().small()).truncate());
+                    });
                     let field = egui::TextEdit::singleline(value)
                         .password(var.is_some_and(|e| e.secret))
                         .hint_text(if var.is_some_and(|e| e.required) { "required" } else { "optional" });
@@ -818,15 +822,19 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
     }
     ui.add_space(16.0);
     // Where it goes: everywhere, or the project chosen.
+    // The controls of the two rows below share the selector's height, all of them centred on one line.
+    let mut tall = ui.data(|d| d.get_temp::<f32>(egui::Id::NULL.with("addons row height"))).unwrap_or(28.0);
     ui.horizontal(|ui| {
         ui.label("Install for");
-        style::segmented(ui, &mut v.install_here, &[(false, "Everywhere"), (true, "One project")]);
+        tall = style::segmented(ui, &mut v.install_here, &[(false, "Everywhere"), (true, "One project")]).rect.height();
+        ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("addons row height"), tall));
         if v.install_here {
             if v.project.is_none() {
                 v.project = folders.first().cloned();
             }
             let label = v.project.as_ref().map_or_else(|| "No project".to_owned(), |p| super::folder_name(p));
-            let button = egui::Button::image_and_text(style::image(icons::CHEVRON_DOWN, 12.0).tint(t.dim), label);
+            let button =
+                egui::Button::image_and_text(style::image(icons::CHEVRON_DOWN, 12.0).tint(t.dim), label).min_size(egui::vec2(0.0, tall));
             menu::show(ui, button, |ui| {
                 for folder in folders {
                     if menu::Item::new(&super::folder_name(folder))
@@ -851,23 +859,35 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
     let busy = with(|s| s.busy.is_some());
     ui.horizontal(|ui| {
         let ready = scope.is_some() && !busy && !missing && !matches!(found, Found::Mcp(m) if !m.installable());
-        let install = ui.add_enabled(ready, style::primary(ui, "Install")).on_disabled_hover_text(if missing {
-            "Fill in what it needs first"
-        } else {
-            ""
-        });
+        let install = ui
+            .add_enabled(ready, style::primary(ui, "Install").min_size(egui::vec2(84.0, tall)))
+            .on_disabled_hover_text(if missing { "Fill in what it needs first" } else { "" });
         if install.clicked()
             && let Some(scope) = scope
         {
             install_found(&ctx, found.clone(), scope, v.env.clone());
         }
         for (label, url) in links(found) {
-            let b = egui::Button::image_and_text(style::image(icons::EXTERNAL_LINK, 13.0).tint(t.dim), label).frame_when_inactive(false);
+            let b = egui::Button::image_and_text(style::image(icons::EXTERNAL_LINK, 13.0).tint(t.dim), label)
+                .frame_when_inactive(false)
+                .min_size(egui::vec2(0.0, tall));
             if ui.add(b).on_hover_text(&url).clicked() {
-                ctx.open_url(egui::OpenUrl::new_tab(url));
+                open_link(&url);
             }
         }
     });
+}
+
+/// Opens a page in the default browser: only https addresses, since they come from the catalogs.
+fn open_link(url: &str) {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c == '"') {
+        return;
+    }
+    let mut cmd = std::process::Command::new("rundll32.exe");
+    cmd.args(["url.dll,FileProtocolHandler", url]);
+    if let Err(e) = cmd.spawn() {
+        with(|s| s.said = Some((false, format!("Cannot open {url}: {e}"))));
+    }
 }
 
 /// Where to read more: its page, its repository, its skills.sh page.
@@ -916,7 +936,11 @@ fn human(bytes: u64) -> String {
 #[cfg(test)]
 pub fn preset(ctx: &egui::Context, kind: Kind, entries: Vec<McpEntry>, sheet: bool) {
     let found: Vec<Found> = entries.into_iter().map(Found::Mcp).collect();
-    let v = View { discover: true, sheet: sheet.then(|| found[0].clone()), ..Default::default() };
+    let env = match &found[0] {
+        Found::Mcp(m) if sheet => m.env.iter().map(|e| (e.name.clone(), String::new())).collect(),
+        _ => Vec::new(),
+    };
+    let v = View { discover: true, sheet: sheet.then(|| found[0].clone()), env, ..Default::default() };
     with(|s| s.answers.insert((kind, String::new()), Answer::Found(found)));
     ctx.data_mut(|d| d.insert_temp(view_id(kind), v));
 }

@@ -41,6 +41,11 @@ pub fn open(ctx: &egui::Context, data: &str, caption: impl Into<String>) {
     ctx.request_repaint();
 }
 
+/// Whether a picture is open over the window.
+pub fn is_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Option<Open>>(id())).flatten().is_some()
+}
+
 fn close(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp::<Option<Open>>(id(), None));
 }

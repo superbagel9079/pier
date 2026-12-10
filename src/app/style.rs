@@ -1116,17 +1116,25 @@ fn scroll_style() -> egui::style::ScrollStyle {
     s
 }
 
-/// `area` shown with Pier's scroll bar on the axes it scrolls (`[across, down]`).
+/// `area` shown with Pier's scroll bar on the axes it scrolls (`[across, down]`); scrolling down, its content fades
+/// out at an edge with more beyond instead of being cut.
 pub fn scrolled<R>(
     ui: &mut egui::Ui,
     area: egui::ScrollArea,
     axes: [bool; 2],
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let mark = paint_mark(ui);
     let out = area.show(ui, add);
+    if axes[1] {
+        fade_scrolled(ui, mark, &out, EDGE_FADE);
+    }
     scroll_rail(ui, &out, axes);
     out
 }
+
+/// How far content fades out at a scrolled edge with more beyond (points).
+pub const EDGE_FADE: f32 = 24.0;
 
 /// How long the rail stays after the content last moved (seconds).
 const RAIL_LINGER: f64 = 0.9;
@@ -1336,6 +1344,14 @@ pub fn spinning(ui: &mut egui::Ui, size: f32, color: Color32) -> egui::Response 
 pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, hint: &str, on: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
     icon_button_in(ui, rect, response, icon, hint, on)
+}
+
+/// An icon button's look, at rest, that takes no pointer: where a button would light up under a pointer that has
+/// not moved toward it.
+pub fn icon_still(ui: &mut egui::Ui, icon: icons::Icon) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+    let t = theme(ui);
+    paint_icon(ui, icon, rect, 16.0, t.dim);
 }
 
 /// As `icon_button`, in `rect`, already sensed (`response`): a button that reaches past its row's edge, as Copy
@@ -2116,7 +2132,10 @@ pub fn fade_scrolled<R>(ui: &egui::Ui, from: egui::layers::ShapeIdx, area: &egui
                 }
                 let shape = std::mem::replace(&mut clipped.shape, egui::Shape::Noop);
                 let mut mesh = egui::Mesh::default();
-                egui::epaint::Tessellator::new(pixels_per_point, options, font_size, vec![]).tessellate_shape(shape, &mut mesh);
+                let mut tessellator = egui::epaint::Tessellator::new(pixels_per_point, options, font_size, vec![]);
+                // Only what shows: a file's text is one shape of thousands of lines, its hidden ones left out.
+                tessellator.set_clip_rect(clipped.clip_rect);
+                tessellator.tessellate_shape(shape, &mut mesh);
                 // Cut the triangles where the opacity bends, so it is exact once set at the corners.
                 for y in cuts {
                     mesh = cut_at(&mesh, y);

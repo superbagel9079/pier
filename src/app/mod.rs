@@ -3,6 +3,7 @@
 
 mod addons_page;
 mod approvals;
+mod browser;
 mod catalog;
 mod composer;
 mod diff_view;
@@ -256,11 +257,18 @@ pub struct PierApp {
     pane_focus: u64,
     /// A conversation taken by the pointer, from its tab or its pane, on its way to a pane.
     lift: Option<panes::Lift>,
+    /// The browser tabs, each shown in a pane beside a conversation.
+    browsers: browser::Browsers,
 }
 
 impl PierApp {
     pub fn new(pi_args: Vec<String>, settings: Settings, settings_error: Option<String>, see_through: bool) -> Self {
         let kept = Duration::from_secs(settings.restore_points_days.max(1) * 24 * 3600);
+        // Pier's browser for Pi: its address known before any Pi starts, its server among Pi's.
+        if let Some(endpoint) = browser::serve() {
+            let _ = pier::pi::process::BROWSER.set(endpoint);
+        }
+        std::thread::spawn(pier::addons::ensure_browser_server);
         std::thread::spawn(move || pier::checkpoint::prune(&pier::checkpoint::dir(), kept));
         Self {
             ws: Workspace::new(pi_args, recent::path()),
@@ -286,6 +294,7 @@ impl PierApp {
             panes: None,
             pane_focus: 0,
             lift: None,
+            browsers: browser::Browsers::default(),
         }
     }
 
@@ -429,10 +438,77 @@ impl eframe::App for PierApp {
             self.notifier.attach(frame);
             window::frame(frame, ui.visuals().dark_mode, self.see_through.then_some(self.settings.material));
         }
+        browser::attach(ui.ctx());
+        let started = std::time::Instant::now();
         self.draw(ui);
+        frame_meter(ui.ctx(), started.elapsed());
+        // Pi asked for the browser: a page beside the conversation, or the one there is, shown.
+        if browser::wanted() {
+            match self.browsers.pages.first().map(|p| p.id) {
+                None if !self.ws.tabs.is_empty() => self.new_browser(ui.ctx(), ""),
+                Some(id) => self.show_browser(id),
+                None => {}
+            }
+            ui.ctx().request_repaint();
+        }
+        // The pages where their panes are, hidden under what Pier shows over them (a page is a window above Pier's).
+        let ctx = ui.ctx().clone();
+        // Menus and tips are cut out of the page instead (where they are); these cover it whole.
+        let covered =
+            palette::is_open(&ctx) || viewer::is_open(&ctx) || self.lift.is_some() || self.closing_file.is_some() || self.quit_ask;
+        self.browsers.sync(&ctx, frame, covered);
         // After the panels, so a click's answer leaves in the same frame.
         self.ws.flush();
     }
+}
+
+/// With `PIER_FRAMES` set: what each frame costs, in the window's top right corner, and one line per frame in
+/// `%LOCALAPPDATA%\Pierrames.csv` (written each second): when, the time Pier took to draw it, the time since the
+/// last one, what the wheel gave and what went on. The worst of the last second leaves out the first frame after a
+/// pause (its gap is the pause).
+fn frame_meter(ctx: &egui::Context, drew: std::time::Duration) {
+    use std::io::Write;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if !*ON.get_or_init(|| std::env::var_os("PIER_FRAMES").is_some()) {
+        return;
+    }
+    let id = egui::Id::NULL.with("frame meter");
+    let (now, gap) = ctx.input(|i| (i.time, i.unstable_dt));
+    let (given, out): (f32, f32) = ctx.data(|d| d.get_temp(egui::Id::NULL.with("wheel seen"))).unwrap_or_default();
+    let mut seen: Vec<(f64, f32, f32)> = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    let cpu = drew.as_secs_f32() * 1000.0;
+    let gap = gap * 1000.0;
+    seen.push((now, cpu, gap));
+    seen.retain(|(t, ..)| now - t < 1.0);
+    let worst_gap = seen.iter().map(|s| s.2).filter(|g| *g < 250.0).fold(0.0, f32::max);
+    let worst_cpu = seen.iter().map(|s| s.1).fold(0.0, f32::max);
+    let text =
+        format!("draw {cpu:4.1} ms (worst {worst_cpu:4.1})  ·  gap {gap:5.1} ms (worst {worst_gap:5.1})  ·  {} frames/s", seen.len());
+    ctx.data_mut(|d| d.insert_temp(id, seen));
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    log.push(format!("{now:.4},{cpu:.2},{gap:.2},{given:.1},{out:.1}"));
+    if log.len() >= 120 {
+        let path = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Pier");
+        let _ = std::fs::create_dir_all(&path);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path.join("frames.csv")) {
+            let _ = writeln!(
+                f,
+                "{}",
+                log.join(
+                    "
+"
+                )
+            );
+        }
+        log.clear();
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, id));
+    let galley = painter.layout_no_wrap(text, egui::FontId::monospace(12.0), egui::Color32::WHITE);
+    let at = ctx.content_rect().right_top() + egui::vec2(-galley.size().x - 160.0, 8.0);
+    let rect = egui::Rect::from_min_size(at, galley.size()).expand(5.0);
+    painter.rect_filled(rect, 4, egui::Color32::from_black_alpha(220));
+    painter.galley(at, galley, egui::Color32::WHITE);
 }
 
 impl PierApp {
@@ -440,6 +516,7 @@ impl PierApp {
     /// conversation page) under its head and tabs, and what waits for the user on the right. Settings take the whole
     /// window, as there.
     fn draw(&mut self, ui: &mut egui::Ui) {
+        motion::ease_wheel(ui.ctx());
         // First: an open picture takes the wheel and Escape before the shortcuts and the conversation would.
         viewer::show(ui.ctx());
         let backdrop = style::backdrop(ui);

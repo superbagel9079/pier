@@ -1,0 +1,685 @@
+//! A browser in a pane, beside a conversation: WebView2 (Edge's engine, part of Windows) as a child window of
+//! Pier's, kept where its pane is. Isolated: a private profile forgotten when it closes, Chromium's sandbox around
+//! the pages, no local files, no local network but this computer's, no downloads, no camera, microphone or location.
+//!
+//! The page is a window over Pier's: nothing Pier paints can go over it. So it hides while a menu is open or a
+//! tab is being moved, and shows again after.
+
+use super::{icons, menu, style};
+use eframe::egui::{self, RichText};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+// ----------------------------------------------------------------------------------------------- Pi at the wheel
+//
+// Pi's `pier-browser` server (Playwright) reaches the page through Chromium's debugging protocol. WebView2 opens it on
+// a port of this computer only, once a page exists. Pier listens on a port of its own from the start (Pi learns it as
+// PIER_BROWSER): a connection there opens a browser pane when there is none, waits for WebView2, then is relayed.
+
+/// WebView2's debugging port, once its first page is made (0 before).
+static DEBUG_PORT: AtomicU16 = AtomicU16::new(0);
+/// Pi asked for the browser: a pane is to open.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// To wake the window from the relay's threads.
+static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+/// Listens for Pi on a port of this computer; its address for `PIER_BROWSER`. Before any Pi starts.
+pub fn serve() -> Option<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || relay(stream));
+        }
+    });
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
+/// The window, for the relay to wake it. On the first frame.
+pub fn attach(ctx: &egui::Context) {
+    let _ = CTX.set(ctx.clone());
+}
+
+/// Whether Pi asked for the browser since the last time this was asked.
+pub fn wanted() -> bool {
+    WANTED.swap(false, Ordering::Relaxed)
+}
+
+/// One connection of Pi's: WebView2 started if need be, then the bytes both ways.
+fn relay(from: std::net::TcpStream) {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let to = loop {
+        let port = DEBUG_PORT.load(Ordering::Relaxed);
+        if port != 0
+            && let Ok(to) = std::net::TcpStream::connect(("127.0.0.1", port))
+        {
+            break to;
+        }
+        // No browser yet, or not any more (its last tab closed): Pier opens one.
+        WANTED.store(true, Ordering::Relaxed);
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let (Ok(from2), Ok(to2)) = (from.try_clone(), to.try_clone()) else { return };
+    let pipe = |mut a: std::net::TcpStream, mut b: std::net::TcpStream| {
+        let _ = std::io::copy(&mut a, &mut b);
+        let _ = b.shutdown(std::net::Shutdown::Write);
+    };
+    std::thread::spawn(move || pipe(from2, to));
+    pipe(to2, from);
+}
+
+/// A free port of this computer, for WebView2's debugging protocol.
+#[cfg(windows)]
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(9333)
+}
+
+/// Whether Pi is driving the browser in this conversation: running, its last step one of the browser's tools.
+pub fn driving(tab: &pier::workspace::Tab) -> bool {
+    use pier::session::state::State;
+    use pier::session::transcript::{Kind, tool_summary};
+    // Running, or waiting for the user's answer to one of its steps.
+    if !matches!(tab.t.state(), State::Running | State::Blocked) {
+        return false;
+    }
+    let Some(step) = tab.t.entries().iter().rev().find(|e| e.kind == Kind::Tool) else { return false };
+    let name = tool_summary(&step.text).0;
+    name.starts_with("mcp__pier_browser__") || name.starts_with("mcp__pier-browser__")
+}
+
+/// What the page said last, from WebView2's own thread of events.
+#[derive(Default)]
+struct Seen {
+    url: String,
+    title: String,
+    loading: bool,
+    /// An address refused, to say so.
+    blocked: Option<String>,
+    /// A page asked for a new window: it opens here instead.
+    popup: Option<String>,
+}
+
+/// One browser tab.
+pub struct Page {
+    pub id: u64,
+    /// The address field, as typed or as the page is.
+    address: String,
+    /// Where the page shows this frame (None: not shown).
+    rect: Option<egui::Rect>,
+    seen: Arc<Mutex<Seen>>,
+    /// The address to open once the view exists.
+    start: Option<String>,
+    /// The holes cut in the page for what Pier shows over it (menus, tips), in its own pixels, as last set.
+    #[cfg(windows)]
+    holes: (Vec<[i32; 4]>, [i32; 2]),
+    /// Its card's corner radius, in points: the page is cut to it.
+    radius: f32,
+    #[cfg(windows)]
+    view: Option<wry::WebView>,
+}
+
+impl Page {
+    pub fn title(&self) -> String {
+        let seen = self.seen();
+        if !seen.title.trim().is_empty() {
+            seen.title.clone()
+        } else if let Some(host) = host(&seen.url) {
+            host.to_owned()
+        } else {
+            "New page".into()
+        }
+    }
+
+    pub fn url(&self) -> String {
+        self.seen().url.clone()
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Goes to what was typed: an address, or a search.
+    fn go(&mut self, typed: &str) {
+        let url = target(typed);
+        if let Err(why) = allowed(&url) {
+            self.seen().blocked = Some(format!("{why}: {url}"));
+            return;
+        }
+        self.address = url.clone();
+        #[cfg(windows)]
+        match &self.view {
+            Some(view) => {
+                let _ = view.load_url(&url);
+            }
+            None => self.start = Some(url),
+        }
+        #[cfg(not(windows))]
+        {
+            self.start = Some(url);
+        }
+    }
+
+    fn script(&self, _js: &str) {
+        #[cfg(windows)]
+        if let Some(view) = &self.view {
+            let _ = view.evaluate_script(_js);
+        }
+    }
+}
+
+/// The open browser tabs, and WebView2's shared profile folder.
+#[derive(Default)]
+pub struct Browsers {
+    pub pages: Vec<Page>,
+    #[cfg(windows)]
+    context: Option<wry::WebContext>,
+    /// WebView2's debugging port, for every page (one environment).
+    #[cfg(windows)]
+    port: u16,
+    count: u64,
+}
+
+impl Browsers {
+    /// A new tab, opening `url` (an empty address: a blank page, its field ready to type in). Its id.
+    pub fn open(&mut self, ctx: &egui::Context, url: &str) -> u64 {
+        self.count += 1;
+        let id = egui::Id::NULL.with(("browser", self.count, std::process::id())).value();
+        let mut page = Page {
+            id,
+            address: String::new(),
+            rect: None,
+            seen: Arc::default(),
+            start: None,
+            #[cfg(windows)]
+            holes: (Vec::new(), [0, 0]),
+            radius: 0.0,
+            #[cfg(windows)]
+            view: None,
+        };
+        if url.trim().is_empty() {
+            ctx.memory_mut(|m| m.request_focus(address_id(id)));
+        } else {
+            page.go(url);
+        }
+        self.pages.push(page);
+        id
+    }
+
+    pub fn index(&self, id: u64) -> Option<usize> {
+        self.pages.iter().position(|p| p.id == id)
+    }
+
+    pub fn close(&mut self, id: u64) {
+        self.pages.retain(|p| p.id != id);
+        // The last page gone, WebView2 ends: the next page starts it again, on a new port.
+        if self.pages.is_empty() {
+            DEBUG_PORT.store(0, Ordering::Relaxed);
+            #[cfg(windows)]
+            {
+                self.context = None;
+            }
+        }
+    }
+
+    /// Places each page where its pane drew it, hidden when not drawn or when something must show over it
+    /// (`covered`); makes the views not made yet. After the frame is drawn.
+    #[cfg(windows)]
+    pub fn sync(&mut self, ctx: &egui::Context, frame: &eframe::Frame, covered: bool) {
+        use wry::dpi::{PhysicalPosition, PhysicalSize};
+        let ppp = ctx.pixels_per_point();
+        // A click in Pier takes the keyboard back from the page.
+        let pressed = ctx.input(|i| i.pointer.any_pressed());
+        // What Pier shows above the panes (menus, tips): cut out of the pages under it.
+        let over: Vec<egui::Rect> = ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip | egui::Order::Debug))
+                .filter_map(|l| m.area_rect(l.id))
+                .collect()
+        });
+        for page in &mut self.pages {
+            let rect = page.rect.take().filter(|r| r.width() > 8.0 && r.height() > 8.0);
+            if page.view.is_none() {
+                let Some(r) = rect else { continue };
+                let first = self.context.is_none();
+                let context = self.context.get_or_insert_with(|| wry::WebContext::new(Some(data_folder())));
+                if first {
+                    self.port = free_port();
+                }
+                let port = self.port;
+                match build(ctx, frame, context, page, r, ppp, port) {
+                    Ok(view) => {
+                        page.view = Some(view);
+                        DEBUG_PORT.store(port, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        page.seen().blocked = Some(format!("The browser could not start: {e}"));
+                        continue;
+                    }
+                }
+            }
+            let Some(view) = &page.view else { continue };
+            let popup = page.seen().popup.take();
+            if let Some(url) = popup {
+                let _ = view.load_url(&url);
+            }
+            match rect {
+                Some(r) if !covered => {
+                    let bounds = wry::Rect {
+                        position: PhysicalPosition::new((r.left() * ppp).round() as i32, (r.top() * ppp).round() as i32).into(),
+                        size: PhysicalSize::new((r.width() * ppp).round() as u32, (r.height() * ppp).round() as u32).into(),
+                    };
+                    let _ = view.set_bounds(bounds);
+                    let holes: Vec<[i32; 4]> = over
+                        .iter()
+                        .filter(|o| o.intersects(r))
+                        .map(|o| {
+                            let o = o.expand(2.0);
+                            let px = |v: f32| (v * ppp).round() as i32;
+                            [px(o.left() - r.left()), px(o.top() - r.top()), px(o.right() - r.left()), px(o.bottom() - r.top())]
+                        })
+                        .collect();
+                    let size = [(r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32];
+                    // Set again when the holes or the page's size change.
+                    if holes != page.holes.0 || size != page.holes.1 {
+                        cut(view, size, (page.radius * ppp).round() as i32, &holes);
+                        page.holes = (holes, size);
+                    }
+                    let _ = view.set_visible(true);
+                }
+                _ => {
+                    let _ = view.set_visible(false);
+                }
+            }
+            if pressed {
+                let _ = view.focus_parent();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn sync(&mut self, _ctx: &egui::Context, _frame: &eframe::Frame, _covered: bool) {
+        for page in &mut self.pages {
+            page.rect = None;
+        }
+    }
+}
+
+/// Cuts `holes` out of the page's window (its whole `size` else), so what Pier draws there shows through.
+#[cfg(windows)]
+/// The page's shape: its card's rounded corners (`round`, pixels), less the holes.
+fn cut(view: &wry::WebView, size: [i32; 2], round: i32, holes: &[[i32; 4]]) {
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
+    use wry::WebViewExtWindows;
+    // The window wry made to hold the page: the controller's parent.
+    let mut parent = Default::default();
+    // SAFETY: a COM call on the page's live controller, writing a window handle.
+    if unsafe { view.controller().ParentWindow(&mut parent) }.is_err() {
+        return;
+    }
+    let hwnd = parent.0 as _;
+    // SAFETY: plain GDI calls; the region given to SetWindowRgn is the system's from then on, the others are deleted.
+    unsafe {
+        // The ellipse's size, and one past the edge: GDI leaves out the right and bottom ones.
+        let region = if round > 0 {
+            CreateRoundRectRgn(0, 0, size[0] + 1, size[1] + 1, 2 * round, 2 * round)
+        } else {
+            CreateRectRgn(0, 0, size[0], size[1])
+        };
+        for h in holes {
+            let hole = CreateRectRgn(h[0], h[1], h[2], h[3]);
+            CombineRgn(region, region, hole, RGN_DIFF);
+            DeleteObject(hole);
+        }
+        SetWindowRgn(hwnd, region, 1);
+    }
+}
+
+/// WebView2's folder: its environment needs one, even private (a private profile writes nothing that stays).
+#[cfg(windows)]
+fn data_folder() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Pier").join("Browser")
+}
+
+#[cfg(windows)]
+fn build(
+    ctx: &egui::Context,
+    frame: &eframe::Frame,
+    context: &mut wry::WebContext,
+    page: &mut Page,
+    r: egui::Rect,
+    ppp: f32,
+    port: u16,
+) -> wry::Result<wry::WebView> {
+    use wry::WebViewBuilderExtWindows;
+    use wry::dpi::{PhysicalPosition, PhysicalSize};
+    let bg = ctx.global_style().visuals.panel_fill;
+    let (seen, repaint) = (page.seen.clone(), ctx.clone());
+    let on_nav = move |url: String| match allowed(&url) {
+        Ok(()) => true,
+        Err(why) => {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).blocked = Some(format!("{why}: {url}"));
+            repaint.request_repaint();
+            false
+        }
+    };
+    let (seen, repaint) = (page.seen.clone(), ctx.clone());
+    let on_load = move |event: wry::PageLoadEvent, url: String| {
+        let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
+        s.loading = matches!(event, wry::PageLoadEvent::Started);
+        s.url = url;
+        repaint.request_repaint();
+    };
+    let (seen, repaint) = (page.seen.clone(), ctx.clone());
+    let on_title = move |title: String| {
+        seen.lock().unwrap_or_else(|e| e.into_inner()).title = title;
+        repaint.request_repaint();
+    };
+    let (seen, repaint) = (page.seen.clone(), ctx.clone());
+    let on_popup = move |url: String, _: wry::NewWindowFeatures| {
+        seen.lock().unwrap_or_else(|e| e.into_inner()).popup = Some(url);
+        repaint.request_repaint();
+        wry::NewWindowResponse::Deny
+    };
+    let (seen, repaint) = (page.seen.clone(), ctx.clone());
+    let on_download = move |url: String, _: &mut std::path::PathBuf| {
+        seen.lock().unwrap_or_else(|e| e.into_inner()).blocked = Some(format!("Downloads are off in Pier's browser: {url}"));
+        repaint.request_repaint();
+        false
+    };
+    let start = page.start.take().unwrap_or_else(|| "about:blank".into());
+    wry::WebViewBuilder::new_with_web_context(context)
+        .with_url(start)
+        .with_bounds(wry::Rect {
+            position: PhysicalPosition::new((r.left() * ppp) as i32, (r.top() * ppp) as i32).into(),
+            size: PhysicalSize::new((r.width() * ppp) as u32, (r.height() * ppp) as u32).into(),
+        })
+        .with_background_color((bg.r(), bg.g(), bg.b(), 255))
+        // Forgotten when it closes: no cookie, no history, no cache stays.
+        .with_incognito(true)
+        .with_devtools(false)
+        .with_autoplay(false)
+        .with_navigation_handler(on_nav)
+        .with_on_page_load_handler(on_load)
+        .with_document_title_changed_handler(on_title)
+        .with_new_window_req_handler(on_popup)
+        .with_download_started_handler(on_download)
+        // Edge's defaults but SmartScreen kept on; no site may ask for the camera, the microphone or the location.
+        .with_additional_browser_args(format!(
+            "--disable-features=msWebOOUI,msPdfOOUI --deny-permission-prompts --remote-debugging-port={port}"
+        ))
+        .with_browser_extensions_enabled(false)
+        .build_as_child(frame)
+}
+
+/// What the address field leads to: an address as typed, a host given https, else a search.
+pub fn target(typed: &str) -> String {
+    let t = typed.trim();
+    if t.is_empty() {
+        return "about:blank".into();
+    }
+    if t.contains("://") || t == "about:blank" {
+        return t.to_owned();
+    }
+    let host = t.split(['/', ':']).next().unwrap_or("");
+    if !t.contains(' ') && (local(host) || host.contains('.')) {
+        let scheme = if local(host) { "http" } else { "https" };
+        return format!("{scheme}://{t}");
+    }
+    let query: String = t
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".into(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("https://duckduckgo.com/?q={query}")
+}
+
+/// This computer: what the browser may reach of what is not on the internet (a project's dev server).
+fn local(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.")
+}
+
+/// An address's host.
+fn host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let host = if authority.starts_with('[') { authority.split_inclusive(']').next()? } else { authority.split(':').next()? };
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether the browser may open `url`, else why not: the web and this computer only.
+pub fn allowed(url: &str) -> Result<(), &'static str> {
+    if url == "about:blank" {
+        return Ok(());
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Only web addresses open here");
+    }
+    let Some(host) = host(url) else { return Err("No address") };
+    if local(host) {
+        return Ok(());
+    }
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])
+            }
+            std::net::IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                v6.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 || v6.to_ipv4_mapped().is_some()
+            }
+        };
+        return if private { Err("The local network is off in Pier's browser") } else { Ok(()) };
+    }
+    // A name with no dot, or one of the local network's: a machine of the local network.
+    if !h.contains('.') || [".local", ".lan", ".internal", ".home.arpa", ".corp"].iter().any(|s| h.ends_with(s)) {
+        return Err("The local network is off in Pier's browser");
+    }
+    Ok(())
+}
+
+fn address_id(id: u64) -> egui::Id {
+    egui::Id::NULL.with(("browser address", id))
+}
+
+/// A browser pane's bar (back, forward, reload, the address, the isolation badge), then the page's room.
+/// `driver`: the conversation whose Pi drives the page now. True when the user stops it.
+/// `settled`: the panes are in place (while they move, the page hides).
+pub(super) fn show(page: &mut Page, ui: &mut egui::Ui, driver: Option<&str>, settled: bool) -> bool {
+    let mut stop = false;
+    let t = style::theme(ui);
+    let (url, loading, blocked) = {
+        let s = page.seen();
+        (s.url.clone(), s.loading, s.blocked.clone())
+    };
+    let field_id = address_id(page.id);
+    let editing = ui.memory(|m| m.has_focus(field_id));
+    if !editing && !url.is_empty() && url != "about:blank" {
+        page.address = url.clone();
+    }
+    // The pane: the page never goes past it, whatever the bar does.
+    let pane = ui.max_rect().intersect(ui.clip_rect());
+    // A narrow pane keeps the address: forward goes first, then reload, then the badge's word.
+    let width = ui.available_width();
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if style::icon_button(ui, icons::ARROW_LEFT, "Back", false).clicked() {
+            page.script("history.back()");
+        }
+        if width >= 340.0 && style::icon_button(ui, icons::ARROW_RIGHT, "Forward", false).clicked() {
+            page.script("history.forward()");
+        }
+        let (icon, hint) = if loading { (icons::X, "Stop") } else { (icons::ROTATE_CW, "Reload") };
+        if width >= 290.0 && style::icon_button(ui, icon, hint, false).clicked() {
+            page.script(if loading { "window.stop()" } else { "location.reload()" });
+        }
+        ui.add_space(6.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            isolation(ui, width < 400.0);
+            ui.add_space(4.0);
+            let field = egui::TextEdit::singleline(&mut page.address)
+                .id(field_id)
+                .hint_text("Search or type an address")
+                .desired_width(ui.available_width())
+                .margin(egui::vec2(10.0, 5.0));
+            let r = ui.add_sized(egui::vec2(ui.available_width().max(24.0), 28.0), field);
+            if r.gained_focus()
+                && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field_id)
+            {
+                // The whole address chosen, to type another over it.
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(page.address.chars().count()),
+                )));
+                state.store(ui.ctx(), field_id);
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let typed = page.address.clone();
+                page.go(&typed);
+            }
+        });
+    });
+    ui.add_space(6.0);
+    if let Some(why) = blocked
+        && style::notice(ui, t.yellow, &why, |ui| style::icon_button(ui, icons::X, "Dismiss", false).clicked())
+    {
+        page.seen().blocked = None;
+    }
+    if let Some(title) = driver {
+        // Pi at the wheel: whose, and the way to take it back.
+        let band = egui::Frame::new().fill(t.tint(t.accent, 0.14)).inner_margin(egui::Margin::symmetric(12, 5));
+        band.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(style::image(icons::BOT, 14.0).tint(t.accent));
+                // Take over first, on the right: the conversation's name gets what is left, cut short.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = egui::Button::new(RichText::new("Take over").small().color(t.accent)).frame_when_inactive(false);
+                    stop = ui.add(b).on_hover_text("Stops Pi's run: the page is yours").clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(format!("Pi is driving · {title}")).small().color(t.accent)).truncate());
+                    });
+                });
+            });
+        });
+    }
+    // The page on a card, as a file's text is: the window's own backdrop around it, its corners rounded.
+    let room = ui.available_rect_before_wrap();
+    let content = egui::Rect::from_min_max(room.min + egui::vec2(10.0, 2.0), room.max - egui::vec2(10.0, 10.0));
+    let radius = style::radius(ui).min(8);
+    ui.painter().rect_filled(content, radius, t.wash(0.03));
+    if loading {
+        // A short bar running along the top while the page loads.
+        let time = ui.input(|i| i.time) as f32;
+        let x = content.left() + (time * 0.7).fract() * (content.width() + 120.0) - 120.0;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x.max(content.left()), content.top()),
+            egui::pos2((x + 120.0).min(content.right()), content.top() + 2.0),
+        );
+        ui.painter().rect_filled(bar, 0, t.accent);
+        ui.ctx().request_repaint();
+    }
+    ui.allocate_rect(room, egui::Sense::hover());
+    page.rect = settled.then(|| content.intersect(pane));
+    page.radius = f32::from(radius);
+    stop
+}
+
+/// The badge saying the page is apart, and what that means.
+/// `compact`: the shield alone, in a narrow pane.
+fn isolation(ui: &mut egui::Ui, compact: bool) {
+    let t = style::theme(ui);
+    let word = if compact { "" } else { "Isolated" };
+    let button = egui::Button::image_and_text(style::image(icons::SHIELD, 13.0).tint(t.green), RichText::new(word).small().color(t.green))
+        .fill(t.tint(t.green, 0.14))
+        .corner_radius(style::radius(ui));
+    let (r, _) = menu::show(ui, button, |ui| {
+        ui.set_min_width(320.0);
+        menu::heading(ui, "Isolated browser");
+        for line in [
+            "A private profile, forgotten when Pier closes",
+            "Nothing shared with Firefox or your other browsers",
+            "Pages run in Chromium's sandbox",
+            "No local files, no local network but localhost",
+            "No downloads",
+            "No camera, microphone or location",
+        ] {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.add(style::image(icons::CHECK, 13.0).tint(t.green));
+                ui.label(RichText::new(line).small());
+                ui.add_space(16.0);
+            });
+        }
+    });
+    r.on_hover_text("What this browser keeps apart");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_text_becomes_an_address_or_a_search() {
+        assert_eq!(target("example.com"), "https://example.com");
+        assert_eq!(target("localhost:5173"), "http://localhost:5173");
+        assert_eq!(target("127.0.0.1:8080/x"), "http://127.0.0.1:8080/x");
+        assert_eq!(target("https://a.b/c"), "https://a.b/c");
+        assert_eq!(target("rust egui"), "https://duckduckgo.com/?q=rust+egui");
+        assert_eq!(target(""), "about:blank");
+    }
+
+    #[test]
+    fn only_the_web_and_this_computer_open() {
+        for ok in [
+            "https://example.com/a",
+            "http://localhost:3000",
+            "http://127.0.0.1:5173/",
+            "http://[::1]:8000",
+            "https://8.8.8.8",
+            "about:blank",
+        ] {
+            assert!(allowed(ok).is_ok(), "{ok}");
+        }
+        for no in [
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "http://192.168.1.1",
+            "http://10.0.0.2:8080",
+            "http://172.20.0.1",
+            "http://169.254.169.254/latest",
+            "http://router",
+            "http://nas.local",
+            "http://[fe80::1]",
+            "http://[::ffff:192.168.0.1]",
+            "http://0.0.0.0:80",
+        ] {
+            assert!(allowed(no).is_err(), "{no}");
+        }
+        assert_eq!(host("https://user@site.com:8443/x"), Some("site.com"));
+    }
+}
