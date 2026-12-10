@@ -49,6 +49,7 @@ pub fn wanted() -> bool {
 fn relay(from: std::net::TcpStream) {
     use std::time::{Duration, Instant};
     let start = Instant::now();
+    let mut asked = false;
     let to = loop {
         let port = DEBUG_PORT.load(Ordering::Relaxed);
         if port != 0
@@ -57,11 +58,16 @@ fn relay(from: std::net::TcpStream) {
             break to;
         }
         // No browser yet, or not any more (its last tab closed): Pier opens one.
+        if !asked {
+            asked = true;
+            pier::diag::info(pier::diag::Source::Browser, "Pi connected; no page open, opening one");
+        }
         WANTED.store(true, Ordering::Relaxed);
         if let Some(ctx) = CTX.get() {
             ctx.request_repaint();
         }
         if start.elapsed() > Duration::from_secs(20) {
+            pier::diag::error(pier::diag::Source::Browser, "no page could take Pi's connection in 20 s: is a conversation open?");
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -149,6 +155,7 @@ impl Page {
     fn go(&mut self, typed: &str) {
         let url = target(typed);
         if let Err(why) = allowed(&url) {
+            pier::diag::info(pier::diag::Source::Browser, format!("blocked: {why}: {url}"));
             self.seen().blocked = Some(format!("{why}: {url}"));
             return;
         }
@@ -220,6 +227,7 @@ impl Browsers {
         self.pages.retain(|p| p.id != id);
         // The last page gone, WebView2 ends: the next page starts it again, on a new port.
         if self.pages.is_empty() {
+            pier::diag::info(pier::diag::Source::Browser, "last page closed: the browser stops");
             DEBUG_PORT.store(0, Ordering::Relaxed);
             #[cfg(windows)]
             {
@@ -258,9 +266,11 @@ impl Browsers {
                 match build(ctx, frame, context, page, r, ppp, port) {
                     Ok(view) => {
                         page.view = Some(view);
+                        pier::diag::info(pier::diag::Source::Browser, format!("page opened, Pi reaches it on port {port}"));
                         DEBUG_PORT.store(port, Ordering::Relaxed);
                     }
                     Err(e) => {
+                        pier::diag::error(pier::diag::Source::Browser, format!("WebView2 did not start: {e}"));
                         page.seen().blocked = Some(format!("The browser could not start: {e}"));
                         continue;
                     }
@@ -367,6 +377,7 @@ fn build(
     let on_nav = move |url: String| match allowed(&url) {
         Ok(()) => true,
         Err(why) => {
+            pier::diag::info(pier::diag::Source::Browser, format!("blocked: {why}: {url}"));
             seen.lock().unwrap_or_else(|e| e.into_inner()).blocked = Some(format!("{why}: {url}"));
             repaint.request_repaint();
             false
@@ -376,6 +387,9 @@ fn build(
     let on_load = move |event: wry::PageLoadEvent, url: String| {
         let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
         s.loading = matches!(event, wry::PageLoadEvent::Started);
+        if !s.loading {
+            pier::diag::info(pier::diag::Source::Browser, format!("loaded {url}"));
+        }
         s.url = url;
         repaint.request_repaint();
     };
@@ -392,6 +406,7 @@ fn build(
     };
     let (seen, repaint) = (page.seen.clone(), ctx.clone());
     let on_download = move |url: String, _: &mut std::path::PathBuf| {
+        pier::diag::info(pier::diag::Source::Browser, format!("download refused: {url}"));
         seen.lock().unwrap_or_else(|e| e.into_inner()).blocked = Some(format!("Downloads are off in Pier's browser: {url}"));
         repaint.request_repaint();
         false

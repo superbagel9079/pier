@@ -11,6 +11,12 @@ fn main() -> eframe::Result {
     let pi_args: Vec<String> = std::env::args().skip(1).collect();
     let (settings, settings_error) = pier::settings::load(&pier::settings::path());
     settings.publish();
+    pier::diag::info(pier::diag::Source::Pier, format!("Pier {} started", env!("CARGO_PKG_VERSION")));
+    if let Some(e) = &settings_error {
+        pier::diag::error(pier::diag::Source::Pier, e);
+    }
+    let days = settings.log_days;
+    std::thread::spawn(move || pier::diag::prune(days));
     let run = |renderer| {
         // run_and_return: the event loop survives a failed start, so another renderer can be tried.
         // Pier draws its own title bar (app/window.rs).
@@ -24,6 +30,7 @@ fn main() -> eframe::Result {
             // Below this, a conversation's composer and a page's bar no longer fit.
             .with_min_inner_size([640.0, 420.0]);
         let mut options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
+        pier::diag::info(pier::diag::Source::Pier, format!("window: {renderer:?}, see-through {see_through}"));
         // One frame queued, not two: what the hand does shows a frame sooner (Pier's frames are light). Through
         // DirectComposition, Windows' compositor adds one more of its own.
         options.wgpu_options.surface = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
@@ -49,6 +56,7 @@ fn main() -> eframe::Result {
     // wgpu is built with DirectX 12 only; GPUs without it fall back to egui's OpenGL 2.0 renderer.
     run(Renderer::Wgpu).or_else(|e| {
         eprintln!("wgpu renderer failed ({e}); falling back to OpenGL");
+        pier::diag::error(pier::diag::Source::Pier, format!("DirectX 12 did not start ({e}): OpenGL instead"));
         run(Renderer::Glow)
     })
 }

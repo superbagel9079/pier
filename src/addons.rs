@@ -342,7 +342,7 @@ pub const BROWSER_SERVER: &str = "pier-browser";
 pub fn browser_server() -> Value {
     json!({
         "command": "npx",
-        "args": ["-y", "@playwright/mcp@0.0.86"],
+        "args": ["-y", format!("@playwright/mcp@{}", crate::updates::PINNED_MCP)],
         "env": { "PLAYWRIGHT_MCP_CDP_ENDPOINT": "${PIER_BROWSER}" },
         "exposure": "direct",
         "toolExposure": { "browser_run_code_unsafe": "hidden", "browser_install": "hidden", "browser_close": "hidden" },
@@ -356,6 +356,15 @@ pub fn ensure_browser_server() -> Result<bool, String> {
     edit_servers(&Scope::Everywhere, |list| {
         let Value::Object(want) = browser_server() else { return };
         let mut entry = list.get(BROWSER_SERVER).and_then(Value::as_object).cloned().unwrap_or_default();
+        // A newer version put there from Settings › Updates stays.
+        let kept = crate::updates::mcp_version();
+        let want = want.into_iter().map(|(k, v)| {
+            if k == "args" && crate::updates::compare(&kept, crate::updates::PINNED_MCP).is_gt() {
+                (k, json!(["-y", format!("@playwright/mcp@{kept}")]))
+            } else {
+                (k, v)
+            }
+        });
         for (k, v) in want {
             if entry.get(&k) != Some(&v) {
                 entry.insert(k, v);
@@ -365,6 +374,18 @@ pub fn ensure_browser_server() -> Result<bool, String> {
         list.insert(BROWSER_SERVER.to_owned(), Value::Object(entry));
     })?;
     Ok(changed)
+}
+
+/// Points Pier's browser server at `version` of Playwright's MCP server.
+pub fn set_browser_server_version(version: &str) -> Result<(), String> {
+    edit_servers(&Scope::Everywhere, |list| {
+        let mut entry = list.get(BROWSER_SERVER).and_then(Value::as_object).cloned().unwrap_or_else(|| match browser_server() {
+            Value::Object(o) => o,
+            _ => Map::new(),
+        });
+        entry.insert("args".into(), json!(["-y", format!("@playwright/mcp@{version}")]));
+        list.insert(BROWSER_SERVER.to_owned(), Value::Object(entry));
+    })
 }
 
 pub fn valid_server_name(name: &str) -> bool {

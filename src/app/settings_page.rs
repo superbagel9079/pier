@@ -10,7 +10,7 @@ use pier::settings::{
 };
 
 /// The pages: key, title, icon, group, what it is for.
-const PAGES: [(&str, &str, icons::Icon, &str, &str); 12] = [
+const PAGES: [(&str, &str, icons::Icon, &str, &str); 15] = [
     ("appearance", "Appearance", icons::PALETTE, "Pier", "Theme, accent, backdrop, fonts and the window."),
     ("conversations", "Conversations", icons::MESSAGE_SQUARE, "Pier", "What the conversation view shows and does."),
     ("notifications", "Notifications", icons::BELL, "Pier", "When Pier calls you back."),
@@ -22,6 +22,9 @@ const PAGES: [(&str, &str, icons::Icon, &str, &str); 12] = [
     ("models", "Models", icons::CPU, "Pi", "The providers Pi may use, and the model new conversations start with."),
     ("approvals", "Approvals", icons::SHIELD, "Pi", "What Pi may do without asking, and how long a request waits for you."),
     ("restore", "Restore points", icons::HISTORY, "Pi", "The folder's files, saved before each of your messages."),
+    ("health", "Health", icons::HEART_PULSE, "More", "Whether what Pier leans on is there and answering."),
+    ("updates", "Updates", icons::DOWNLOAD, "More", "New versions of Pier, Pi and what they use."),
+    ("diagnostics", "Diagnostics", icons::BUG, "More", "What Pier writes down, to find a bug or see what is slow."),
     ("advanced", "Advanced", icons::SETTINGS, "More", "How Pier draws its window."),
 ];
 /// The page column's width at most.
@@ -92,6 +95,8 @@ impl PierApp {
                     ui.memory_mut(|m| m.request_focus(search_id()));
                 }
                 let mut group = "";
+                let health = super::health_page::status(ui, &self.ws);
+                let updates = super::updates_page::waiting(ui);
                 for (key, title, icon, in_group, _) in PAGES {
                     if in_group != group {
                         group = in_group;
@@ -102,7 +107,16 @@ impl PierApp {
                     let on = page == key && query.is_empty();
                     let item = egui::Button::selectable(on, (style::image(icon, 16.0).tint(if on { t.fg } else { t.dim }), title))
                         .min_size(egui::vec2(ui.available_width(), 32.0));
-                    if ui.add(item).clicked() {
+                    let item = ui.add(item);
+                    let dot = match key {
+                        "health" => health,
+                        "updates" => updates,
+                        _ => None,
+                    };
+                    if let Some(dot) = dot {
+                        ui.painter().circle_filled(egui::pos2(item.rect.right() - 14.0, item.rect.center().y), 4.0, dot);
+                    }
+                    if item.clicked() {
                         page = key;
                         query.clear();
                     }
@@ -114,6 +128,7 @@ impl PierApp {
         let PierApp { settings: s, settings_error: error, ws, history, .. } = self;
         let projects = history.projects.get_or_insert_with(|| pier::projects::Projects::load(pier::projects::path()));
         let mut action = None;
+        let mut go = None;
         let folders = super::projects_page::listed(ws, projects);
         let mut rows = rows(s, error);
         rows.extend(model_rows());
@@ -136,6 +151,16 @@ impl PierApp {
                         ui.add_space(16.0);
                         match page {
                             "projects" => action = super::projects_page::projects(ui, ws, projects),
+                            "health" => go = super::health_page::show(ui, ws),
+                            "updates" => {
+                                super::updates_page::show(ui);
+                                ui.add_space(16.0);
+                                groups(ui, rows.iter_mut().filter(|r| r.page == page));
+                            }
+                            "diagnostics" => {
+                                groups(ui, rows.iter_mut().filter(|r| r.page == page));
+                                super::diagnostics_page::show(ui);
+                            }
                             "everywhere" => super::projects_page::everywhere(ui),
                             p if let Some(kind) = super::addons_page::Kind::of(p) => super::addons_page::show(ui, kind, &folders),
                             _ => groups(ui, rows.iter_mut().filter(|r| r.page == page)),
@@ -162,6 +187,9 @@ impl PierApp {
             style::fade_scrolled(ui, mark, &area, 40.0);
         });
         drop(rows);
+        if let Some(p) = go {
+            page = p;
+        }
         if let Some(super::projects_page::Action::Remove(folder)) = action {
             self.ws.forget_folder(&folder);
             if let Some(projects) = self.history.projects.as_mut() {
@@ -510,6 +538,10 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         gradient_around,
         ui_font,
         code_font,
+        log_level,
+        log_days,
+        frame_meter,
+        update_check,
     } = s;
     let custom_accent = accent.is_some();
     let accent = std::rc::Rc::new(std::cell::RefCell::new(accent));
@@ -811,6 +843,47 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             "Older ones are deleted when Pier starts.",
             Box::new(move |ui| {
                 dropdown_of(ui, restore_points_days, &RESTORE_DAYS, |d| format!("{d} days"));
+            }),
+        ),
+        row(
+            "updates",
+            "Check for updates",
+            "Pier looks for new versions this often, when it starts. It only looks; you choose what to update.",
+            Box::new(move |ui| {
+                use pier::updates::Every;
+                style::segmented(ui, update_check, &[(Every::Never, "Never"), (Every::Day, "Daily"), (Every::Week, "Weekly")]);
+            }),
+        ),
+        row(
+            "diagnostics",
+            "Logs",
+            "Errors are always written down; more when you are chasing something. Keys and tokens are blanked first.",
+            Box::new(move |ui| {
+                style::segmented(
+                    ui,
+                    log_level,
+                    &[
+                        (pier::diag::Level::Errors, "Errors"),
+                        (pier::diag::Level::Normal, "Normal"),
+                        (pier::diag::Level::Everything, "Everything"),
+                    ],
+                );
+            }),
+        ),
+        row(
+            "diagnostics",
+            "Keep log files for",
+            "Older ones are deleted when Pier starts. Nothing leaves this computer.",
+            Box::new(move |ui| {
+                dropdown_of(ui, log_days, &pier::settings::LOG_DAYS, |d| if d == 1 { "1 day".into() } else { format!("{d} days") });
+            }),
+        ),
+        row(
+            "diagnostics",
+            "Frame meter",
+            "Draw time and the gaps between frames, in the window's top right corner.",
+            Box::new(move |ui| {
+                style::switch(ui, frame_meter, "Frame meter");
             }),
         ),
         row(

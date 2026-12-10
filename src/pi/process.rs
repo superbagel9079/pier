@@ -148,7 +148,9 @@ impl Process {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn().inspect_err(|e| crate::diag::error(crate::diag::Source::Pi, format!("Pi did not start: {e}")))?;
+        let folder = cwd.map(|d| d.display().to_string()).unwrap_or_else(|| "Pier's folder".into());
+        crate::diag::info(crate::diag::Source::Pi, format!("Pi started (process {}) in {folder}", child.id()));
         // shortcut: assigned right after spawn, before node starts Pi, use a suspended start if that gap ever matters.
         #[cfg(windows)]
         let job = job::Job::new().and_then(|j| j.assign(&child).map(|()| j));
@@ -173,12 +175,17 @@ impl Process {
                 match reader.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
+                        if let Some(line) = frame(&buf) {
+                            crate::diag::pi_event(line);
+                        }
                         let msg = match frame(&buf).map(read_event) {
                             None => continue,
                             Some(Ok(v)) => Incoming::Event(v, Instant::now()),
                             // Not silent: a shape Pier misreads shows up in the status bar.
                             Some(Err(e)) => {
-                                Incoming::Stderr(format!("unreadable event ({e}): {}", String::from_utf8_lossy(&buf).trim_end()))
+                                let what = format!("unreadable event ({e}): {}", String::from_utf8_lossy(&buf).trim_end());
+                                crate::diag::error(crate::diag::Source::Pi, &what);
+                                Incoming::Stderr(what)
                             }
                         };
                         if out_tx.send(msg).is_err() {
@@ -188,6 +195,7 @@ impl Process {
                     }
                 }
             }
+            crate::diag::info(crate::diag::Source::Pi, "Pi's output closed: the process ended");
             let _ = out_tx.send(Incoming::Exited);
             out_wake();
         });
@@ -196,6 +204,8 @@ impl Process {
         let (err_tx, err_wake) = (tx.clone(), wake.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let kind = if line.to_ascii_lowercase().contains("error") { crate::diag::Kind::Error } else { crate::diag::Kind::Info };
+                crate::diag::log(crate::diag::Source::Pi, kind, format!("stderr: {line}"));
                 if err_tx.send(Incoming::Stderr(line)).is_err() {
                     break;
                 }
@@ -209,6 +219,7 @@ impl Process {
         std::thread::spawn(move || {
             for line in line_rx {
                 if let Err(e) = stdin.write_all(&line).and_then(|()| stdin.flush()) {
+                    crate::diag::error(crate::diag::Source::Pi, format!("cannot write to Pi: {e}"));
                     let _ = tx.send(Incoming::Stderr(format!("cannot write to Pi: {e}")));
                     wake();
                     break;
@@ -233,6 +244,10 @@ impl Process {
         if cmd.get("id").is_none() {
             self.next_id += 1;
             cmd["id"] = json!(format!("pier-{}", self.next_id));
+        }
+        crate::diag::approval_answer(&cmd);
+        if crate::diag::wanted(crate::diag::Kind::Detail) {
+            crate::diag::detail(crate::diag::Source::Pi, format!("sent: {cmd}"));
         }
         let mut line = serde_json::to_vec(&cmd)?;
         line.push(b'\n');

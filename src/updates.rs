@@ -1,0 +1,372 @@
+//! Settings › Updates: what has a newer version (Pier from its repository, Pi, Pier's browser server, Pi's
+//! packages) and the updates themselves, each started by the user. Checking only looks: it asks npm's registry
+//! and fetches the repository, it changes nothing.
+
+use crate::diag::{self, Source};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// How often Pier looks for updates by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Every {
+    Never,
+    Day,
+    Week,
+}
+
+/// What the last check found; kept between runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Found {
+    /// Seconds since 1970, to know when the next check is due.
+    pub checked_secs: u64,
+    /// "2026-12-10 14:02", shown.
+    pub checked_at: String,
+    pub pi_latest: Option<String>,
+    pub mcp_latest: Option<String>,
+    /// New commits on the repository's main branch, not in this folder yet.
+    pub pier_behind: Option<u32>,
+    /// What could not be checked, and why.
+    pub errors: Vec<String>,
+}
+
+/// What can be updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Item {
+    Pier,
+    Pi,
+    BrowserServer,
+    Packages,
+}
+
+/// Where an update is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Job {
+    Working(String),
+    Done(String),
+    Failed(String),
+    /// Pier was built anew, here: it takes over when Pier restarts.
+    Relaunch(PathBuf),
+}
+
+#[derive(Default)]
+struct State {
+    found: Option<Found>,
+    checking: bool,
+    jobs: Vec<(Item, Job)>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { found: None, checking: false, jobs: Vec::new() });
+
+/// Pier's browser server, the version Pier was made with.
+pub const PINNED_MCP: &str = "0.0.86";
+const MCP_PACKAGE: &str = "@playwright/mcp";
+const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
+/// The commit Pier was built from (build.rs).
+pub const COMMIT: &str = env!("PIER_COMMIT");
+/// The folder Pier was built from.
+pub const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
+
+fn lock() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn file() -> PathBuf {
+    crate::settings::path().with_file_name("updates.json")
+}
+
+/// What the last check found (read from disk the first time).
+pub fn found() -> Option<Found> {
+    let mut s = lock();
+    if s.found.is_none() {
+        s.found = std::fs::read(file()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    }
+    s.found.clone()
+}
+
+pub fn checking() -> bool {
+    lock().checking
+}
+
+pub fn job(item: Item) -> Option<Job> {
+    lock().jobs.iter().find(|(i, _)| *i == item).map(|(_, j)| j.clone())
+}
+
+fn set_job(item: Item, job: Job) {
+    let mut s = lock();
+    s.jobs.retain(|(i, _)| *i != item);
+    s.jobs.push((item, job));
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Whether a check is due by itself, `every` asking.
+pub fn due(every: Every) -> bool {
+    let wait = match every {
+        Every::Never => return false,
+        Every::Day => 24 * 3600,
+        Every::Week => 7 * 24 * 3600,
+    };
+    found().is_none_or(|f| now_secs().saturating_sub(f.checked_secs) >= wait)
+}
+
+/// Looks for updates, in the background; `wake` when found.
+pub fn check(wake: impl Fn() + Send + 'static) {
+    {
+        let mut s = lock();
+        if s.checking {
+            return;
+        }
+        s.checking = true;
+    }
+    std::thread::spawn(move || {
+        let f = look();
+        let _ = std::fs::write(file(), serde_json::to_vec_pretty(&f).unwrap_or_default());
+        let mut s = lock();
+        s.found = Some(f);
+        s.checking = false;
+        drop(s);
+        wake();
+    });
+}
+
+fn look() -> Found {
+    let mut errors = Vec::new();
+    let mut latest = |package: &str| match crate::addons::fetch(&format!("https://registry.npmjs.org/{package}/latest")) {
+        Ok(body) => serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["version"].as_str().map(str::to_owned)),
+        Err(e) => {
+            errors.push(format!("{package}: {e}"));
+            None
+        }
+    };
+    let pi_latest = latest(PI_PACKAGE);
+    let mcp_latest = latest(MCP_PACKAGE);
+    let pier_behind = match pier_behind() {
+        Ok(n) => Some(n),
+        Err(e) => {
+            errors.push(format!("Pier: {e}"));
+            None
+        }
+    };
+    let (day, time) = (diag::today(), diag::clock());
+    let f = Found { checked_secs: now_secs(), checked_at: format!("{day} {}", &time[..5]), pi_latest, mcp_latest, pier_behind, errors };
+    diag::info(
+        Source::Pier,
+        format!(
+            "updates checked: Pi {} (have {}), browser server {} (have {}), Pier {} commit(s) behind",
+            f.pi_latest.as_deref().unwrap_or("?"),
+            pi_version(),
+            f.mcp_latest.as_deref().unwrap_or("?"),
+            mcp_version(),
+            f.pier_behind.map_or("?".into(), |n| n.to_string())
+        ),
+    );
+    for e in &f.errors {
+        diag::error(Source::Pier, format!("update check: {e}"));
+    }
+    f
+}
+
+/// How many commits the repository's main branch has that this folder has not (it fetches, nothing more).
+fn pier_behind() -> Result<u32, String> {
+    let dir = Path::new(SOURCE);
+    if !dir.join(".git").exists() {
+        return Err(format!("{SOURCE} is not a git repository any more"));
+    }
+    git(dir, &["fetch", "--quiet", "origin", "main"])?;
+    git(dir, &["rev-list", "--count", "HEAD..origin/main"])?.trim().parse().map_err(|e| format!("git said something else: {e}"))
+}
+
+fn quiet(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| format!("cannot run {}: {e}", program.display()))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
+        Err(said.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it failed").trim().to_owned())
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    quiet(Path::new("git"), dir, args)
+}
+
+/// Cargo: on PATH, or where rustup puts it.
+fn cargo() -> PathBuf {
+    let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("cargo.exe")).find(|p| p.is_file()));
+    on_path
+        .or_else(|| {
+            std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cargo").join("bin").join("cargo.exe")).filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("cargo"))
+}
+
+/// The Pi installed: its installer's current version.
+pub fn pi_version() -> String {
+    let install = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(".pi").join("agent").join("install");
+    if let Ok(v) = std::fs::read_to_string(install.join("current-version"))
+        && !v.trim().is_empty()
+    {
+        return v.trim().to_owned();
+    }
+    let mut found: Vec<String> = std::fs::read_dir(install.join("releases"))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    found.sort_by(|a, b| compare(a, b));
+    found.pop().unwrap_or_else(|| "not found".into())
+}
+
+/// The browser server's version in Pi's mcp.json (Pier's own when it is not there).
+pub fn mcp_version() -> String {
+    let path = crate::addons::Scope::Everywhere.mcp_path();
+    let file: serde_json::Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let args = file["mcpServers"][crate::addons::BROWSER_SERVER]["args"].as_array().cloned().unwrap_or_default();
+    args.iter()
+        .filter_map(|a| a.as_str())
+        .find_map(|a| a.strip_prefix(&format!("{MCP_PACKAGE}@")).map(str::to_owned))
+        .unwrap_or_else(|| PINNED_MCP.into())
+}
+
+/// Versions compared by their numbers ("0.0.100" after "0.0.86").
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |v: &str| v.split(['.', '-']).map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(a).cmp(&parts(b))
+}
+
+pub fn newer(latest: Option<&str>, have: &str) -> bool {
+    latest.is_some_and(|l| compare(l, have).is_gt())
+}
+
+/// What has a newer version, by the last check.
+pub fn available() -> Vec<Item> {
+    let Some(f) = found() else { return Vec::new() };
+    let mut out = Vec::new();
+    if f.pier_behind.is_some_and(|n| n > 0) {
+        out.push(Item::Pier);
+    }
+    if newer(f.pi_latest.as_deref(), &pi_version()) {
+        out.push(Item::Pi);
+    }
+    if newer(f.mcp_latest.as_deref(), &mcp_version()) {
+        out.push(Item::BrowserServer);
+    }
+    out
+}
+
+/// Starts an update, in the background; `wake` at each step.
+pub fn update(item: Item, wake: impl Fn() + Send + Clone + 'static) {
+    if matches!(job(item), Some(Job::Working(_))) {
+        return;
+    }
+    set_job(item, Job::Working("Starting…".into()));
+    std::thread::spawn(move || {
+        let step = |text: &str| {
+            set_job(item, Job::Working(text.into()));
+            wake();
+        };
+        let result = match item {
+            Item::Pi => pi_update(&["update", "--self"], &step).map(|()| Job::Done(format!("Pi {} installed", pi_version()))),
+            Item::Packages => pi_update(&["update", "--extensions"], &step).map(|()| Job::Done("Packages up to date".into())),
+            Item::BrowserServer => browser_server_update().map(|v| Job::Done(format!("{MCP_PACKAGE} {v}: new conversations use it"))),
+            Item::Pier => pier_update(&step),
+        };
+        let job = result.unwrap_or_else(Job::Failed);
+        match &job {
+            Job::Failed(e) => diag::error(Source::Pier, format!("update of {item:?} failed: {e}")),
+            Job::Done(d) => diag::info(Source::Pier, format!("update of {item:?}: {d}")),
+            Job::Relaunch(p) => diag::info(Source::Pier, format!("Pier built anew at {}", p.display())),
+            Job::Working(_) => {}
+        }
+        set_job(item, job);
+        wake();
+    });
+}
+
+fn pi_update(args: &[&str], step: &dyn Fn(&str)) -> Result<(), String> {
+    step("Pi is updating…");
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let out = crate::pi::process::run(args, &home).map_err(|e| format!("cannot run Pi: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
+        Err(said.trim().lines().last().unwrap_or("Pi could not update").to_owned())
+    }
+}
+
+/// Puts the newest version of the browser server in Pi's mcp.json (Pier keeps a newer one than its own).
+fn browser_server_update() -> Result<String, String> {
+    let latest = found().and_then(|f| f.mcp_latest).ok_or("no version found: check again")?;
+    crate::addons::set_browser_server_version(&latest)?;
+    Ok(latest)
+}
+
+/// Brings the folder up to date and builds Pier aside (the running one is locked): Relaunch swaps them.
+fn pier_update(step: &dyn Fn(&str)) -> Result<Job, String> {
+    let dir = Path::new(SOURCE);
+    step("Getting the new commits…");
+    git(dir, &["pull", "--ff-only", "origin", "main"]).map_err(|e| format!("git pull: {e}"))?;
+    step("Building Pier (a few minutes)…");
+    let target = dir.join("target").join("update");
+    let target_arg = target.display().to_string();
+    quiet(&cargo(), dir, &["build", "--release", "--target-dir", &target_arg]).map_err(|e| format!("cargo build: {e}"))?;
+    let built = target.join("release").join(if cfg!(windows) { "pier.exe" } else { "pier" });
+    if !built.is_file() {
+        return Err(format!("the build left no {}", built.display()));
+    }
+    if let Some(f) = lock().found.as_mut() {
+        f.pier_behind = Some(0);
+    }
+    Ok(Job::Relaunch(built))
+}
+
+/// Once Pier has closed, a helper puts the new build in place of this one and starts it.
+pub fn relaunch(built: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(SOURCE));
+    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+    let script = format!(
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Copy-Item -LiteralPath {} -Destination {} -Force; Start-Process -FilePath {} -WorkingDirectory {}",
+        std::process::id(),
+        q(built),
+        q(&exe),
+        q(&exe),
+        q(&cwd)
+    );
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+    }
+    cmd.spawn().map(drop).map_err(|e| format!("cannot start the helper: {e}"))?;
+    diag::info(Source::Pier, "relaunching into the new build");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_by_their_numbers() {
+        assert!(compare("0.0.100", "0.0.86").is_gt());
+        assert!(compare("1.9.0", "1.8.0").is_gt());
+        assert!(compare("1.8.0", "1.8.0").is_eq());
+        assert!(newer(Some("1.9.0"), "1.8.0") && !newer(Some("1.8.0"), "1.9.0") && !newer(None, "1.0.0"));
+    }
+}

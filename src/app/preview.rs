@@ -650,6 +650,49 @@ fn preview_features() {
             entry("com.example/postgres", "Postgres", "Read-only queries and the schema of a PostgreSQL database.", true),
         ]
     };
+    shoot_on("updates", egui::vec2(1200.0, 900.0), true, |ctx| super::settings_page::open_at(ctx, "updates"), |_| {});
+    shoot_on(
+        "health",
+        egui::vec2(1200.0, 900.0),
+        true,
+        |ctx| {
+            use pier::diag::{self, Source};
+            diag::memory_only();
+            diag::info(Source::Browser, "mcp__pier_browser__browser_navigate ok · 812 ms");
+            diag::error(Source::Mcp, "mcp__context7__resolve-library-id failed · 30012 ms: connection refused");
+            diag::info(Source::Pi, "answer from claude-haiku-4-5 · 18402 tokens");
+            for i in 0..240 {
+                super::health_page::record_frame(1.2 + (i % 7) as f32 * 0.3, 4.17);
+            }
+            super::health_page::check_now();
+            super::settings_page::open_at(ctx, "health");
+        },
+        |_| {},
+    );
+    shoot_on(
+        "diagnostics",
+        egui::vec2(1200.0, 900.0),
+        true,
+        |ctx| {
+            use pier::diag::{self, Source};
+            diag::memory_only();
+            diag::info(Source::Pier, "Pier 0.1.0 started");
+            diag::info(Source::Pi, r"Pi started (process 18412) in C:\Users\leo\cafe");
+            diag::info(Source::Pi, "run started");
+            diag::info(Source::Browser, "page opened, Pi reaches it on port 51699");
+            diag::info(Source::Approvals, "asked: mcp__pier_browser__browser_navigate https://demo.playwright.dev/todomvc");
+            diag::info(Source::Approvals, "answered: allowed");
+            diag::info(Source::Browser, "mcp__pier_browser__browser_navigate ok · 812 ms");
+            diag::info(Source::Approvals, "allowed without asking (read-only): mcp__pier_browser__browser_snapshot");
+            diag::error(Source::Browser, "mcp__pier_browser__browser_click failed · 30012 ms: Timeout 30000ms exceeded");
+            diag::info(Source::Mcp, "mcp__context7__resolve-library-id ok · 1204 ms");
+            diag::info(Source::Frames, "slow frame: drawn in 64 ms");
+            diag::info(Source::Pi, "answer from claude-haiku-4-5 · 18402 tokens");
+            diag::info(Source::Pi, "run ended");
+            super::settings_page::open_at(ctx, "diagnostics");
+        },
+        |_| {},
+    );
     shoot_on(
         "addons-discover",
         egui::vec2(1300.0, 860.0),

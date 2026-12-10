@@ -6,8 +6,10 @@ mod approvals;
 mod browser;
 mod catalog;
 mod composer;
+mod diagnostics_page;
 mod diff_view;
 mod files_view;
+mod health_page;
 mod icons;
 mod info;
 mod markdown;
@@ -28,6 +30,7 @@ mod sidebar;
 mod status_bar;
 pub mod style;
 mod transcript_view;
+mod updates_page;
 mod viewer;
 pub mod window;
 
@@ -269,6 +272,10 @@ impl PierApp {
             let _ = pier::pi::process::BROWSER.set(endpoint);
         }
         std::thread::spawn(pier::addons::ensure_browser_server);
+        // Looking only: the Updates page shows what it found, nothing is installed.
+        if !cfg!(test) && pier::updates::due(settings.update_check) {
+            pier::updates::check(|| ());
+        }
         std::thread::spawn(move || pier::checkpoint::prune(&pier::checkpoint::dir(), kept));
         Self {
             ws: Workspace::new(pi_args, recent::path()),
@@ -441,7 +448,7 @@ impl eframe::App for PierApp {
         browser::attach(ui.ctx());
         let started = std::time::Instant::now();
         self.draw(ui);
-        frame_meter(ui.ctx(), started.elapsed());
+        frame_meter(ui.ctx(), started.elapsed(), self.settings.frame_meter);
         // Pi asked for the browser: a page beside the conversation, or the one there is, shown.
         if browser::wanted() {
             match self.browsers.pages.first().map(|p| p.id) {
@@ -462,15 +469,22 @@ impl eframe::App for PierApp {
     }
 }
 
-/// With `PIER_FRAMES` set: what each frame costs, in the window's top right corner, and one line per frame in
+/// A frame Pier took long to draw goes to the log. With the Frame meter setting (or `PIER_FRAMES`): what each
+/// frame costs, in the window's top right corner; with `PIER_FRAMES`, also one line per frame in
 /// `%LOCALAPPDATA%\Pierrames.csv` (written each second): when, the time Pier took to draw it, the time since the
 /// last one, what the wheel gave and what went on. The worst of the last second leaves out the first frame after a
 /// pause (its gap is the pause).
-fn frame_meter(ctx: &egui::Context, drew: std::time::Duration) {
+fn frame_meter(ctx: &egui::Context, drew: std::time::Duration, shown: bool) {
     use std::io::Write;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    if !*ON.get_or_init(|| std::env::var_os("PIER_FRAMES").is_some()) {
+    // Longer than three frames at 60 Hz: a hitch anyone sees.
+    if drew > Duration::from_millis(50) {
+        pier::diag::info(pier::diag::Source::Frames, format!("slow frame: drawn in {:.0} ms", drew.as_secs_f32() * 1000.0));
+    }
+    health_page::record_frame(drew.as_secs_f32() * 1000.0, ctx.input(|i| i.unstable_dt) * 1000.0);
+    let csv = *ON.get_or_init(|| std::env::var_os("PIER_FRAMES").is_some());
+    if !shown && !csv {
         return;
     }
     let id = egui::Id::NULL.with("frame meter");
@@ -487,7 +501,9 @@ fn frame_meter(ctx: &egui::Context, drew: std::time::Duration) {
         format!("draw {cpu:4.1} ms (worst {worst_cpu:4.1})  ·  gap {gap:5.1} ms (worst {worst_gap:5.1})  ·  {} frames/s", seen.len());
     ctx.data_mut(|d| d.insert_temp(id, seen));
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    log.push(format!("{now:.4},{cpu:.2},{gap:.2},{given:.1},{out:.1}"));
+    if csv {
+        log.push(format!("{now:.4},{cpu:.2},{gap:.2},{given:.1},{out:.1}"));
+    }
     if log.len() >= 120 {
         let path = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Pier");
         let _ = std::fs::create_dir_all(&path);

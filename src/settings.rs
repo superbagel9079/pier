@@ -176,6 +176,14 @@ pub struct Settings {
     pub gradient_around: bool,
     pub ui_font: String,
     pub code_font: String,
+    /// What Pier writes down (Settings › Diagnostics).
+    pub log_level: crate::diag::Level,
+    /// Log files older than this many days are deleted when Pier starts.
+    pub log_days: u64,
+    /// Draw time and the gaps between frames, in a corner.
+    pub frame_meter: bool,
+    /// How often Pier looks for updates by itself (it only looks).
+    pub update_check: crate::updates::Every,
 }
 
 impl Default for Settings {
@@ -208,6 +216,10 @@ impl Default for Settings {
             gradient_around: true,
             ui_font: "Segoe UI".into(),
             code_font: "Cascadia Mono".into(),
+            log_level: crate::diag::Level::Normal,
+            log_days: 7,
+            frame_meter: false,
+            update_check: crate::updates::Every::Week,
         }
     }
 }
@@ -216,6 +228,7 @@ impl Default for Settings {
 pub const TEXT_SIZES: [u16; 4] = [90, 100, 110, 125];
 pub const AUTO_DENY: [u64; 4] = [30, 60, 120, 0];
 pub const RESTORE_DAYS: [u64; 3] = [7, 30, 90];
+pub const LOG_DAYS: [u64; 3] = [1, 7, 30];
 
 /// The auto-deny delay new Pi processes get (they read it from `PIER_APPROVAL_TIMEOUT_MS`); set from the settings.
 pub static APPROVAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
@@ -224,6 +237,7 @@ impl Settings {
     /// Pushes what the core reads to where it reads it.
     pub fn publish(&self) {
         APPROVAL_TIMEOUT_MS.store(self.auto_deny_secs.saturating_mul(1000), Ordering::Relaxed);
+        crate::diag::set_level(self.log_level);
     }
 }
 
