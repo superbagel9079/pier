@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Titles already read, by file and modification time: finding one reads the whole file, so only changed files are reread.
-pub type TitleCache = HashMap<PathBuf, (SystemTime, String, String)>;
+pub type TitleCache = HashMap<PathBuf, (SystemTime, String, String, Option<PathBuf>)>;
 
 const TITLE_CHARS: usize = 60;
 
@@ -21,6 +21,17 @@ pub struct SavedSession {
     pub title: String,
     /// The start of Pi's last answer, on one line; empty when it has none.
     pub last: String,
+    /// The session it was forked from (Pi's `parentSession`), if it is a fork.
+    pub parent: Option<PathBuf>,
+}
+
+/// The session `path` was forked from: Pi writes it in the file's first line, its header.
+pub fn parent_of(path: &Path) -> Option<PathBuf> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut first = String::new();
+    BufReader::new(file).read_line(&mut first).ok()?;
+    let header: serde_json::Value = serde_json::from_str(&first).ok()?;
+    (header["type"] == "session").then(|| header["parentSession"].as_str().map(PathBuf::from)).flatten()
 }
 
 pub fn home() -> PathBuf {
@@ -95,15 +106,16 @@ fn list_dir(folder: &Path, max: usize, cache: &mut TitleCache) -> Vec<SavedSessi
     files
         .into_iter()
         .map(|(path, modified, bytes)| {
-            let (title, last) = match cache.get(&path) {
-                Some((at, title, last)) if *at == modified => (title.clone(), last.clone()),
+            let (title, last, parent) = match cache.get(&path) {
+                Some((at, title, last, parent)) if *at == modified => (title.clone(), last.clone(), parent.clone()),
                 _ => {
                     let (title, last) = title_of(&path);
-                    cache.insert(path.clone(), (modified, title.clone(), last.clone()));
-                    (title, last)
+                    let parent = parent_of(&path);
+                    cache.insert(path.clone(), (modified, title.clone(), last.clone(), parent.clone()));
+                    (title, last, parent)
                 }
             };
-            SavedSession { title, last, path, modified, bytes }
+            SavedSession { title, last, path, modified, bytes, parent }
         })
         .collect()
 }
@@ -200,6 +212,20 @@ fn snippet(text: &str, q: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_fork_names_the_session_it_came_from() {
+        let dir = std::env::temp_dir().join(format!("pier-fork-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fork = dir.join("fork.jsonl");
+        std::fs::write(&fork, r#"{"type":"session","version":3,"id":"b","parentSession":"C:/s/a.jsonl"}"#.to_owned() + "\n").unwrap();
+        let plain = dir.join("plain.jsonl");
+        std::fs::write(&plain, r#"{"type":"session","version":3,"id":"a"}"#.to_owned() + "\n").unwrap();
+        assert_eq!(parent_of(&fork), Some(PathBuf::from("C:/s/a.jsonl")));
+        assert_eq!(parent_of(&plain), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
@@ -212,7 +238,7 @@ mod tests {
         assert_eq!(list_dir(&dir, 5, &mut cache)[0].title, "first");
 
         let at = std::fs::metadata(&file).unwrap().modified().unwrap();
-        cache.insert(file.clone(), (at, "from cache".into(), String::new()));
+        cache.insert(file.clone(), (at, "from cache".into(), String::new(), None));
         assert_eq!(list_dir(&dir, 5, &mut cache)[0].title, "from cache", "unchanged file: not read again");
 
         std::thread::sleep(std::time::Duration::from_millis(30));

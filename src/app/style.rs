@@ -207,7 +207,54 @@ fn progress(start: std::time::Instant, secs: f32) -> Option<f32> {
     (p < 1.0).then(|| super::motion::ease_out(p))
 }
 
+/// A colour's relative luminance (WCAG 2).
+fn luminance(c: Color32) -> f32 {
+    let f = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+}
+
+/// The contrast ratio of two colours (WCAG 2): 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// What text is read against: WCAG AA asks 4.5:1 for normal text.
+const READABLE: f32 = 4.5;
+
+/// `c`, moved toward `toward` just enough to read at `READABLE` on every one of `on`; its hue kept as far as it goes.
+fn readable_on(c: Color32, toward: Color32, on: &[Color32]) -> Color32 {
+    let mut out = c;
+    for step in 1..=20 {
+        if on.iter().all(|b| contrast(out, *b) >= READABLE) {
+            break;
+        }
+        out = lerp_color(c, toward, step as f32 / 20.0);
+    }
+    out
+}
+
+fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
+    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * k).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
 impl Theme {
+    /// Text, secondary text and links readable on the background and on cards (WCAG AA, 4.5:1): an editor's palette
+    /// whose greys are too faint gets them a little nearer the text colour, the text a little nearer black or white.
+    fn readable(mut self) -> Self {
+        let on = [self.bg, self.card];
+        let dark = luminance(self.bg) < 0.2;
+        let extreme = if dark { Color32::WHITE } else { Color32::BLACK };
+        self.fg = readable_on(self.fg, extreme, &on);
+        self.dim = readable_on(self.dim, self.fg, &on);
+        self.link = readable_on(self.link, self.fg, &on);
+        self
+    }
+
     /// The theme being drawn: the settings', or on its way there from the last one.
     pub fn of(dark: bool) -> Self {
         let t = Self::settled(dark);
@@ -280,7 +327,7 @@ impl Theme {
             (t.green, t.red) = (harmonize(t.green, m), harmonize(t.red, m));
             t.yellow = attention(m, t.yellow, dark);
         }
-        t
+        t.readable()
     }
 
     /// A look's colors, without the accent chosen in the settings (the theme gallery shows each look's own).
@@ -310,7 +357,7 @@ impl Theme {
             // pier-interface's buttons: every one an accent tint (16%), the main one of a place a stronger one (38%).
             t.button = Some((accent, 0.16));
             t.primary = t.tint(accent, 0.38);
-            t
+            t.readable()
         };
         let mut t = match (look, dark) {
             // pier-interface's Pier dark and Pier light (themes.js): the accent is the text colour.
@@ -2299,5 +2346,29 @@ mod tests {
         assert_eq!(super::plain("[\u{23f0} —]"), "[ -]");
         assert_eq!(super::plain("\u{1f4b5} $0.0000"), "$0.0000");
         assert_eq!(super::plain("two\nlines"), "two\nlines");
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    #[test]
+    fn every_look_reads_at_aa() {
+        use pier::settings::Look::*;
+        for look in [
+            Pier, Graphite, Paper, Midnight, Nord, Catppuccin, Gruvbox, TokyoNight, RosePine, Everforest, Solarized, Github, Dracula,
+            OneDark, Kanagawa, Ayu, Monokai, Flexoki,
+        ] {
+            for dark in [true, false] {
+                let t = Theme::of_look(look, dark);
+                for (name, c) in [("text", t.fg), ("secondary text", t.dim), ("links", t.link)] {
+                    for (on, b) in [("background", t.bg), ("cards", t.card)] {
+                        let r = contrast(c, b);
+                        assert!(r >= READABLE - 0.05, "{look:?} ({}): {name} on {on} at {r:.2}:1", if dark { "dark" } else { "light" });
+                    }
+                }
+            }
+        }
     }
 }

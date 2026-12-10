@@ -1,0 +1,297 @@
+//! A project's git repository, as Pier shows it: the branch and how far it is from its remote, the changed files,
+//! the branches, the recent commits with the lanes to draw them as a tree. Read with git itself (no window), and
+//! the few actions the user starts from Pier: switch, create a branch, pull, push, fetch.
+
+use std::path::{Path, PathBuf};
+
+/// How many commits the history shows.
+pub const COMMITS: usize = 80;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Repo {
+    pub root: PathBuf,
+    /// `None` when detached.
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Each changed file: git's two status letters ("M ", "??", " D") and its path from the root.
+    pub changed: Vec<(String, String)>,
+    pub branches: Vec<Branch>,
+    pub commits: Vec<Commit>,
+    /// Where the commits' lanes go, row by row (as many as `commits`).
+    pub graph: Vec<GraphRow>,
+    /// The `origin` remote, as a web address when it is one ("https://github.com/owner/repo").
+    pub remote: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Branch {
+    pub name: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Commit {
+    pub hash: String,
+    pub short: String,
+    pub parents: Vec<String>,
+    /// "2 hours ago".
+    pub when: String,
+    pub author: String,
+    /// Branches and tags pointing at it ("HEAD -> main", "origin/main", "tag: v1").
+    pub refs: Vec<String>,
+    pub subject: String,
+}
+
+/// One commit's row of the tree: its lane, and the lines down to the next row (from a lane here to a lane there).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GraphRow {
+    pub lane: usize,
+    pub lines: Vec<(usize, usize)>,
+    /// Lanes used on this row, the widest it gets.
+    pub width: usize,
+}
+
+/// Runs git in `dir`; its output, or what it said went wrong.
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
+        Err(said.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git failed").trim().to_owned())
+    }
+}
+
+/// The repository `folder` is in; `Ok(None)` when it is in none.
+pub fn read(folder: &Path) -> Result<Option<Repo>, String> {
+    let Ok(root) = git(folder, &["rev-parse", "--show-toplevel"]) else { return Ok(None) };
+    let root = PathBuf::from(root.trim());
+    let mut repo = Repo { root: root.clone(), ..Repo::default() };
+    status(&mut repo, &git(&root, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])?);
+    let refs = git(&root, &["for-each-ref", "--format=%(refname:short)%09%(upstream:short)%09%(HEAD)", "refs/heads"])?;
+    repo.branches = refs
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split('\t');
+            let name = p.next()?.to_owned();
+            let upstream = p.next().filter(|u| !u.is_empty()).map(str::to_owned);
+            Some(Branch { name, upstream, current: p.next() == Some("*") })
+        })
+        .collect();
+    // A repository with no commit yet has no log.
+    let n = format!("-n{COMMITS}");
+    let log = git(&root, &["log", "--all", "--topo-order", &n, "--format=%H%x1f%P%x1f%h%x1f%cr%x1f%an%x1f%D%x1f%s"]).unwrap_or_default();
+    repo.commits = log.lines().filter_map(commit).collect();
+    repo.graph = graph(&repo.commits);
+    repo.remote = git(&root, &["remote", "get-url", "origin"]).ok().and_then(|u| web_address(u.trim()));
+    Ok(Some(repo))
+}
+
+fn status(repo: &mut Repo, text: &str) {
+    for line in text.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            repo.branch = (head != "(detached)").then(|| head.to_owned());
+        } else if let Some(up) = line.strip_prefix("# branch.upstream ") {
+            repo.upstream = Some(up.to_owned());
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut p = ab.split(' ');
+            repo.ahead = p.next().and_then(|a| a.trim_start_matches('+').parse().ok()).unwrap_or(0);
+            repo.behind = p.next().and_then(|b| b.trim_start_matches('-').parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("u ")) {
+            // "1 XY sub mH mI mW hH hI path"
+            let parts: Vec<&str> = rest.splitn(8, ' ').collect();
+            if let (Some(xy), Some(path)) = (parts.first(), parts.get(7)) {
+                repo.changed.push((xy.replace('.', " "), (*path).to_owned()));
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            // "2 XY sub mH mI mW hH hI Xscore path<TAB>orig"
+            let parts: Vec<&str> = rest.splitn(9, ' ').collect();
+            if let (Some(xy), Some(paths)) = (parts.first(), parts.get(8)) {
+                repo.changed.push((xy.replace('.', " "), paths.split('\t').next().unwrap_or(paths).to_owned()));
+            }
+        } else if let Some(path) = line.strip_prefix("? ") {
+            repo.changed.push(("??".into(), path.to_owned()));
+        }
+    }
+}
+
+fn commit(line: &str) -> Option<Commit> {
+    let p: Vec<&str> = line.split('\x1f').collect();
+    if p.len() < 7 {
+        return None;
+    }
+    Some(Commit {
+        hash: p[0].to_owned(),
+        parents: p[1].split_whitespace().map(str::to_owned).collect(),
+        short: p[2].to_owned(),
+        when: p[3].to_owned(),
+        author: p[4].to_owned(),
+        refs: p[5].split(", ").filter(|r| !r.is_empty()).map(str::to_owned).collect(),
+        subject: p[6..].join("\x1f"),
+    })
+}
+
+/// The lanes of the commits (newest first, parents after children): each commit on the lane that waited for it,
+/// its first parent down the same lane, its others on lanes of their own; lanes freed are used again.
+pub fn graph(commits: &[Commit]) -> Vec<GraphRow> {
+    let mut lanes: Vec<Option<&str>> = Vec::new();
+    let mut rows: Vec<GraphRow> = Vec::with_capacity(commits.len());
+    for (r, c) in commits.iter().enumerate() {
+        let lane = match lanes.iter().position(|l| *l == Some(c.hash.as_str())) {
+            Some(i) => i,
+            None => free(&mut lanes),
+        };
+        // Lanes that also waited for it (branches meeting here) end here.
+        let met: Vec<usize> = (0..lanes.len()).filter(|&i| i != lane && lanes[i] == Some(c.hash.as_str())).collect();
+        for &i in &met {
+            lanes[i] = None;
+        }
+        // The lines from the row above end on this commit, whichever lane they came down.
+        if let Some(above) = r.checked_sub(1).and_then(|a| rows.get_mut(a)) {
+            for line in &mut above.lines {
+                if met.contains(&line.1) {
+                    line.1 = lane;
+                }
+            }
+        }
+        lanes[lane] = c.parents.first().map(String::as_str);
+        let mut lines: Vec<(usize, usize)> = Vec::new();
+        for p in c.parents.iter().skip(1) {
+            match lanes.iter().position(|l| *l == Some(p.as_str())) {
+                Some(i) => lines.push((lane, i)),
+                None => {
+                    let i = free(&mut lanes);
+                    lanes[i] = Some(p.as_str());
+                    lines.push((lane, i));
+                }
+            }
+        }
+        // Every lane still waiting goes down; this commit's to its first parent.
+        for (i, l) in lanes.iter().enumerate() {
+            if l.is_some() && !lines.contains(&(lane, i)) {
+                lines.push((if i == lane { lane } else { i }, i));
+            }
+        }
+        while lanes.last() == Some(&None) {
+            lanes.pop();
+        }
+        let width = lanes.len().max(lane + 1);
+        rows.push(GraphRow { lane, lines, width });
+    }
+    // The last row's lines lead to commits not shown: they stop there.
+    if let Some(last) = rows.last_mut() {
+        last.lines.clear();
+    }
+    rows
+}
+
+fn free(lanes: &mut Vec<Option<&str>>) -> usize {
+    match lanes.iter().position(Option::is_none) {
+        Some(i) => i,
+        None => {
+            lanes.push(None);
+            lanes.len() - 1
+        }
+    }
+}
+
+/// A remote's web address: `git@github.com:o/r.git` and `https://github.com/o/r.git` give `https://github.com/o/r`.
+pub fn web_address(remote: &str) -> Option<String> {
+    let rest = if let Some(r) = remote.strip_prefix("git@") {
+        r.replacen(':', "/", 1)
+    } else if let Some(r) = remote.strip_prefix("ssh://git@") {
+        r.to_owned()
+    } else {
+        // Credentials in the address stay out of it.
+        let r = remote.strip_prefix("https://").or_else(|| remote.strip_prefix("http://"))?;
+        r.rsplit_once('@').map_or(r, |(_, host)| host).to_owned()
+    };
+    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
+    Some(format!("https://{rest}"))
+}
+
+/// Which forge hosts a web address, by its name: GitHub, GitLab, or Forgejo/Gitea (Codeberg runs Forgejo).
+pub fn forge(web: &str) -> Option<&'static str> {
+    let host = web.strip_prefix("https://")?.split('/').next()?.to_ascii_lowercase();
+    if host == "github.com" || host.starts_with("github.") {
+        Some("GitHub")
+    } else if host == "gitlab.com" || host.contains("gitlab") {
+        Some("GitLab")
+    } else if host == "codeberg.org" || host.contains("forgejo") || host.contains("gitea") {
+        Some("Forgejo")
+    } else {
+        None
+    }
+}
+
+/// A branch name git takes: no spaces, no `..`, none of `~^:?*[\`, not starting with `-` or ending with `.lock`.
+pub fn valid_branch(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '/'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(hash: &str, parents: &[&str]) -> Commit {
+        Commit {
+            hash: hash.into(),
+            short: hash.into(),
+            parents: parents.iter().map(|p| (*p).to_owned()).collect(),
+            when: String::new(),
+            author: String::new(),
+            refs: Vec::new(),
+            subject: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_branch_and_its_merge_take_two_lanes() {
+        // m merges b into a; b and a both come from root.
+        let commits = [c("m", &["a", "b"]), c("b", &["root"]), c("a", &["root"]), c("root", &[])];
+        let g = graph(&commits);
+        assert_eq!(g.iter().map(|r| r.lane).collect::<Vec<_>>(), vec![0, 1, 0, 0]);
+        assert!(g[0].lines.contains(&(0, 1)), "the merge reaches its second parent's lane: {:?}", g[0].lines);
+        assert!(g[1].lines.contains(&(1, 1)), "the branch goes on down its lane: {:?}", g[1].lines);
+        assert!(g[2].lines.contains(&(1, 0)), "and joins the main lane at root: {:?}", g[2].lines);
+        assert!(g[3].lines.is_empty());
+    }
+
+    #[test]
+    fn status_reads_the_branch_and_the_files() {
+        let mut r = Repo::default();
+        status(
+            &mut r,
+            "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -1\n1 .M N... 100644 100644 100644 a b src/lib.rs\n? new.txt\n",
+        );
+        assert_eq!((r.branch.as_deref(), r.ahead, r.behind), (Some("main"), 2, 1));
+        assert_eq!(r.changed, vec![(" M".to_owned(), "src/lib.rs".to_owned()), ("??".to_owned(), "new.txt".to_owned())]);
+    }
+
+    #[test]
+    fn remotes_become_web_addresses_and_forges() {
+        assert_eq!(web_address("git@github.com:o/r.git").as_deref(), Some("https://github.com/o/r"));
+        assert_eq!(web_address("https://user:tok@gitlab.com/o/r.git").as_deref(), Some("https://gitlab.com/o/r"));
+        assert_eq!(forge("https://codeberg.org/o/r"), Some("Forgejo"));
+        assert_eq!(forge("https://github.com/o/r"), Some("GitHub"));
+        assert!(valid_branch("feat/cafe") && !valid_branch("a b") && !valid_branch("-x") && !valid_branch("a..b"));
+    }
+}

@@ -321,6 +321,21 @@ fn preview() {
             app.settings_open = true;
         },
     );
+    // Narrow: nothing may reach past the right margin.
+    shoot_on(
+        "settings-project-narrow",
+        egui::vec2(820.0, 1150.0),
+        true,
+        |ctx| {
+            super::projects_page::edit(ctx, std::path::Path::new("C:/work/blog"));
+            page("projects")(ctx);
+        },
+        |app| {
+            tabs(true)(app);
+            app.settings_open = true;
+        },
+    );
+    shoot_on("settings-everywhere-narrow", egui::vec2(820.0, 800.0), true, page("everywhere"), |app| app.settings_open = true);
     shoot_on("settings-everywhere", egui::vec2(1200.0, 800.0), true, page("everywhere"), |app| app.settings_open = true);
     shoot_on("settings-appearance-light", egui::vec2(1200.0, 1500.0), false, page("appearance"), |app| {
         app.settings_open = true;
@@ -564,6 +579,25 @@ fn preview_features() {
     tree.get_by_label("Files").click();
     tree.run_steps(4);
     save(&mut tree, "files-tree");
+    // Pier's own repository in the Git view: its branch, changes, branches and history as a tree.
+    let mut git = harness(egui::vec2(1300.0, 1000.0), true, |_| {}, |app| app.ws.tabs = vec![Tab::offline(env!("CARGO_MANIFEST_DIR"))]);
+    git.get_by_label("Git").click();
+    for _ in 0..30 {
+        git.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    save(&mut git, "git-view");
+    // The same, while Pi waits on a GitHub sign-in: the code to enter, on top.
+    pier::forge::show_for_preview(Some(pier::forge::SignIn {
+        forge: pier::forge::Forge::GitHub,
+        host: "github.com".into(),
+        phase: pier::forge::Phase::Code { code: "4F2A-9C1D".into(), url: "https://github.com/login/device".into() },
+        asked_by_pi: Some("clone acme/shop, a private repository".into()),
+        started: std::time::Instant::now(),
+    }));
+    git.run_steps(4);
+    save(&mut git, "git-sign-in");
+    pier::forge::show_for_preview(None);
     // A Markdown file rendered, and a Rust file's source.
     let readme = project.join("README.md");
     shoot_on(
@@ -651,6 +685,12 @@ fn preview_features() {
         ]
     };
     shoot_on("updates", egui::vec2(1200.0, 900.0), true, |ctx| super::settings_page::open_at(ctx, "updates"), |_| {});
+    let mut accounts = harness(egui::vec2(1200.0, 900.0), true, |ctx| super::settings_page::open_at(ctx, "accounts"), |_| {});
+    for _ in 0..20 {
+        accounts.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    save(&mut accounts, "accounts");
     shoot_on(
         "health",
         egui::vec2(1200.0, 900.0),

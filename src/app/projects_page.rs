@@ -292,14 +292,12 @@ fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
         if !plain && ui.button("Remove the picture").clicked() {
             set_picture(look, None);
         }
-        ui.label(
-            RichText::new(format!(
-                "Square, {0} × {0} px or larger; PNG, JPEG or BMP. Another shape is cut to its middle square.",
-                pier::projects::PICTURE_SIDE
-            ))
-            .small()
-            .weak(),
+        // Wrapped beside the button: one long line would push the card past the page's right margin.
+        let hint = format!(
+            "Square, {0} × {0} px or larger; PNG, JPEG or BMP. Another shape is cut to its middle square.",
+            pier::projects::PICTURE_SIDE
         );
+        ui.add(egui::Label::new(RichText::new(hint).small().weak()).wrap());
     });
     if let Some(e) = ui.data(|d| d.get_temp::<String>(picture_error_id())) {
         style::notice(ui, t.red, &e, |_| ());

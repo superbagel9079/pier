@@ -9,6 +9,8 @@ pub mod checkpoint;
 pub mod complete;
 pub mod diag;
 pub mod files;
+pub mod forge;
+pub mod git;
 pub mod pi;
 pub mod presets;
 pub mod projects;

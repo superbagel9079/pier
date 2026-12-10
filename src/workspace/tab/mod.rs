@@ -443,7 +443,16 @@ impl Tab {
 
     /// Answers the approval the user saw (by id), if it is still the one shown.
     pub fn approve(&mut self, id: &str, allowed: bool) {
-        self.t.answer(id, allowed);
+        // Pi asked to sign in to a forge: allowed, Pier starts the sign-in; Pi's tool waits for the account.
+        let connect = self.t.approvals.front().filter(|a| a.id == id).and_then(|a| a.connect.clone());
+        if self.t.answer(id, allowed)
+            && allowed
+            && let Some(c) = connect
+            && let Some(forge) = crate::forge::Forge::from_key(&c.forge)
+        {
+            let reason = if c.reason.trim().is_empty() { "Pi asked to sign in".to_owned() } else { c.reason };
+            crate::forge::start_sign_in(forge, &c.host, Some(reason));
+        }
     }
 
     /// Allows the shown approval and adds what its command was offered as to the allowlist, so it runs without

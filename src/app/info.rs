@@ -9,7 +9,7 @@ use pier::workspace::{Tab, Workspace};
 use std::path::Path;
 use std::time::Instant;
 
-/// Below this window width the column is not shown; the head keeps the context gauge.
+/// From this window width the column shows unless hidden; below it, only when asked for (narrower).
 pub const MIN_WINDOW: f32 = 1100.0;
 
 fn hidden_id() -> egui::Id {
@@ -19,13 +19,24 @@ fn view_id() -> egui::Id {
     egui::Id::NULL.with("info_view")
 }
 
-/// The user hid the column (the head's panel button).
-pub fn hidden(ui: &egui::Ui) -> bool {
-    ui.data(|d| d.get_temp::<bool>(hidden_id())).unwrap_or(false)
+fn asked_id() -> egui::Id {
+    egui::Id::NULL.with("info_asked")
 }
-pub fn toggle(ui: &egui::Ui) {
-    let now = hidden(ui);
-    ui.data_mut(|d| d.insert_temp(hidden_id(), !now));
+
+/// Whether the column shows: in a wide window unless the user hid it (the head's panel button), in a narrow one
+/// only when they asked for it, as the conversations column does.
+pub fn shown(ui: &egui::Ui, wide: bool) -> bool {
+    if wide {
+        !ui.data(|d| d.get_temp::<bool>(hidden_id())).unwrap_or(false)
+    } else {
+        ui.data(|d| d.get_temp::<bool>(asked_id())).unwrap_or(false)
+    }
+}
+
+pub fn toggle(ui: &egui::Ui, wide: bool) {
+    let now = shown(ui, wide);
+    let (id, value) = if wide { (hidden_id(), now) } else { (asked_id(), !now) };
+    ui.data_mut(|d| d.insert_temp(id, value));
 }
 /// The column's views, behind its icons.
 #[derive(Clone, Copy, PartialEq)]
@@ -33,23 +44,47 @@ enum View {
     Details,
     Restore,
     Files,
+    Git,
 }
 
 fn set_view(ui: &egui::Ui, view: View) {
     ui.data_mut(|d| d.insert_temp(view_id(), view));
 }
 
+/// The Git view, shown (the head's branch menu).
+pub fn show_view_git(ui: &egui::Ui) {
+    ui.data_mut(|d| {
+        d.insert_temp(hidden_id(), false);
+        d.insert_temp(asked_id(), true);
+    });
+    set_view(ui, View::Git);
+}
+
+/// The column shown, whatever its view (a sign-in to follow).
+pub fn reveal(ui: &egui::Ui) {
+    ui.data_mut(|d| {
+        d.insert_temp(hidden_id(), false);
+        d.insert_temp(asked_id(), true);
+    });
+}
+
 /// Back on Details, shown (the rail's Waiting for you).
 pub fn show_again(ui: &egui::Ui) {
-    ui.data_mut(|d| d.insert_temp(hidden_id(), false));
+    ui.data_mut(|d| {
+        d.insert_temp(hidden_id(), false);
+        d.insert_temp(asked_id(), true);
+    });
     set_view(ui, View::Details);
 }
 
 /// `new_page`: the New conversation page is shown, so no conversation is active. `current`: the file open over the
 /// conversation, marked in the Files view.
 pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Option<&std::path::Path>) {
-    // Resizable from its left edge, as the conversations column is from its right one.
-    egui::Panel::right("info").resizable(true).default_size(360.0).size_range(300.0..=560.0).frame(style::clear(0)).show(ui, |ui| {
+    // Resizable from its left edge, as the conversations column is from its right one; narrower in a small window,
+    // where the conversation keeps most of the room.
+    let wide = ui.ctx().content_rect().width() >= MIN_WINDOW;
+    let (id, size, range) = if wide { ("info", 360.0, 300.0..=560.0) } else { ("info narrow", 280.0, 240.0..=400.0) };
+    egui::Panel::right(id).resizable(true).default_size(size).size_range(range).frame(style::clear(0)).show(ui, |ui| {
         let view = ui.data(|d| d.get_temp::<View>(view_id())).unwrap_or(View::Details);
         // The views' icons, under each an underline for the chosen one; a hairline under them all, level with the head's.
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -61,6 +96,7 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
                 (icons::INFO, "Details", View::Details),
                 (icons::FOLDER, "Files", View::Files),
                 (icons::HISTORY, "Restore points", View::Restore),
+                (icons::GIT_BRANCH, "Git", View::Git),
             ] {
                 let r = style::icon_button(ui, icon, hint, view == this);
                 if view == this {
@@ -79,6 +115,8 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
         super::style::scrolled(ui, egui::ScrollArea::vertical().auto_shrink(false), [false, true], |ui| {
             egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
+                // A sign-in going on (Pi asked for one, or a button): its code and progress on top, in every view.
+                super::accounts_page::sign_in_card(ui);
                 let tab = if new_page { None } else { ws.active_tab().map(|t| t.id) };
                 if view == View::Files {
                     match tab.and_then(|id| ws.tabs.iter().find(|t| t.id == id)) {
@@ -87,6 +125,16 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
                                 touched(tab.t.entries()).into_iter().map(|f| (tab.folder.join(&f.path), f.added, f.removed)).collect();
                             super::files_view::tree(ui, &tab.folder, &changed, current);
                         }
+                        Some(_) => {
+                            ui.label(RichText::new("This conversation has no project folder.").weak());
+                        }
+                        None => empty(ui),
+                    }
+                    return;
+                }
+                if view == View::Git {
+                    match tab.and_then(|id| ws.tabs.iter().find(|t| t.id == id)) {
+                        Some(tab) if !pier::recent::is_no_folder(&tab.folder) => super::git_view::view(ui, &tab.folder),
                         Some(_) => {
                             ui.label(RichText::new("This conversation has no project folder.").weak());
                         }
@@ -130,7 +178,7 @@ fn empty(ui: &mut egui::Ui) {
 }
 
 /// A card with its title and, at its right, a dim note.
-fn section(ui: &mut egui::Ui, title: &str, note: &str, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn section(ui: &mut egui::Ui, title: &str, note: &str, body: impl FnOnce(&mut egui::Ui)) {
     style::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 8.0;

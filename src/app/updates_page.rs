@@ -44,14 +44,14 @@ pub(super) fn show(ui: &mut egui::Ui) {
     ui.add_space(14.0);
 
     let f = found.clone().unwrap_or_default();
-    style::card(ui).show(ui, |ui| {
+    // As the settings' rows: 12 points around the text, 60 at least, a line across the whole card between.
+    style::card(ui).inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut first = true;
         let mut separator = |ui: &mut egui::Ui| {
             if !first {
-                ui.add_space(6.0);
-                ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, t.line));
-                ui.add_space(7.0);
+                ui.painter().hline(ui.max_rect().x_range().expand(16.0), ui.cursor().top(), egui::Stroke::new(1.0, t.line));
             }
             first = false;
         };
@@ -86,16 +86,15 @@ pub(super) fn show(ui: &mut egui::Ui) {
 
         // The browser engine: Windows' own.
         separator(ui);
-        ui.horizontal(|ui| {
-            logo(ui, icons::GLOBE);
-            ui.vertical(|ui| {
-                ui.label(format!("Browser engine · WebView2 {}", webview()));
-                ui.label(RichText::new("Windows keeps it up to date.").small().weak());
-            });
+        let line = ui.horizontal(|ui| {
+            let at = slot(ui);
+            text(ui, &format!("Browser engine · WebView2 {}", webview()), "Windows keeps it up to date.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new("By Windows").small().weak());
             });
+            at
         });
+        logo(ui, icons::GLOBE, line.inner, line.response.rect);
 
         // Pier's browser server.
         separator(ui);
@@ -130,12 +129,30 @@ pub(super) fn show(ui: &mut egui::Ui) {
     }
 }
 
-fn logo(ui: &mut egui::Ui, icon: icons::Icon) {
+/// Room for an item's logo; painted by `logo` once the row's height is known, centred on its lines.
+/// An item's name and detail, with the settings rows' room around them.
+fn text(ui: &mut egui::Ui, title: &str, detail: &str) {
+    ui.vertical(|ui| {
+        ui.add_space(12.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(title);
+        ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate());
+        ui.add_space(12.0);
+    });
+}
+
+fn slot(ui: &mut egui::Ui) -> egui::Rect {
+    ui.set_min_height(60.0);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 1.0), egui::Sense::hover());
+    ui.add_space(4.0);
+    r
+}
+
+fn logo(ui: &mut egui::Ui, icon: icons::Icon, slot: egui::Rect, row: egui::Rect) {
     let t = style::theme(ui);
-    let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+    let r = egui::Rect::from_center_size(egui::pos2(slot.center().x, row.center().y), egui::vec2(30.0, 30.0));
     ui.painter().rect_filled(r, style::radius(ui), t.wash(0.06));
     style::image(icon, 16.0).tint(t.fg).paint_at(ui, egui::Rect::from_center_size(r.center(), egui::vec2(16.0, 16.0)));
-    ui.add_space(4.0);
 }
 
 /// An item: its logo, name and detail; on the right, where its update is, or a button when one is out.
@@ -149,12 +166,9 @@ fn row(
     wake: &(impl Fn() + Send + Clone + 'static),
 ) {
     let t = style::theme(ui);
-    ui.horizontal(|ui| {
-        logo(ui, icon);
-        ui.vertical(|ui| {
-            ui.label(title);
-            ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate());
-        });
+    let line = ui.horizontal(|ui| {
+        let at = slot(ui);
+        text(ui, title, detail);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match updates::job(item) {
             Some(Job::Working(step)) => {
                 ui.spinner();
@@ -195,5 +209,7 @@ fn row(
                 }
             },
         });
+        at
     });
+    logo(ui, icon, line.inner, line.response.rect);
 }

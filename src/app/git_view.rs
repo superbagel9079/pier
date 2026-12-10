@@ -1,0 +1,449 @@
+//! The project's git repository: a view of the right column (the branch, the changed files, the branches, the
+//! history as a tree) and the head's branch chip with its menu. Read in the background, every few seconds while
+//! shown; git's own commands do the work, started by the user.
+
+use super::{icons, menu, style};
+use eframe::egui::{self, Color32, RichText};
+use pier::git::{self, Repo};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Read again after this long, while shown.
+const STALE: Duration = Duration::from_secs(4);
+
+#[derive(Default)]
+struct Entry {
+    /// `Some(None)`: not a repository. Shared, not copied: the head's chip reads it every frame.
+    repo: Option<Option<Arc<Repo>>>,
+    error: Option<String>,
+    loading: bool,
+    at: Option<Instant>,
+    /// What runs now (Pull, Push…).
+    job: Option<String>,
+    /// How the last action went: done, or what git said.
+    said: Option<(bool, String)>,
+}
+
+static STATE: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
+
+fn with<R>(folder: &Path, f: impl FnOnce(&mut Entry) -> R) -> R {
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(s.get_or_insert_with(HashMap::new).entry(folder.to_path_buf()).or_default())
+}
+
+/// The repository of `folder` as last read, read again in the background when stale.
+fn repo(ctx: &egui::Context, folder: &Path) -> (Option<Option<Arc<Repo>>>, Option<String>) {
+    let reload = with(folder, |e| {
+        let stale = e.at.is_none_or(|at| at.elapsed() > STALE);
+        let go = stale && !e.loading && e.job.is_none();
+        if go {
+            e.loading = true;
+        }
+        go
+    });
+    if reload {
+        load(ctx, folder);
+    }
+    ctx.request_repaint_after(STALE);
+    with(folder, |e| (e.repo.clone(), e.error.clone()))
+}
+
+fn load(ctx: &egui::Context, folder: &Path) {
+    let (ctx, folder) = (ctx.clone(), folder.to_path_buf());
+    std::thread::spawn(move || {
+        let read = git::read(&folder);
+        with(&folder, |e| {
+            match read {
+                Ok(r) => {
+                    e.repo = Some(r.map(Arc::new));
+                    e.error = None;
+                }
+                Err(err) => e.error = Some(err),
+            }
+            e.loading = false;
+            e.at = Some(Instant::now());
+        });
+        ctx.request_repaint();
+    });
+}
+
+/// Runs `git args` in the background (one action at a time per project), then reads the repository again.
+fn act(ctx: &egui::Context, folder: &Path, label: &str, args: Vec<String>) {
+    let busy = with(folder, |e| {
+        if e.job.is_some() {
+            return true;
+        }
+        e.job = Some(label.to_owned());
+        e.said = None;
+        false
+    });
+    if busy {
+        return;
+    }
+    let (ctx, folder, label) = (ctx.clone(), folder.to_path_buf(), label.to_owned());
+    std::thread::spawn(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let result = git::git(&folder, &args);
+        match &result {
+            Ok(_) => pier::diag::info(pier::diag::Source::Pier, format!("git {}: done in {}", args.join(" "), folder.display())),
+            Err(e) => pier::diag::error(pier::diag::Source::Pier, format!("git {} in {}: {e}", args.join(" "), folder.display())),
+        }
+        with(&folder, |e| {
+            e.job = None;
+            e.said = Some(match result {
+                Ok(_) => (true, format!("{label}: done")),
+                Err(err) => (false, err),
+            });
+            e.at = None;
+        });
+        ctx.request_repaint();
+    });
+}
+
+fn job(folder: &Path) -> Option<String> {
+    with(folder, |e| e.job.clone())
+}
+
+// ------------------------------------------------------------------------------------------------- the right column
+
+/// The Git view of the right column, for the project at `folder`.
+pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
+    let t = style::theme(ui);
+    let (repo, error) = repo(ui.ctx(), folder);
+    let Some(repo) = repo else {
+        ui.label(RichText::new("Reading the repository…").weak());
+        return;
+    };
+    let Some(repo) = repo else {
+        let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+        super::info::section(ui, "Not a git repository", "", |ui| {
+            ui.label(RichText::new(format!("This conversation's project, {name}, is not under git:")).small().weak());
+            ui.add(egui::Label::new(RichText::new(folder.display().to_string()).small().monospace()).wrap());
+            ui.label(
+                RichText::new(
+                    "Start a repository here, or open the conversation in the project of a repository to see its branches and history.",
+                )
+                .small()
+                .weak(),
+            );
+            if ui.button("Start a repository").clicked() {
+                act(ui.ctx(), folder, "git init", vec!["init".into()]);
+            }
+        });
+        return;
+    };
+    if let Some(e) = error {
+        style::notice(ui, t.red, &e, |_| ());
+    }
+    let running = job(folder);
+    let said = with(folder, |e| e.said.clone());
+
+    // The branch, how far from its remote, and what to do about it.
+    let note = match (&repo.upstream, repo.ahead, repo.behind) {
+        (None, ..) => "not on a remote".to_owned(),
+        (Some(_), 0, 0) => "up to date".to_owned(),
+        (Some(_), a, b) => format!("↑{a} ↓{b}"),
+    };
+    super::info::section(ui, "Branch", &note, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(style::image(icons::GIT_BRANCH, 14.0).tint(t.fg));
+            ui.label(repo.branch.as_deref().unwrap_or("detached"));
+            if let Some(up) = &repo.upstream {
+                ui.label(RichText::new(format!("→ {up}")).small().weak());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let enabled = running.is_none();
+            if repo.upstream.is_some() && ui.add_enabled(enabled, egui::Button::new("Pull")).on_hover_text("git pull --ff-only").clicked() {
+                act(ui.ctx(), folder, "Pull", vec!["pull".into(), "--ff-only".into()]);
+            }
+            let push = if repo.upstream.is_some() { "Push" } else { "Publish" };
+            let push_args: Vec<String> = if repo.upstream.is_some() {
+                vec!["push".into()]
+            } else {
+                vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()]
+            };
+            let can_push = repo.branch.is_some() && (repo.upstream.is_none() || repo.ahead > 0);
+            if ui.add_enabled(enabled && can_push, egui::Button::new(push)).on_hover_text(format!("git {}", push_args.join(" "))).clicked()
+            {
+                act(ui.ctx(), folder, push, push_args);
+            }
+            if ui.add_enabled(enabled, egui::Button::new("Fetch")).on_hover_text("git fetch --all --prune").clicked() {
+                act(ui.ctx(), folder, "Fetch", vec!["fetch".into(), "--all".into(), "--prune".into()]);
+            }
+        });
+        status_line(ui, running.as_deref(), said.as_ref());
+        if let Some(web) = &repo.remote {
+            let label = format!("{} · {}", git::forge(web).unwrap_or("Remote"), web.trim_start_matches("https://"));
+            if ui
+                .add(egui::Label::new(RichText::new(label).small().color(t.link)).sense(egui::Sense::click()))
+                .on_hover_text("Open in the browser")
+                .clicked()
+            {
+                open_link(web);
+            }
+            account_line(ui, web);
+        }
+    });
+
+    // The changed files, as git sees them.
+    let n = repo.changed.len();
+    let note = if n == 0 { "clean".to_owned() } else { format!("{n} file{}", if n == 1 { "" } else { "s" }) };
+    super::info::section(ui, "Changes", &note, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if n == 0 {
+            ui.label(RichText::new("Nothing to commit.").small().weak());
+        }
+        for (xy, path) in repo.changed.iter().take(12) {
+            ui.horizontal(|ui| {
+                let (letter, color) = letter(xy, &t);
+                ui.label(RichText::new(letter).monospace().small().color(color));
+                ui.add(egui::Label::new(RichText::new(path).small()).truncate());
+            });
+        }
+        if n > 12 {
+            ui.label(RichText::new(format!("and {} more", n - 12)).small().weak());
+        }
+    });
+
+    // The branches: a click switches.
+    super::info::section(ui, "Branches", &repo.branches.len().to_string(), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for b in &repo.branches {
+            let text = if b.current { style::strong(&b.name) } else { RichText::new(&b.name) };
+            let r = ui.add(egui::Button::selectable(b.current, text).min_size(egui::vec2(ui.available_width(), 26.0)));
+            let r = if b.current { r.on_hover_text("The branch you are on") } else { r.on_hover_text(format!("Switch to {}", b.name)) };
+            if r.clicked() && !b.current && running.is_none() {
+                act(ui.ctx(), folder, &format!("Switch to {}", b.name), vec!["switch".into(), b.name.clone()]);
+            }
+        }
+    });
+
+    // The history, as a tree.
+    super::info::section(ui, "History", &format!("{} commits", repo.commits.len()), |ui| tree(ui, &repo));
+}
+
+/// Who git works as on the repository's forge, or a button to sign in.
+fn account_line(ui: &mut egui::Ui, web: &str) {
+    let t = style::theme(ui);
+    let Some(f) = git::forge(web).and_then(pier::forge::Forge::from_name) else { return };
+    let Some(host) = web.trim_start_matches("https://").split('/').next() else { return };
+    let busy = pier::forge::sign_in_state().is_some_and(|s| s.running());
+    ui.horizontal(|ui| {
+        ui.add(style::image(super::accounts_page::icon(f), 12.0).tint(t.dim));
+        match super::accounts_page::account_for(ui.ctx(), f, host) {
+            None => {
+                ui.label(RichText::new("Looking for your account…").small().weak());
+            }
+            Some(Some(a)) => {
+                ui.label(RichText::new(format!("Signed in as {}", a.user)).small().weak());
+            }
+            Some(None) => {
+                ui.label(RichText::new(format!("Not signed in to {}", f.name())).small().weak());
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new("Sign in").small())).clicked() {
+                    pier::forge::start_sign_in(f, host, None);
+                }
+            }
+        }
+    });
+}
+
+fn letter(xy: &str, t: &style::Theme) -> (&'static str, Color32) {
+    match xy.trim() {
+        "??" => ("U", t.green),
+        x if x.contains('A') => ("A", t.green),
+        x if x.contains('D') => ("D", t.red),
+        x if x.contains('R') => ("R", t.link),
+        x if x.contains('U') => ("!", t.red),
+        _ => ("M", t.yellow),
+    }
+}
+
+fn status_line(ui: &mut egui::Ui, running: Option<&str>, said: Option<&(bool, String)>) {
+    let t = style::theme(ui);
+    if let Some(job) = running {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            style::spinner(ui, r, 12.0, t.dim);
+            ui.label(RichText::new(format!("{job}…")).small().weak());
+        });
+    } else if let Some((ok, text)) = said {
+        let color = if *ok { t.green } else { t.red };
+        ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
+    }
+}
+
+/// The lanes' colours, one per lane.
+fn lane_color(t: &style::Theme, lane: usize) -> Color32 {
+    [t.link, t.accent, t.green, t.yellow, t.red, t.dim][lane % 6]
+}
+
+/// The commits, each on its lane, the lines from one row to the next; its branches and tags, its subject and age.
+fn tree(ui: &mut egui::Ui, repo: &Repo) {
+    let t = style::theme(ui);
+    const ROW: f32 = 26.0;
+    const LANE: f32 = 12.0;
+    let lanes = repo.graph.iter().map(|g| g.width).max().unwrap_or(1).min(8);
+    let left = LANE * lanes as f32 + 8.0;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW * repo.commits.len() as f32), egui::Sense::hover());
+    let x = |lane: usize| rect.left() + 6.0 + LANE * lane.min(7) as f32;
+    let y = |row: usize| rect.top() + ROW * row as f32 + ROW / 2.0;
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    // The lines first, under the dots.
+    for (r, g) in repo.graph.iter().enumerate() {
+        for &(from, to) in &g.lines {
+            let color = lane_color(&t, if from == to { from } else { from.max(to) });
+            let (a, b) = (egui::pos2(x(from), y(r)), egui::pos2(x(to), y(r + 1)));
+            if from == to {
+                painter.line_segment([a, b], egui::Stroke::new(1.5, color));
+            } else {
+                // A soft bend from one lane to the other.
+                let mid = (a.y + b.y) / 2.0;
+                let curve = egui::epaint::CubicBezierShape::from_points_stroke(
+                    [a, egui::pos2(a.x, mid), egui::pos2(b.x, mid), b],
+                    false,
+                    Color32::TRANSPARENT,
+                    egui::Stroke::new(1.5, color),
+                );
+                painter.add(curve);
+            }
+        }
+    }
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    for (r, (c, g)) in repo.commits.iter().zip(&repo.graph).enumerate() {
+        let center = egui::pos2(x(g.lane), y(r));
+        let head = c.refs.iter().any(|r| r.starts_with("HEAD"));
+        painter.circle_filled(center, if head { 4.5 } else { 3.5 }, lane_color(&t, g.lane));
+        if head {
+            painter.circle_stroke(center, 6.5, egui::Stroke::new(1.0, lane_color(&t, g.lane)));
+        }
+        let row = egui::Rect::from_min_max(egui::pos2(rect.left() + left, y(r) - ROW / 2.0), egui::pos2(rect.right(), y(r) + ROW / 2.0));
+        let mut cursor = row.left();
+        // Its branches and tags, as small chips (local ones only: origin's twin says the same).
+        for name in
+            c.refs.iter().map(|r| r.trim_start_matches("HEAD -> ")).filter(|r| *r != "HEAD" && !r.starts_with("origin/HEAD")).take(2)
+        {
+            let text = painter.layout_no_wrap(name.to_owned(), small.clone(), t.fg);
+            let chip = egui::Rect::from_min_size(egui::pos2(cursor, row.center().y - 8.0), egui::vec2(text.size().x + 10.0, 16.0));
+            if chip.right() > row.right() - 60.0 {
+                break;
+            }
+            painter.rect_filled(chip, 4, t.tint(lane_color(&t, g.lane), 0.18));
+            painter.galley(egui::pos2(chip.left() + 5.0, chip.center().y - text.size().y / 2.0), text, t.fg);
+            cursor = chip.right() + 4.0;
+        }
+        let when = painter.layout_no_wrap(short_when(&c.when), small.clone(), t.dim);
+        let room = row.right() - cursor - when.size().x - 8.0;
+        let subject = style::faded(ui, &c.subject, body.clone(), t.fg, room.max(20.0));
+        painter.galley(egui::pos2(cursor, row.center().y - subject.size().y / 2.0), subject, t.fg);
+        painter.galley(egui::pos2(row.right() - when.size().x, row.center().y - when.size().y / 2.0), when, t.dim);
+        ui.interact(row, egui::Id::NULL.with(("commit", &c.hash)), egui::Sense::hover()).on_hover_ui(|ui| {
+            ui.label(style::strong(&c.subject));
+            ui.label(RichText::new(format!("{} · {} · {}", c.short, c.author, c.when)).small().weak());
+        });
+    }
+}
+
+/// "2 hours ago" as "2 h", "3 weeks ago" as "3 w".
+fn short_when(when: &str) -> String {
+    let mut p = when.split_whitespace();
+    let (Some(n), Some(unit)) = (p.next(), p.next()) else { return when.to_owned() };
+    let u = match unit.trim_end_matches('s') {
+        "second" => "s",
+        "minute" => "min",
+        "hour" => "h",
+        "day" => "d",
+        "week" => "w",
+        "month" => "mo",
+        "year" => "y",
+        _ => return when.to_owned(),
+    };
+    format!("{n} {u}")
+}
+
+fn open_link(url: &str) {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c == '"') {
+        return;
+    }
+    let _ = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
+}
+
+// ------------------------------------------------------------------------------------------------------ the head
+
+fn new_branch_id(folder: &Path) -> egui::Id {
+    egui::Id::NULL.with(("new branch", folder))
+}
+
+/// The head's branch chip: the branch, and ↑↓ when it is ahead or behind; its menu switches, creates a branch,
+/// pulls and pushes. Nothing when the project is not under git.
+pub(super) fn chip(ui: &mut egui::Ui, folder: &Path) {
+    let t = style::theme(ui);
+    let (Some(Some(repo)), _) = repo(ui.ctx(), folder) else { return };
+    let name = repo.branch.clone().unwrap_or_else(|| "detached".into());
+    let counts = match (repo.ahead, repo.behind) {
+        (0, 0) => String::new(),
+        (a, 0) => format!(" ↑{a}"),
+        (0, b) => format!(" ↓{b}"),
+        (a, b) => format!(" ↑{a} ↓{b}"),
+    };
+    let label = RichText::new(format!("{}{counts}", pier::text::shorten(&name, 24))).small().color(t.dim);
+    let button = egui::Button::image_and_text(style::image(icons::GIT_BRANCH, 12.0).tint(t.dim), label).frame_when_inactive(false);
+    let running = job(folder);
+    menu::show(ui, button, |ui| {
+        menu::heading(ui, "Branches");
+        for b in &repo.branches {
+            let item = menu::Item::new(&b.name).chosen(b.current);
+            if item.show(ui).clicked() {
+                if !b.current && running.is_none() {
+                    act(ui.ctx(), folder, &format!("Switch to {}", b.name), vec!["switch".into(), b.name.clone()]);
+                }
+                ui.close();
+            }
+        }
+        menu::separator(ui);
+        let id = new_branch_id(folder);
+        let mut typed: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let field = menu::field(ui, &mut typed, "New branch from here", icons::PLUS, 80);
+        let wanted = typed.trim().to_owned();
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && git::valid_branch(&wanted) {
+            act(ui.ctx(), folder, &format!("New branch {wanted}"), vec!["switch".into(), "-c".into(), wanted]);
+            typed.clear();
+            ui.close();
+        } else if !wanted.is_empty() && !git::valid_branch(&wanted) {
+            menu::note(ui, "No spaces, nor ~ ^ : ? * [ \\ or ..");
+        }
+        ui.data_mut(|d| d.insert_temp(id, typed));
+        menu::separator(ui);
+        if repo.upstream.is_some() && menu::Item::new("Pull").icon(icons::ARROW_LEFT).note("--ff-only").show(ui).clicked() {
+            act(ui.ctx(), folder, "Pull", vec!["pull".into(), "--ff-only".into()]);
+            ui.close();
+        }
+        let (push, args): (&str, Vec<String>) = if repo.upstream.is_some() {
+            ("Push", vec!["push".into()])
+        } else {
+            ("Publish the branch", vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()])
+        };
+        if repo.branch.is_some() && menu::Item::new(push).icon(icons::ARROW_UP).show(ui).clicked() {
+            act(ui.ctx(), folder, push, args);
+            ui.close();
+        }
+        if let Some(web) = &repo.remote
+            && menu::Item::new(&format!("Open on {}", git::forge(web).unwrap_or("the web"))).icon(icons::EXTERNAL_LINK).show(ui).clicked()
+        {
+            open_link(web);
+            ui.close();
+        }
+        if menu::Item::new("Show the Git view").icon(icons::GIT_BRANCH).show(ui).clicked() {
+            super::info::show_view_git(ui);
+            ui.close();
+        }
+    });
+    if running.is_some() {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        style::spinner(ui, r, 12.0, t.dim);
+    }
+}

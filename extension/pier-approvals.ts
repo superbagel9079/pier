@@ -1,6 +1,7 @@
 // Pier's Pi extension: every tool call that is not a genuine built-in read-only tool waits for an approval in Pier.
 // Embedded in the Pier binary and loaded with `-e`; Pier only reports "Supervised" while this extension is active.
 
+import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -382,11 +383,144 @@ function isBuiltin(pi: any, name: string): boolean {
 }
 
 /** A decision taken without asking, for Pier's transcript and journal. */
+// ------------------------------------------------------------------------------------------ signing in to a forge
+
+// The forges Pi may ask Pier to sign in to, and the tool that keeps each one's accounts.
+const FORGES: Record<string, { name: string; cli: string; host: string; winget: string }> = {
+	github: { name: "GitHub", cli: "gh", host: "github.com", winget: "GitHub.cli" },
+	gitlab: { name: "GitLab", cli: "glab", host: "gitlab.com", winget: "GLab.GLab" },
+	forgejo: { name: "Forgejo", cli: "tea", host: "codeberg.org", winget: "Gitea.tea" },
+};
+// How long the tool waits for the user to finish signing in.
+const SIGN_IN_WAIT_MS = 15 * 60 * 1000;
+// This file, to know the `pier_connect` tool Pi runs is this one (it asks by itself, so the gate lets it pass).
+const SELF = (() => {
+	try {
+		return fileURLToPath(import.meta.url).replace(/\//g, "\\").toLowerCase();
+	} catch {
+		return null;
+	}
+})();
+
+function validHost(h: unknown): h is string {
+	return typeof h === "string" && h.length > 0 && h.length < 254 && !/^[.-]/.test(h) && /^[A-Za-z0-9.:-]+$/.test(h);
+}
+
+/** The forge tool's program: on PATH, or where winget puts it (installed after Pier started). */
+function forgeProgram(cli: string): string {
+	const exe = `${cli}.exe`;
+	const dirs = [
+		join(process.env.LOCALAPPDATA ?? "", "Microsoft", "WinGet", "Links"),
+		join(process.env.ProgramFiles ?? "C:\\Program Files", "GitHub CLI"),
+		join(process.env.ProgramFiles ?? "C:\\Program Files", "glab"),
+		join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "glab"),
+	];
+	for (const d of dirs) {
+		const p = join(d, exe);
+		if (existsSync(p)) return p;
+	}
+	return cli;
+}
+
+function runForge(cli: string, args: string[]): Promise<{ ok: boolean; text: string; missing: boolean }> {
+	return new Promise((done) => {
+		execFile(forgeProgram(cli), args, { windowsHide: true, timeout: 20000, env: { ...process.env, GH_PROMPT_DISABLED: "1", NO_COLOR: "1" } }, (err: any, stdout, stderr) => {
+			done({ ok: !err, text: `${stdout ?? ""}\n${stderr ?? ""}`, missing: err?.code === "ENOENT" });
+		});
+	});
+}
+
+/** Who is signed in to `host` with the forge's tool: the user name, "" when no one, null when the tool is missing. */
+async function signedIn(forge: string, host: string): Promise<string | null> {
+	const f = FORGES[forge];
+	if (forge === "forgejo") {
+		const r = await runForge(f.cli, ["logins", "list", "--output", "csv"]);
+		if (r.missing) return null;
+		const rows = r.text.split(/\r?\n/).filter((l) => l.includes(",")).map((l) => l.split(",").map((c) => c.trim().replace(/^"|"$/g, "")));
+		const head = (rows.shift() ?? []).map((h) => h.toLowerCase());
+		const [url, user] = [head.indexOf("url"), head.indexOf("user")];
+		const row = rows.find((c) => (c[url] ?? "").replace(/^https?:\/\//, "").replace(/\/$/, "") === host);
+		return row ? (row[user] ?? "") || "?" : "";
+	}
+	const r = await runForge(f.cli, ["auth", "status", "--hostname", host]);
+	if (r.missing) return null;
+	const m = /Logged in to \S+ (?:account|as) (\S+)/.exec(r.text);
+	return m ? m[1] : "";
+}
+
+const text = (t: string) => ({ content: [{ type: "text", text: t }], details: {} });
+
+function registerConnect(pi: any) {
+	pi.registerTool({
+		name: "pier_connect",
+		label: "Connect to a forge",
+		description:
+			"Ask the user to sign in to GitHub, GitLab or Forgejo (Codeberg, Gitea) in Pier, so git, gh, glab and tea work with their account. " +
+			"Use it when a repository is private, a push or clone is refused for lack of credentials, or you need the forge's API (pull requests, issues, CI). " +
+			"Pier shows a card; the user signs in in their browser; the tool returns the account once it is there. Never ask the user for a token or a password.",
+		promptSnippet: "Sign in to GitHub/GitLab/Forgejo through Pier (never ask for tokens)",
+		parameters: {
+			type: "object",
+			properties: {
+				forge: { type: "string", enum: ["github", "gitlab", "forgejo"], description: "Which forge" },
+				host: { type: "string", description: "The forge's host when not the public one (github.com, gitlab.com, codeberg.org)" },
+				reason: { type: "string", description: "Why, in a few words the user reads on the card (\"clone acme/shop, a private repository\")" },
+			},
+			required: ["forge", "reason"],
+		},
+		async execute(_id: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
+			const forge = String(params?.forge ?? "").toLowerCase();
+			const f = FORGES[forge];
+			if (!f) return text(`Unknown forge "${params?.forge}": use github, gitlab or forgejo.`);
+			const host = validHost(params?.host) ? params.host.toLowerCase() : f.host;
+			const reason = String(params?.reason ?? "").slice(0, 300);
+			const before = await signedIn(forge, host);
+			if (before === null) {
+				return text(`${f.cli} (${f.name}'s tool) is not installed. Ask the user to install it from Pier's Settings › Accounts, or to allow \`winget install --id ${f.winget} -e\`, then call pier_connect again.`);
+			}
+			if (before) return text(`Already signed in to ${host} as ${before}. Use git and ${f.cli} as usual.`);
+			const message = JSON.stringify({
+				pier: ENVELOPE_VERSION,
+				tool: "pier_connect",
+				path: null,
+				detail: `Sign in to ${f.name} (${host})${reason ? ` — ${reason}` : ""}`,
+				outside: [],
+				outsideGuessed: false,
+				diff: null,
+				risks: [],
+				allowAs: null,
+				connect: { forge, host, reason },
+			});
+			const ok = await ctx.ui.confirm(`Connect to ${f.name}?`, message, { timeout: TIMEOUT_MS });
+			if (ok !== true) return text("The user did not allow signing in. Do not ask for a token; go on without the account or ask what they prefer.");
+			onUpdate?.(text(`Waiting for the user to sign in to ${f.name}: the code is in Pier's right column.`));
+			const started = Date.now();
+			while (Date.now() - started < SIGN_IN_WAIT_MS) {
+				if (signal?.aborted) return text("Stopped while waiting for the sign-in.");
+				await new Promise((r) => setTimeout(r, 2000));
+				const user = await signedIn(forge, host);
+				if (user) return text(`Signed in to ${host} as ${user}. git over https and ${f.cli} now use this account.`);
+			}
+			return text(`The user did not finish signing in to ${f.name} within 15 minutes.`);
+		},
+	});
+}
+
+/** Our own `pier_connect`: it asks by itself, with a card of its own. */
+function isOwnConnect(pi: any, name: string): boolean {
+	if (name !== "pier_connect" || SELF === null) return false;
+	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
+	const path = String(tool?.sourceInfo?.path ?? "").replace(/\//g, "\\").toLowerCase();
+	return path === SELF;
+}
+
 function tellPier(ctx: any, decision: "allowed" | "denied", tool: string, what: string, by: string) {
 	ctx.ui.notify(JSON.stringify({ pier: ENVELOPE_VERSION, auto: decision, tool, detail: what, mode: by }));
 }
 
 export default function (pi: any) {
+	registerConnect(pi);
+
 	// Each session (a new one, a fork) starts supervised: a mode never outlives the session it was set in.
 	let mode = "supervised";
 
@@ -419,6 +553,8 @@ export default function (pi: any) {
 			// A read of a network path asks: just touching `\\host\x` can send the user's credentials to that host.
 			const networkRead = typeof input.path === "string" && isNetworkPath(normalize(input.path));
 			if (READ_ONLY.has(event.toolName) && isBuiltin(pi, event.toolName) && !networkRead) return undefined;
+			// Asking to sign in asks the user by itself (even in plan mode: it changes nothing in the folder).
+			if (isOwnConnect(pi, event.toolName)) return undefined;
 			const what = detail(event.toolName, input, true);
 			// Looking at the page in Pier's browser: shown as allowed, never asked, in every mode.
 			if (isBrowserRead(pi, event.toolName)) {

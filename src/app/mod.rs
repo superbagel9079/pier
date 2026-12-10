@@ -1,6 +1,7 @@
 //! The egui window: draws the workspace (tabs, start screen, menus) and asks the user. No session logic here:
 //! that lives in `pier::workspace`, so the interface can be reworked without touching what Pier does.
 
+mod accounts_page;
 mod addons_page;
 mod approvals;
 mod browser;
@@ -9,6 +10,7 @@ mod composer;
 mod diagnostics_page;
 mod diff_view;
 mod files_view;
+mod git_view;
 mod health_page;
 mod icons;
 mod info;
@@ -560,8 +562,16 @@ impl PierApp {
         if sidebar_shown {
             self.sidebar(ui);
         }
+        // A sign-in starts (Pi asked, the user allowed): the right column opens once, where its code shows.
+        if let Some(s) = pier::forge::sign_in_state().filter(pier::forge::SignIn::running) {
+            let id = egui::Id::NULL.with(("sign-in revealed", s.started));
+            if !ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
+                ui.data_mut(|d| d.insert_temp(id, true));
+                info::reveal(ui);
+            }
+        }
         // Folded away while it would only say there is nothing to show: no conversation, nothing waiting.
-        let info_shown = width >= info::MIN_WINDOW && !info::hidden(ui) && self.info_has_content();
+        let info_shown = self.info_has_content() && info::shown(ui, ui.ctx().content_rect().width() >= info::MIN_WINDOW);
         if info_shown {
             let current = self.file_shown.map(|i| self.files[i].path.clone());
             info::show(&mut self.ws, ui, self.new_page.is_some(), current.as_deref());
@@ -770,7 +780,9 @@ impl PierApp {
 
     /// The right column has something to show: a conversation's details, or an approval waiting.
     fn info_has_content(&self) -> bool {
-        (self.new_page.is_none() && !self.ws.tabs.is_empty()) || self.ws.any_approval_pending()
+        (self.new_page.is_none() && !self.ws.tabs.is_empty())
+            || self.ws.any_approval_pending()
+            || pier::forge::sign_in_state().is_some_and(|s| s.running())
     }
 
     /// Pier's keys, taken before any widget sees them: Ctrl+T new conversation, Ctrl+W closes the tab (not while it

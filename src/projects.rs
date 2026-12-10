@@ -133,6 +133,17 @@ impl Projects {
         Self { file, stored }
     }
 
+    /// As `load`, every project folded: Pier starts with the list folded, the user unfolds what they want.
+    pub fn load_folded(file: PathBuf) -> Self {
+        let mut p = Self::load(file);
+        if !p.stored.opened.is_empty() {
+            let opened = std::mem::take(&mut p.stored.opened);
+            p.stored.folded.extend(opened);
+            p.save();
+        }
+        p
+    }
+
     /// `present`, in the user's order; a project never seen goes on top (in the order given) and is remembered.
     pub fn arrange(&mut self, present: &[PathBuf]) -> Vec<PathBuf> {
         let known = |p: &Path, order: &[PathBuf]| order.iter().position(|o| same(o, p));

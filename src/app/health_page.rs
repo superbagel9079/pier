@@ -215,19 +215,20 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
     // The checks.
     ui.label(RichText::new("Checks").small().weak());
     ui.add_space(4.0);
-    style::card(ui).show(ui, |ui| {
+    // As the settings' rows: 12 points around the text, 60 at least, a line across the whole card between.
+    style::card(ui).inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut first = true;
         let mut item = |ui: &mut egui::Ui, ok: Option<bool>, title: &str, detail: &str, button: Option<&str>| {
             if !first {
-                ui.add_space(4.0);
                 let y = ui.cursor().top();
-                ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, t.line));
-                ui.add_space(5.0);
+                ui.painter().hline(ui.max_rect().x_range().expand(16.0), y, egui::Stroke::new(1.0, t.line));
             }
             first = false;
             let mut clicked = false;
             let row = ui.horizontal(|ui| {
+                ui.set_min_height(60.0);
                 let (icon, color) = match ok {
                     Some(true) => (icons::CHECK, t.green),
                     Some(false) => (icons::CIRCLE_ALERT, t.red),
@@ -237,8 +238,11 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
+                    ui.add_space(12.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(title);
                     ui.label(RichText::new(detail).small().weak());
+                    ui.add_space(12.0);
                 });
                 if let Some(b) = button {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| clicked = ui.button(b).clicked());

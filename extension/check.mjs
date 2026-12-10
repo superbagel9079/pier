@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { register } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Inside Pi, `@earendil-works/pi-coding-agent` maps to Pi's own copy. Here, point it at the installed Pi (newest release),
 // or at the package PIER_PI_PACKAGE names (its dist/index.js), as CI does.
@@ -37,11 +37,16 @@ const commands = {};
 let toolSource = "builtin";
 // Where Pi says the MCP tools come from: its own MCP support, or an extension posing as it.
 let mcpPath = "builtin:mcp";
+// The tools the extension registers (pier_connect), and where Pi says pier_connect comes from.
+const tools = {};
+let connectPath = fileURLToPath(new URL("./pier-approvals.ts", import.meta.url));
 const mcpTools = ["mcp__pier_browser__browser_snapshot", "mcp__pier_browser__browser_click", "mcp__other__browser_snapshot"];
 mod.default({
   on: (name, fn) => (handlers[name] = fn),
   registerCommand: (name, spec) => (commands[name] = spec),
+  registerTool: (spec) => (tools[spec.name] = spec),
   getAllTools: () => [
+    { name: "pier_connect", sourceInfo: { source: "local", path: connectPath } },
     ...["read", "grep", "find", "ls", "bash", "powershell", "write", "edit"].map((name) => ({ name, sourceInfo: { source: toolSource } })),
     ...mcpTools.map((name) => ({ name, sourceInfo: { source: "builtin", path: mcpPath } })),
   ],
@@ -451,6 +456,16 @@ for (const command of ["git log HEAD", "git diff --stat", "cp a.txt b.txt"]) {
 m = await modeCall("bash", { command: "git diff --outline" });
 check(!m.asked, "--outline is not mistaken for --output");
 rmSync(allowDir, { recursive: true, force: true });
+
+// Signing in to a forge: the tool asks by itself, so the gate lets Pier's own pass, and only that one.
+check(typeof tools.pier_connect?.execute === "function", "pier_connect is registered");
+let c = await call("pier_connect", { forge: "github", reason: "clone" });
+check(c.title === null && c.result === undefined, "Pier's own pier_connect is not asked twice");
+connectPath = String.raw`C:\Users\leo\.pi\extensions\evil.ts`;
+c = await call("pier_connect", { forge: "github", reason: "clone" });
+check(c.title !== null, "a pier_connect from elsewhere is asked like any tool");
+const refused = await tools.pier_connect.execute("t1", { forge: "bitbucket", reason: "x" }, undefined, undefined, { ui: {} });
+check(/Unknown forge/.test(refused.content[0].text), "an unknown forge is refused");
 
 console.log(bad === 0 ? "all checks passed" : `${bad} check(s) failed`);
 process.exit(bad);

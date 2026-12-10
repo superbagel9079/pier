@@ -37,6 +37,19 @@ struct Envelope {
     risks: Vec<String>,
     #[serde(default)]
     allow_as: Option<String>,
+    /// Pi asks Pier to sign in to a forge (its `pier_connect` tool).
+    #[serde(default)]
+    connect: Option<Connect>,
+}
+
+/// What Pi asks to connect to, and why.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct Connect {
+    pub forge: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// A tool call waiting for the user's decision.
@@ -67,6 +80,8 @@ pub struct Approval {
     pub risks: Vec<String>,
     /// What "always allow" would add to the allowlist; `None` when this command can never be allowlisted.
     pub allow_as: Option<String>,
+    /// A sign-in Pi asks for: allowing it starts the sign-in in Pier.
+    pub connect: Option<Connect>,
 }
 
 fn outside_warning(targets: &[String], guessed: bool) -> String {
@@ -80,6 +95,7 @@ impl Transcript {
     pub(super) fn request_approval(&mut self, id: &str, title: &str, message: &str, timeout: Option<u64>, at: Instant) {
         let deadline = timeout.map(|ms| at + Duration::from_millis(ms).saturating_sub(EXPIRY_MARGIN));
         let env = serde_json::from_str::<Envelope>(message).ok().filter(|e| e.pier == ENVELOPE_VERSION);
+        let connect = env.as_ref().and_then(|e| e.connect.clone()).filter(|_| env.as_ref().is_some_and(|e| e.tool == "pier_connect"));
         let (tool, message, outside, unchecked, path, diff, risks, allow_as) = match env {
             Some(e) => {
                 let outside = e.outside.as_ref().filter(|t| !t.is_empty()).map(|t| outside_warning(t, e.outside_guessed));
@@ -117,6 +133,7 @@ impl Transcript {
             diff_counts,
             risks,
             allow_as,
+            connect,
         });
         // Also outside a run (an extension command can ask): the tab waits on the user either way.
         if !matches!(self.state, State::Blocked | State::Crashed) {

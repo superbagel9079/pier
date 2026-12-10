@@ -35,7 +35,8 @@ impl PierApp {
     /// The head of the middle column (the conversation's title and folder, its actions, the right column's toggle),
     /// then the tabs of the open conversations, as in pier-interface.
     pub(super) fn head(&mut self, ui: &mut egui::Ui, info_shown: bool) {
-        let room_for_info = ui.ctx().content_rect().width() >= super::info::MIN_WINDOW && self.info_has_content();
+        let room_for_info = self.info_has_content();
+        let wide = ui.ctx().content_rect().width() >= super::info::MIN_WINDOW;
         let new_page = self.new_page.is_some() || (self.ws.tabs.is_empty() && self.file_shown.is_none());
         // The title starts where the first tab's icon does (the strip's margin plus the tab's own), not at its tint.
         let margin = egui::Margin { left: 12 + TAB_PAD as i8, right: 12, top: 0, bottom: 0 };
@@ -53,7 +54,7 @@ impl PierApp {
                     let icon = if info_shown { icons::PANEL_RIGHT_CLOSE } else { icons::PANEL_RIGHT };
                     let hint = if info_shown { "Hide the right side" } else { "Show the right side" };
                     if style::icon_button(ui, icon, hint, false).clicked() {
-                        super::info::toggle(ui);
+                        super::info::toggle(ui, wide);
                     }
                 }
                 let tab = if new_page { None } else { self.ws.active_tab() };
@@ -68,6 +69,11 @@ impl PierApp {
                         ui.label(RichText::new(label).small().color(color));
                         let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 3.0, color);
+                    }
+                    // The branch, and its menu (when the project is under git).
+                    if !pier::recent::is_no_folder(&tab.folder) && ui.available_width() > 320.0 {
+                        let folder = tab.folder.clone();
+                        super::git_view::chip(ui, &folder);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         // Narrow, what does not fit is cut here rather than drawn under the buttons.

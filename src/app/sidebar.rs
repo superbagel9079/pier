@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub struct History {
     show_archived: bool,
+    /// The session each open conversation's file was forked from (read once from its header).
+    parents: HashMap<PathBuf, Option<PathBuf>>,
     /// Each unfolded project's saved conversations, with the tab count they were listed for: a tab opened or
     /// closed lists again.
     lists: HashMap<PathBuf, (Browser, usize)>,
@@ -22,6 +24,8 @@ pub struct History {
     pub(super) projects: Option<Projects>,
     /// The active conversation's folder last frame: a conversation started elsewhere unfolds its project.
     active_folder: Option<PathBuf>,
+    /// The list was drawn once: the conversations Pier starts with do not unfold their projects.
+    started: bool,
     /// The project taken by the pointer to a new place among the others.
     dragging: Option<ProjectLift>,
     /// A saved conversation whose Delete waits for the user's confirmation: its file and its title.
@@ -123,7 +127,8 @@ fn row(
     color: Color32,
     selected: bool,
     end: End,
-    closable: bool,
+    // Whether it has a close button, and whether it is a fork (drawn under the conversation it came from).
+    (closable, fork): (bool, Fork),
 ) -> (egui::Response, bool) {
     let t = style::theme(ui);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
@@ -169,7 +174,19 @@ fn row(
                 }
             }
         }
-        let left = rect.left() + CHILD;
+        let mut left = rect.left() + CHILD;
+        // A fork: an elbow from the row above (the conversation it came from) and a branch, then its title.
+        if fork != Fork::No {
+            let (x, y) = (left + 2.0, rect.center().y);
+            if fork == Fork::Under {
+                let stroke = egui::Stroke::new(1.0, t.dim.gamma_multiply(0.6));
+                ui.painter().line_segment([egui::pos2(x, rect.top() + 3.0), egui::pos2(x, y)], stroke);
+                ui.painter().line_segment([egui::pos2(x, y), egui::pos2(x + 6.0, y)], stroke);
+            }
+            let icon = egui::Rect::from_center_size(egui::pos2(x + 16.0, y), egui::vec2(12.0, 12.0));
+            style::paint_icon(ui, icons::GIT_BRANCH, icon, 12.0, t.dim);
+            left = x + 26.0;
+        }
         let g = style::faded(ui, title, font, color, right - left);
         let used = g.size().x;
         ui.painter().galley(egui::pos2(left, rect.center().y - g.size().y / 2.0), g, color);
@@ -242,7 +259,7 @@ impl PierApp {
         if present.is_empty() {
             return;
         }
-        let projects = self.history.projects.get_or_insert_with(|| Projects::load(pier::projects::path()));
+        let projects = self.history.projects.get_or_insert_with(|| Projects::load_folded(pier::projects::path()));
         let folders = projects.arrange(&present);
         let t = style::theme(ui);
         // A line between the buttons and the projects.
@@ -491,15 +508,19 @@ impl PierApp {
             });
             return;
         }
-        self.history.projects.get_or_insert_with(|| Projects::load(pier::projects::path()));
+        self.history.projects.get_or_insert_with(|| Projects::load_folded(pier::projects::path()));
         self.pinned(ui);
         let projects = self.history.projects.as_mut().expect("loaded above");
         // A conversation just started or picked in a folded project: unfold it, so it is in sight.
         let active = self.ws.active_folder();
         if active != self.history.active_folder {
-            if let Some(f) = &active {
+            if let Some(f) = &active
+                && self.history.started
+            {
                 projects.set_open(f, true);
             }
+            // The first conversation seen (the ones Pier reopens) leaves the list folded; later ones unfold theirs.
+            self.history.started |= active.is_some();
             self.history.active_folder = active;
         }
         // In the user's order: opening or closing a conversation moves nothing.
@@ -513,10 +534,9 @@ impl PierApp {
                 continue;
             }
             room.before(ui, Some(folder));
-            let has_tabs = self.ws.tabs.iter().any(|t| t.folder == *folder);
             let projects = self.history.projects.as_mut().expect("loaded above");
-            // Unfolded unless folded by the user, for a project with conversations open; folded otherwise.
-            let open = projects.open_state(folder).unwrap_or(has_tabs);
+            // Folded until the user unfolds it (Pier starts with every project folded).
+            let open = projects.open_state(folder).unwrap_or(false);
             let top = ui.cursor().top();
             let (head, new_in) = folder_row(ui, folder, Some(open));
             // Right-click: its page in the settings (name, icon, colour, what Pi is told there, Remove).
@@ -639,7 +659,20 @@ impl PierApp {
         let t = style::theme(ui);
         let mut has_tabs = false;
         {
-            for (i, tab) in self.ws.tabs.iter().enumerate().filter(|(_, t)| t.folder == *folder) {
+            // Each fork right under the conversation it came from, when that one is open too.
+            let here: Vec<usize> = (0..self.ws.tabs.len()).filter(|&i| self.ws.tabs[i].folder == *folder).collect();
+            let files: Vec<Option<PathBuf>> = here.iter().map(|&i| self.ws.tabs[i].t.session_file().cloned()).collect();
+            let parents: Vec<Option<PathBuf>> = files
+                .iter()
+                .map(|f| {
+                    let f = f.as_ref()?;
+                    self.history.parents.entry(f.clone()).or_insert_with(|| pier::pi::sessions::parent_of(f)).clone()
+                })
+                .collect();
+            let keys: Vec<(Option<&Path>, Option<&Path>)> = files.iter().zip(&parents).map(|(f, p)| (f.as_deref(), p.as_deref())).collect();
+            for (k, fork) in branch_order(&keys) {
+                let i = here[k];
+                let tab = &self.ws.tabs[i];
                 has_tabs = true;
                 let title = tab.title();
                 let state = tab.t.state();
@@ -653,7 +686,7 @@ impl PierApp {
                 };
                 let selected = i == self.ws.active && self.new_page.is_none();
                 let detail = open_detail(tab);
-                let (response, closed) = row(ui, ("tab", tab.id), (&title, &detail), t.fg, selected, end, true);
+                let (response, closed) = row(ui, ("tab", tab.id), (&title, &detail), t.fg, selected, end, (true, fork));
                 let response = response.tip(label);
                 let file = tab.t.session_file().cloned();
                 let projects = self.history.projects.as_mut();
@@ -725,7 +758,10 @@ impl PierApp {
         let (mut chosen, mut archive, mut rename) = (None, None, None);
         let mut shown = 0;
         let mut hidden = 0;
-        for listed in &list.sessions {
+        let keys: Vec<(Option<&Path>, Option<&Path>)> =
+            list.sessions.iter().map(|l| (Some(l.session.path.as_path()), l.session.parent.as_deref())).collect();
+        for (k, fork) in branch_order(&keys) {
+            let listed = &list.sessions[k];
             let s = &listed.session;
             let archived = ws.archive.contains(&s.path);
             let is_open = listed.canonical.as_ref().is_some_and(|c| open_now.contains(c));
@@ -743,8 +779,8 @@ impl PierApp {
             let hover = format!("{when}  ·  {} KB{said}", s.bytes.div_ceil(1024));
             // A little paler than the open ones above.
             let color = if archived { t.dim } else { style::mix(t.dim, t.fg, 0.8) };
-            let (response, _) =
-                row(ui, ("saved", &s.path), (&s.title, &s.last), color, false, End::Text(short_ago(&when).to_owned(), t.dim), false);
+            let end = End::Text(short_ago(&when).to_owned(), t.dim);
+            let (response, _) = row(ui, ("saved", &s.path), (&s.title, &s.last), color, false, end, (false, fork));
             let response = response.tip(hover);
             if response.clicked() {
                 chosen = Some(s.path.clone());
@@ -780,7 +816,7 @@ impl PierApp {
         }
         if hidden > 0 || (all && shown > FIRST_SAVED) {
             let label = if all { "Show fewer".to_owned() } else { format!("{hidden} more") };
-            let (response, _) = row(ui, ("more", folder), (&label, ""), t.dim, false, End::None, false);
+            let (response, _) = row(ui, ("more", folder), (&label, ""), t.dim, false, End::None, (false, Fork::No));
             if response.clicked() {
                 ui.data_mut(|d| d.insert_temp(more_id, !all));
             }
@@ -847,7 +883,7 @@ impl PierApp {
                 _ => End::Text(folder_name(&pin.folder), t.dim),
             };
             let color = if missing { t.dim } else { t.fg };
-            let (response, _) = row(ui, ("pin", &pin.file), (&title, ""), color, selected, end, false);
+            let (response, _) = row(ui, ("pin", &pin.file), (&title, ""), color, selected, end, (false, Fork::No));
             let response =
                 response.tip(if missing { "Pi's file is gone (deleted or moved)".to_owned() } else { pin.folder.display().to_string() });
             if response.clicked() && !missing {
@@ -987,4 +1023,78 @@ pub(super) fn conversation_menu(
         })
     })
     .flatten()
+}
+
+/// Whether a conversation is a fork, and whether it is listed right under the one it came from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fork {
+    No,
+    Under,
+    Apart,
+}
+
+/// The same session file, however its path is written (Pi writes `\`, Pier may join with `/`; case does not matter).
+fn same_file(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// The order to list conversations in, given each one's file and the file it was forked from: each fork right after
+/// the conversation it came from when that one is listed, else where it was. With whether each is a fork.
+fn branch_order(items: &[(Option<&Path>, Option<&Path>)]) -> Vec<(usize, Fork)> {
+    let parent_index = |i: usize| -> Option<usize> {
+        let p = items[i].1?;
+        (0..items.len()).find(|&j| j != i && items[j].0.is_some_and(|f| same_file(f, p)))
+    };
+    let parents: Vec<Option<usize>> = (0..items.len()).map(parent_index).collect();
+    let mut out = Vec::with_capacity(items.len());
+    let mut placed = vec![false; items.len()];
+    fn place(
+        i: usize,
+        parents: &[Option<usize>],
+        items: &[(Option<&Path>, Option<&Path>)],
+        placed: &mut [bool],
+        out: &mut Vec<(usize, Fork)>,
+    ) {
+        if placed[i] {
+            return;
+        }
+        placed[i] = true;
+        let fork = match (items[i].1, parents[i]) {
+            (None, _) => Fork::No,
+            (Some(_), Some(_)) => Fork::Under,
+            (Some(_), None) => Fork::Apart,
+        };
+        out.push((i, fork));
+        for c in 0..parents.len() {
+            if parents[c] == Some(i) {
+                place(c, parents, items, placed, out);
+            }
+        }
+    }
+    for i in 0..items.len() {
+        if parents[i].is_none() {
+            place(i, &parents, items, &mut placed, &mut out);
+        }
+    }
+    // Forks of forks in a loop (not something Pi makes): listed anyway.
+    for i in 0..items.len() {
+        place(i, &parents, items, &mut placed, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fork_is_listed_under_the_conversation_it_came_from() {
+        let (a, b, c, d) = (Path::new("C:/s/a.jsonl"), Path::new("C:/s/b.jsonl"), Path::new("C:/s/c.jsonl"), Path::new("C:/s/d.jsonl"));
+        let from_a = Path::new(r"C:\S\A.jsonl");
+        let gone = Path::new("C:/s/gone.jsonl");
+        // Newest first: c (a fork of a), b, a, d (a fork of a session not listed).
+        let items = [(Some(c), Some(from_a)), (Some(b), None), (Some(a), None), (Some(d), Some(gone))];
+        assert_eq!(branch_order(&items), vec![(1, Fork::No), (2, Fork::No), (0, Fork::Under), (3, Fork::Apart)]);
+    }
 }
