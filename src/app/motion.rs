@@ -128,6 +128,11 @@ pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32, secs: f32) -> f32 {
     value
 }
 
+/// The glide `id` forgotten: its next call lands on its target, with no move.
+pub fn land(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.remove::<Glide>(id));
+}
+
 /// What lights under the pointer: comes in quickly (120 ms), leaves slower (220 ms), from wherever it was, so
 /// sweeping across a list leaves a soft trail instead of blinking.
 pub fn hover(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {

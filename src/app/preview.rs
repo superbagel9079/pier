@@ -134,7 +134,9 @@ fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a
         quit_ask: false,
         quitting: false,
         file_tab: None,
-        split: None,
+        panes: None,
+        pane_focus: 0,
+        lift: None,
     };
     setup(&mut app);
     let settings = app.settings.clone();
@@ -209,6 +211,12 @@ fn looks() {
         (Look::Everforest, "everforest", Corners::Slight),
         (Look::Solarized, "solarized", Corners::Square),
         (Look::Github, "github", Corners::Slight),
+        (Look::Dracula, "dracula", Corners::Round),
+        (Look::OneDark, "one", Corners::Slight),
+        (Look::Kanagawa, "kanagawa", Corners::Round),
+        (Look::Ayu, "ayu", Corners::Slight),
+        (Look::Monokai, "monokai", Corners::Slight),
+        (Look::Flexoki, "flexoki", Corners::Square),
     ] {
         for (dark, theme) in [(true, "dark"), (false, "light")] {
             shoot(&format!("look-{name}-{theme}"), egui::vec2(1280.0, 800.0), dark, |app| {
@@ -274,10 +282,16 @@ fn preview() {
     idea.get_by_label("Find a failing test and fix it").hover();
     idea.run_steps(4);
     save(&mut idea, "new-idea-hover");
+    // A very wide window: the run's line, the approval and the message box stay in the reading column.
+    shoot("wide-running", egui::vec2(2000.0, 900.0), true, |app| {
+        tabs(true)(app);
+        app.sidebar_open = true;
+    });
     // The list folded: the projects with conversations open, under the rail's buttons.
     shoot("rail-folded", egui::vec2(1000.0, 600.0), true, |app| {
         tabs(true)(app);
         app.sidebar_open = true;
+        app.ws.recent.push("C:/work/notes".into());
     });
     shoot("settings", egui::vec2(1200.0, 1000.0), true, |app| {
         tabs(true)(app);
@@ -516,12 +530,19 @@ fn preview_features() {
     shoot("split-narrow", egui::vec2(1100.0, 820.0), true, |app| {
         tabs(true)(app);
         app.ws.active = 2;
-        app.split = Some(app.ws.tabs[0].id);
+        app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[2].id, app.ws.tabs[0].id]));
     });
     shoot("split", egui::vec2(1400.0, 820.0), true, |app| {
         tabs(true)(app);
         app.ws.active = 2;
-        app.split = Some(app.ws.tabs[0].id);
+        app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[2].id, app.ws.tabs[0].id]));
+    });
+    // Three panes: one large, two stacked.
+    shoot("panes-three", egui::vec2(1500.0, 860.0), true, |app| {
+        tabs(true)(app);
+        app.ws.active = 2;
+        let ids: Vec<u64> = app.ws.tabs.iter().map(|t| t.id).collect();
+        app.panes = Some(super::panes::Preset::OneAndTwo.build(&[ids[2], ids[0], ids[1]]));
     });
     // Ctrl+F on a word of the conversation.
     shoot_on(
@@ -564,6 +585,14 @@ fn preview_features() {
     two.run_steps(2);
     two.run_steps(3);
     save(&mut two, "file-tabs");
+    // A file beside the conversation, in its own pane.
+    let main = project.join("src").join("main.rs");
+    shoot("file-beside", egui::vec2(1400.0, 820.0), true, |app| {
+        in_project(app);
+        app.files.push(super::files_view::FilePage::open(main.clone(), sample_project(), None));
+        let ids = [app.ws.tabs[0].id, super::panes::file_id(&main)];
+        app.panes = Some(super::panes::Preset::Columns.build(&ids));
+    });
     let empty = project.join("docs").join("empty.txt");
     shoot_on("file-empty", egui::vec2(1300.0, 820.0), true, move |ctx| super::files_view::request(ctx, empty.clone(), None), in_project);
     let readme = project.join("README.md");
@@ -573,6 +602,60 @@ fn preview_features() {
         true,
         move |ctx| super::files_view::request(ctx, readme.clone(), Some(super::files_view::Mode::Source)),
         in_project,
+    );
+    // Settings › MCP servers: the registry's servers as cards, then one's sheet before it is installed.
+    let servers = || {
+        let entry = |id: &str, title: &str, description: &str, package: bool| pier::addons::McpEntry {
+            id: id.into(),
+            title: title.into(),
+            description: description.into(),
+            website: Some("https://example.com".into()),
+            repository: None,
+            icon: None,
+            remote: (!package).then(|| "https://example.com/mcp".into()),
+            package: package.then(|| ("npm".into(), format!("@example/{title}-mcp").to_lowercase(), "1.0.0".into())),
+            env: if package {
+                vec![pier::addons::EnvVar {
+                    name: "API_KEY".into(),
+                    description: "Your key, from the service's settings.".into(),
+                    required: true,
+                    secret: true,
+                }]
+            } else {
+                Vec::new()
+            },
+        };
+        vec![
+            entry(
+                "io.github.upstash/context7",
+                "Context7",
+                "Up-to-date documentation and code examples for any library, straight from the source.",
+                true,
+            ),
+            entry("com.notion/mcp", "Notion", "Search, read and edit your Notion pages and databases.", false),
+            entry("io.github.github/github-mcp-server", "GitHub", "Issues, pull requests and code search on your repositories.", false),
+            entry("com.example/postgres", "Postgres", "Read-only queries and the schema of a PostgreSQL database.", true),
+        ]
+    };
+    shoot_on(
+        "addons-discover",
+        egui::vec2(1300.0, 860.0),
+        true,
+        |ctx| {
+            super::settings_page::open_at(ctx, "mcp");
+            super::addons_page::preset(ctx, super::addons_page::Kind::Mcp, servers(), false);
+        },
+        |_| {},
+    );
+    shoot_on(
+        "addons-sheet",
+        egui::vec2(1300.0, 860.0),
+        true,
+        |ctx| {
+            super::settings_page::open_at(ctx, "mcp");
+            super::addons_page::preset(ctx, super::addons_page::Kind::Mcp, servers(), true);
+        },
+        |_| {},
     );
     // A picture opened over the window.
     let picture = sunset();
@@ -637,5 +720,17 @@ fn preview_features() {
         let folder = tab.folder.clone();
         tab.attached.push(pier::attach::Attached::new(&folder.join("src/main.rs"), &folder, false));
         tab.attached.push(pier::attach::Attached::new(&folder.join("docs"), &folder, true));
+    });
+}
+
+#[test]
+#[ignore = "the machine's own wallpaper behind a conversation, at a wide window's size: cargo test --bin pier own_wallpaper -- --ignored"]
+fn own_wallpaper() {
+    let Some(image) = super::picture::own_wallpaper() else { return };
+    let wallpaper = move |ctx: &egui::Context| super::picture::show(ctx, image.clone());
+    shoot_on("own-wallpaper", egui::vec2(1630.0, 1000.0), true, wallpaper, |app| {
+        tabs(false)(app);
+        app.settings.backdrop = pier::settings::Backdrop::Picture;
+        app.settings.gradient_intensity = 30;
     });
 }

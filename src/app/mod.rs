@@ -1,10 +1,10 @@
 //! The egui window: draws the workspace (tabs, start screen, menus) and asks the user. No session logic here:
 //! that lives in `pier::workspace`, so the interface can be reworked without touching what Pier does.
 
+mod addons_page;
 mod approvals;
 mod catalog;
 mod composer;
-mod cursor;
 mod diff_view;
 mod files_view;
 mod icons;
@@ -15,6 +15,7 @@ mod motion;
 mod new_page;
 mod notify;
 mod palette;
+mod panes;
 mod picture;
 #[cfg(test)]
 mod preview;
@@ -249,8 +250,12 @@ pub struct PierApp {
     quitting: bool,
     /// The conversation the file was opened from: going to another one shows that one.
     file_tab: Option<u64>,
-    /// A second conversation shown beside the active one (its tab's id), to follow two runs at once.
-    split: Option<u64>,
+    /// The conversations shown beside and above one another (None: the active one alone).
+    panes: Option<panes::Node>,
+    /// The active conversation as the panes last saw it: one chosen from the tabs takes its pane.
+    pane_focus: u64,
+    /// A conversation taken by the pointer, from its tab or its pane, on its way to a pane.
+    lift: Option<panes::Lift>,
 }
 
 impl PierApp {
@@ -278,7 +283,9 @@ impl PierApp {
             quit_ask: false,
             quitting: false,
             file_tab: None,
-            split: None,
+            panes: None,
+            pane_focus: 0,
+            lift: None,
         }
     }
 
@@ -425,8 +432,6 @@ impl eframe::App for PierApp {
         self.draw(ui);
         // After the panels, so a click's answer leaves in the same frame.
         self.ws.flush();
-        // Last: the pointer the frame asked for, drawn as Pier's.
-        cursor::take(ui.ctx(), frame);
     }
 }
 
@@ -479,11 +484,6 @@ impl PierApp {
         let lit = if self.settings.gradient_around { window } else { ui.available_rect_before_wrap() };
         style::paint_background(ui, backdrop, &self.settings, lit, self.see_through);
         let new_page = self.new_page.is_some() || (self.ws.tabs.is_empty() && self.file_shown.is_none());
-        // A veil of the theme's colour under a conversation, over a busy backdrop: its text stays legible. Not on the
-        // New conversation page, whose few lines sit on cards.
-        if !new_page {
-            style::paint_veil(ui, &self.settings, ui.available_rect_before_wrap());
-        }
         if new_page {
             self.new_page(ui);
         } else if let Some(i) = self.file_shown {
@@ -496,64 +496,13 @@ impl PierApp {
                 }
                 None => Vec::new(),
             };
-            if files_view::show(page, ui, &diffs) {
+            if files_view::show(page, ui, &diffs, true) {
                 self.file_shown = None;
             }
-        } else if let Some(other) = self.split_index() {
-            // Two conversations side by side, a hairline between them; each half its own conversation and composer.
-            let rect = ui.available_rect_before_wrap();
-            let mid = rect.center().x.round();
-            let halves = [(self.ws.active, rect.with_max_x(mid)), (other, rect.with_min_x(mid + 1.0))];
-            // Ctrl+F searches the half under the pointer (the main one when it is over neither).
-            let right = ui.ctx().pointer_latest_pos().is_some_and(|p| halves[1].1.contains(p));
-            search::keys_to(ui.ctx(), Some(self.ws.tabs[if right { other } else { self.ws.active }].id));
-            let t = style::theme(ui);
-            ui.painter().vline(mid, rect.y_range(), egui::Stroke::new(1.0, t.line));
-            let mut swap = false;
-            let mut close = false;
-            for (side, (i, half)) in halves.into_iter().enumerate() {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(half).id_salt(("half", side)), |ui| {
-                    let tab = &mut self.ws.tabs[i];
-                    egui::Panel::top(("half_head", tab.id)).exact_size(30.0).frame(style::clear(egui::Margin::symmetric(16, 0))).show(
-                        ui,
-                        |ui| {
-                            // The buttons first, from the right, so a long title is cut before them.
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                if side == 1 {
-                                    close = style::icon_button(ui, icons::X, "Close the side by side view", false).clicked();
-                                    swap = style::icon_button(
-                                        ui,
-                                        icons::ARROW_LEFT,
-                                        "Make this the main conversation (its details on the right)",
-                                        false,
-                                    )
-                                    .clicked();
-                                }
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let (_, color) = status_bar::state_style(tab.t.state(), ui.visuals());
-                                    let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                                    ui.painter().circle_filled(dot.center(), 3.0, if side == 0 { t.accent } else { color });
-                                    let title = egui::RichText::new(tab.title()).small().color(if side == 0 { t.fg } else { t.dim });
-                                    ui.add(egui::Label::new(title).truncate());
-                                });
-                            });
-                        },
-                    );
-                    Self::conversation(tab, ui, &self.settings);
-                });
-            }
-            if close {
-                self.split = None;
-            } else if swap {
-                self.split = Some(self.ws.tabs[self.ws.active].id);
-                self.ws.active = other;
-            }
-        } else if let Some(tab) = self.ws.active_tab() {
-            search::keys_to(ui.ctx(), None);
-            Self::conversation(tab, ui, &self.settings);
+        } else if !self.ws.tabs.is_empty() {
+            self.show_panes(ui);
         }
+        self.drive_lift(ui.ctx());
         window::controls(ui);
     }
 
@@ -572,15 +521,6 @@ impl PierApp {
         if working && ui.rect_contains_pointer(conversation) && ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Progress);
         }
-    }
-
-    /// The tab shown beside the active one, while it is open and is not the active one.
-    fn split_index(&mut self) -> Option<usize> {
-        let i = self.split.and_then(|id| self.ws.tabs.iter().position(|t| t.id == id)).filter(|&i| i != self.ws.active);
-        if i.is_none() {
-            self.split = None;
-        }
-        i
     }
 
     /// A file asked for (the Files view, a changed file): its own tab, the one it has if it is open already.

@@ -66,6 +66,18 @@ pub fn list_models() -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `pi <args>` in `cwd`, with no window, to its end: `pi install`, `pi remove`.
+pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<process::Output> {
+    let mut cmd = pi_command();
+    cmd.args(args).stdin(process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.current_dir(cwd).output()
+}
+
 pub(crate) const APPROVALS_EXTENSION: &str = include_str!("../../extension/pier-approvals.ts");
 
 /// FNV-1a: a stable content fingerprint (not for security, only to name the file after its content).

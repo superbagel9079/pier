@@ -691,12 +691,16 @@ fn pi_header(ui: &mut egui::Ui) {
 fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.add_space(-6.0);
+        // The icon lines up with the text, its button reaching 6 px past it. Sensed there rather than laid out
+        // there: a widget placed left of the column widens it, and each answer after it would start further left.
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(22.0, 28.0), egui::Sense::hover());
+        let rect = egui::Rect::from_min_size(slot.min - egui::vec2(6.0, 0.0), egui::vec2(28.0, 28.0));
+        let sensed = ui.interact(rect, ui.make_persistent_id(("answer_copy", i)), egui::Sense::click());
         let id = egui::Id::NULL.with(("answer_copied", i, text.len()));
         let now = ui.input(|t| t.time);
         let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.5);
         let (icon, hint) = if copied { (icons::CHECK, "Copied") } else { (icons::COPY, "Copy the answer") };
-        if style::icon_button(ui, icon, hint, false).clicked() {
+        if style::icon_button_in(ui, rect, sensed, icon, hint, false).clicked() {
             ui.ctx().copy_text(text.to_owned());
             ui.data_mut(|d| d.insert_temp(id, now));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));

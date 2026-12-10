@@ -22,12 +22,68 @@ pub struct History {
     pub(super) projects: Option<Projects>,
     /// The active conversation's folder last frame: a conversation started elsewhere unfolds its project.
     active_folder: Option<PathBuf>,
-    /// The project being dragged to a new place.
-    dragging: Option<PathBuf>,
+    /// The project taken by the pointer to a new place among the others.
+    dragging: Option<ProjectLift>,
     /// A saved conversation whose Delete waits for the user's confirmation: its file and its title.
     deleting: Option<(PathBuf, String)>,
     /// Why the last Delete failed, shown under the list until the next one.
     delete_error: Option<String>,
+}
+
+/// A project taken by the pointer: it follows it, and the others move apart where it would land.
+pub(super) struct ProjectLift {
+    folder: PathBuf,
+    ghost: super::panes::Ghost,
+    /// Where it lands: before this project, or last.
+    before: Option<PathBuf>,
+    /// The other projects' middles as they would be without the room opened for it, last frame.
+    middles: Vec<(PathBuf, f32)>,
+    /// Taken from the folded column's marks, not from the list.
+    rail: bool,
+}
+
+/// The room a held project would land in, opening between the others as it moves.
+struct Room {
+    /// The project held and where it would land, when it is held from this list.
+    held: Option<(PathBuf, Option<PathBuf>)>,
+    /// A project held, or settling: the rooms move.
+    moving: bool,
+    rail: bool,
+    /// The room's height: a row's.
+    height: f32,
+    /// The room opened so far down the list.
+    opened: f32,
+    /// Where the room for it starts.
+    top: Option<f32>,
+}
+
+impl Room {
+    fn new(lift: Option<&ProjectLift>, rail: bool, height: f32) -> Self {
+        let mine = lift.filter(|l| l.rail == rail);
+        let held = mine.filter(|l| !l.ghost.is_dropped()).map(|l| (l.folder.clone(), l.before.clone()));
+        Self { held, moving: mine.is_some(), rail, height, opened: 0.0, top: None }
+    }
+
+    /// Whether `folder` is the one held: it is not in the list meanwhile.
+    fn holds(&self, folder: &PathBuf) -> bool {
+        self.held.as_ref().is_some_and(|(f, _)| f == folder)
+    }
+
+    /// The room before `at` (None: after the last one), as wide open as it is by now.
+    fn before(&mut self, ui: &mut egui::Ui, at: Option<&PathBuf>) {
+        if !self.moving {
+            return;
+        }
+        let here = self.held.as_ref().is_some_and(|(_, before)| before.as_ref() == at);
+        if here {
+            self.top = Some(ui.cursor().top());
+        }
+        let space = super::motion::glide(ui.ctx(), gap_id(at, self.rail), if here { self.height } else { 0.0 }, 0.18);
+        if space > 0.0 {
+            ui.add_space(space);
+            self.opened += space;
+        }
+    }
 }
 
 /// Below this window width the column only shows when asked for, from the rail.
@@ -173,11 +229,12 @@ impl PierApp {
         style::hairline_right(ui, rail.response.rect);
     }
 
-    /// The list folded: the projects with conversations open, as marks under the rail's buttons (as many as fit above
-    /// `bottom`). A click goes to the project's conversation (the one shown last); the active one has a bar.
+    /// The list folded: the projects, as the list has them, as marks under the rail's buttons (as many as fit above
+    /// `bottom`). A click goes to the project's conversation (the one shown last), or starts one in a project with
+    /// none open; the active one has a bar.
     fn rail_projects(&mut self, ui: &mut egui::Ui, bottom: f32) {
         let mut present: Vec<PathBuf> = Vec::new();
-        for folder in self.ws.tabs.iter().map(|t| &t.folder) {
+        for folder in self.ws.tabs.iter().map(|t| &t.folder).chain(&self.ws.recent) {
             if !present.iter().any(|p| pier::recent::same(p, folder)) {
                 present.push(folder.clone());
             }
@@ -199,19 +256,39 @@ impl PierApp {
             let (id, tab_id) = (last_id(&tab.folder), tab.id);
             ui.data_mut(|d| d.insert_temp(id, tab_id));
         }
-        let mut go = None;
+        let (mut go, mut start) = (None, None);
+        // Taken by the pointer, a mark moves among the others, as a project does in the list.
+        let mut room = Room::new(self.history.dragging.as_ref(), true, 28.0 + ui.spacing().item_spacing.y);
+        let mut middles = Vec::new();
         for folder in &folders {
+            if room.holds(folder) {
+                continue;
+            }
             if ui.cursor().top() + 28.0 > bottom {
                 break;
             }
-            let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+            room.before(ui, Some(folder));
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click_and_drag());
+            middles.push((folder.clone(), rect.center().y - room.opened));
+            if r.drag_started()
+                && let Some(at) = r.interact_pointer_pos()
+            {
+                let next = folders.iter().skip_while(|f| *f != folder).nth(1).cloned();
+                let ghost = super::panes::Ghost::lift(rect, at, rect.size());
+                self.history.dragging = Some(ProjectLift { folder: folder.clone(), ghost, before: next, middles: Vec::new(), rail: true });
+            }
             let tabs: Vec<usize> = (0..self.ws.tabs.len()).filter(|&i| pier::recent::same(&self.ws.tabs[i].folder, folder)).collect();
             let name = if pier::recent::is_no_folder(folder) { "No folder".to_owned() } else { super::folder_name(folder) };
             let count = tabs.len();
-            let r = r
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .tip(format!("{name} · {count} conversation{}", if count == 1 { "" } else { "s" }));
-            let on = active.as_ref().is_some_and(|a| pier::recent::same(a, folder)) && self.new_page.is_none();
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).tip(match count {
+                0 => format!("{name} · start a conversation"),
+                1 => format!("{name} · 1 conversation open"),
+                n => format!("{name} · {n} conversations open"),
+            });
+            let on = match &self.new_page {
+                Some(page) => page.folder.as_ref().is_some_and(|f| pier::recent::same(f, folder)),
+                None => active.as_ref().is_some_and(|a| pier::recent::same(a, folder)),
+            };
             let lit = style::hover_fade(ui, &r, r.hovered());
             if lit > 0.0 {
                 ui.painter().rect_filled(rect, style::radius(ui), t.wash(0.08 * lit));
@@ -234,11 +311,20 @@ impl PierApp {
                 // The conversation of the project shown last, or its first.
                 let last: Option<u64> = ui.data(|d| d.get_temp(last_id(folder)));
                 go = tabs.iter().copied().find(|&i| Some(self.ws.tabs[i].id) == last).or_else(|| tabs.first().copied());
+                if tabs.is_empty() {
+                    start = Some(folder.clone());
+                }
             }
         }
+        if ui.cursor().top() + 28.0 <= bottom {
+            room.before(ui, None);
+        }
+        self.drop_project(ui, middles, room.top, true);
         if let Some(i) = go {
             self.ws.active = i;
             self.new_page = None;
+        } else if let Some(folder) = start {
+            self.new_page = Some(super::new_page::NewPage { folder: Some(folder), ..Default::default() });
         }
     }
 
@@ -419,18 +505,19 @@ impl PierApp {
         // In the user's order: opening or closing a conversation moves nothing.
         let folders = projects.arrange(&present);
         let (mut select, mut close, mut start_in, mut rename) = (None, None, None, None);
-        let mut blocks: Vec<(PathBuf, egui::Rect)> = Vec::new();
-        let dragging = self.history.dragging.clone();
+        // While a project is held: it is not in the list, and the room where it would land opens.
+        let mut room = Room::new(self.history.dragging.as_ref(), false, ROW);
+        let mut middles = Vec::new();
         for folder in &folders {
+            if room.holds(folder) {
+                continue;
+            }
+            room.before(ui, Some(folder));
             let has_tabs = self.ws.tabs.iter().any(|t| t.folder == *folder);
             let projects = self.history.projects.as_mut().expect("loaded above");
             // Unfolded unless folded by the user, for a project with conversations open; folded otherwise.
             let open = projects.open_state(folder).unwrap_or(has_tabs);
             let top = ui.cursor().top();
-            let lifted = dragging.as_ref() == Some(folder);
-            if lifted {
-                ui.set_opacity(0.45);
-            }
             let (head, new_in) = folder_row(ui, folder, Some(open));
             // Right-click: its page in the settings (name, icon, colour, what Pi is told there, Remove).
             if !pier::recent::is_no_folder(folder) {
@@ -446,21 +533,22 @@ impl PierApp {
             } else if head.clicked() {
                 projects.set_open(folder, !open);
             }
-            // Dragged by its row to a new place among the projects.
-            if head.drag_started() {
-                self.history.dragging = Some(folder.clone());
+            // Taken by its row to a new place among the projects: room opens where it was.
+            if head.drag_started()
+                && let Some(at) = head.interact_pointer_pos()
+            {
+                let next = folders.iter().skip_while(|f| *f != folder).nth(1).cloned();
+                let ghost = super::panes::Ghost::lift(head.rect, at, head.rect.size());
+                self.history.dragging = Some(ProjectLift { folder: folder.clone(), ghost, before: next, middles: Vec::new(), rail: false });
             }
             if open {
                 self.folder_contents(ui, folder, (&mut select, &mut close, &mut rename));
                 ui.add_space(6.0);
             }
-            if lifted {
-                ui.set_opacity(1.0);
-            }
-            let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-            blocks.push((folder.clone(), rect));
+            middles.push((folder.clone(), (top + ui.cursor().top()) / 2.0 - room.opened));
         }
-        self.drop_project(ui, &blocks);
+        room.before(ui, None);
+        self.drop_project(ui, middles, room.top, false);
         if let Some(i) = select {
             self.ws.active = i;
             self.new_page = None;
@@ -476,28 +564,68 @@ impl PierApp {
         }
     }
 
-    /// While a project is dragged: a line where it would land; on release, it moves there.
-    fn drop_project(&mut self, ui: &mut egui::Ui, blocks: &[(PathBuf, egui::Rect)]) {
-        let Some(dragged) = self.history.dragging.clone() else { return };
-        let (down, pointer) = ui.input(|i| (i.pointer.any_down(), i.pointer.interact_pos()));
-        // Before the first project whose middle is below the pointer, else at the end.
-        let before = pointer.and_then(|p| blocks.iter().find(|(_, r)| p.y < r.center().y)).map(|(f, r)| (f.clone(), r.top()));
-        let line_y = before.as_ref().map(|(_, y)| *y).or_else(|| blocks.last().map(|(_, r)| r.bottom()));
-        if down {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(y) = line_y {
-                let t = style::theme(ui);
-                let x = ui.max_rect().x_range();
-                ui.painter().hline(x.min + 4.0..=x.max - 4.0, y, egui::Stroke::new(2.0, t.accent));
+    /// While a project is held: it follows the pointer, and lands before the first project whose middle is below its
+    /// own; let go, it moves there and settles into the room opened for it.
+    fn drop_project(&mut self, ui: &mut egui::Ui, middles: Vec<(PathBuf, f32)>, gap_top: Option<f32>, rail: bool) {
+        let Some(lift) = self.history.dragging.as_mut().filter(|l| l.rail == rail) else { return };
+        let ctx = ui.ctx().clone();
+        let (down, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        if !lift.ghost.is_dropped() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let y = lift.ghost.rect().center().y;
+            // Its first frame has no list without it yet: it lands where it was taken from until then.
+            if !lift.middles.is_empty() {
+                lift.before = lift.middles.iter().find(|(_, m)| y < *m).map(|(f, _)| f.clone());
             }
-            return;
+            lift.middles = middles.into_iter().filter(|(f, _)| *f != lift.folder).collect();
+            if !down {
+                if let Some(projects) = self.history.projects.as_mut() {
+                    projects.move_before(&lift.folder, lift.before.as_deref());
+                }
+                let to = egui::pos2(ui.max_rect().left(), gap_top.unwrap_or(lift.ghost.rect().top()));
+                lift.ghost.drop_at(&ctx, to);
+            }
         }
-        self.history.dragging = None;
-        let before = before.map(|(f, _)| f);
-        if before.as_ref() != Some(&dragged)
-            && let Some(projects) = self.history.projects.as_mut()
-        {
-            projects.move_before(&dragged, before.as_deref());
+        let t = style::theme(ui);
+        match lift.ghost.step(&ctx, pointer) {
+            Some(alpha) => {
+                let rect = lift.ghost.rect();
+                let folder = lift.folder.clone();
+                lift.ghost.paint(&ctx, alpha, |painter, turn| {
+                    // In the folded column, the mark alone.
+                    if rail {
+                        if !pier::recent::is_no_folder(&folder) {
+                            let mark = egui::Rect::from_center_size(turn.at(rect.center()), egui::vec2(18.0, 18.0));
+                            style::paint_folder_mark(painter, mark, &folder, 4);
+                        }
+                        return;
+                    }
+                    let mark = egui::Rect::from_center_size(
+                        turn.at(egui::pos2(rect.left() + EDGE + MARK / 2.0, rect.center().y)),
+                        egui::vec2(MARK, MARK),
+                    );
+                    // "No folder" has an icon, not a mark: it moves with its name alone.
+                    if !pier::recent::is_no_folder(&folder) {
+                        style::paint_folder_mark(painter, mark, &folder, 3);
+                    }
+                    let left = rect.left() + CHILD;
+                    let mut job = egui::text::LayoutJob::single_section(
+                        folder_name(&folder),
+                        egui::TextFormat::simple(egui::TextStyle::Body.resolve(&ctx.global_style()), t.fg),
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - 12.0 - left);
+                    let g = painter.layout_job(job);
+                    turn.text(painter, g.clone(), egui::pos2(left, rect.center().y - g.size().y / 2.0), t.fg);
+                });
+            }
+            None => {
+                // Settled: the rooms opened while it moved close at once, so nothing slides after it.
+                for (f, _) in &lift.middles {
+                    super::motion::land(&ctx, gap_id(Some(f), rail));
+                }
+                super::motion::land(&ctx, gap_id(None, rail));
+                self.history.dragging = None;
+            }
         }
     }
 
@@ -765,6 +893,11 @@ fn open_detail(tab: &pier::workspace::Tab) -> String {
             .map(style::plain)
             .unwrap_or_default(),
     }
+}
+
+/// The room opened before a project (None: after the last one) while another is moved.
+fn gap_id(before: Option<&PathBuf>, rail: bool) -> egui::Id {
+    egui::Id::NULL.with(("project gap", before, rail))
 }
 
 /// A project's row: its mark where the column's title starts, its name, then at the right + (on hover) and the fold

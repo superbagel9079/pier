@@ -64,9 +64,9 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
     let t = style::theme(ui);
     // A long command or diff must not push the conversation out of a small window.
     let room = (ui.ctx().content_rect().height() * 0.4).clamp(120.0, 420.0);
-    let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
     // A calm card: what asks for attention is the dot breathing before its title, not a coloured edge.
-    style::card(ui).outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() }).show(ui, |ui| {
+    style::in_column(ui, |ui| {
+        style::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
@@ -152,6 +152,7 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
                     answer = Some(Answer::Deny);
                 }
             });
+    })
     });
     answer.map(|answer| (a.id.clone(), answer))
 }

@@ -68,7 +68,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
     let (send_key, new_line) = if ctrl_enter { ("Ctrl+Enter", "Enter") } else { ("Enter", "Shift+Enter") };
 
     egui::Panel::bottom(("input", tab.id))
-        .frame(style::clear(egui::Margin { left: 24, right: 24, top: 4, bottom: 16 }))
+        .frame(style::clear(egui::Margin { left: 24, right: 24, top: 4, bottom: 10 }))
         .show_separator_line(false)
         .show(ui, |ui| {
             // The checkpoint taken before a send is quick most times: said only when it takes long (a big folder), so
@@ -86,23 +86,20 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                 ui.data_mut(|d| d.remove::<f64>(since));
             }
             let card = style::theme(ui).card;
-            let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
-            run_line(tab, ui, pad);
-            style::card(ui)
-                .outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() })
-                .inner_margin(egui::Margin { left: 12, right: 10, top: 12, bottom: 8 })
-                .show(ui, |ui| {
+            style::in_column(ui, |ui| run_line(tab, ui));
+            style::in_column(ui, |ui| {
+                style::card(ui).inner_margin(egui::Margin { left: 12, right: 8, top: 9, bottom: 6 }).show(ui, |ui| {
                     attachments(tab, ui);
                     ui.add(
                         egui::TextEdit::multiline(&mut tab.input)
                             .id(editor_id)
                             .frame(egui::Frame::NONE)
                             .background_color(card)
-                            .desired_rows(2)
+                            .desired_rows(1)
                             .desired_width(f32::INFINITY)
                             .hint_text(format!("Message Pi. / for commands, @ for files, {new_line} for a new line")),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         attach_menu(tab, ui);
@@ -159,28 +156,31 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
                             }
                         });
                     });
-                });
+                })
+            });
         });
     // Drawn after the editor panel, so it sits just above it.
     if !header.is_empty() {
         egui::Panel::bottom(("palette", tab.id)).frame(style::clear(egui::Margin::symmetric(24, 0))).show_separator_line(false).show(
             ui,
             |ui| {
-                let pad = ((ui.available_width() - super::transcript_view::COLUMN) / 2.0).max(0.0) as i8;
-                style::card(ui).outer_margin(egui::Margin { left: pad, right: pad, ..Default::default() }).inner_margin(6).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new(&header).small().weak());
-                    ui.add_space(4.0);
-                    for (label, description, p) in &lines {
-                        let text = match description {
-                            Some(d) => egui::Button::new(RichText::new(label)).right_text(RichText::new(d).small().weak()),
-                            None => egui::Button::new(RichText::new(label)),
-                        };
-                        if ui.add(text.frame_when_inactive(false).truncate().min_size(egui::vec2(ui.available_width(), 28.0))).clicked() {
-                            pick = Some(p.clone());
+                style::in_column(ui, |ui| {
+                    style::card(ui).inner_margin(6).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(&header).small().weak());
+                        ui.add_space(4.0);
+                        for (label, description, p) in &lines {
+                            let text = match description {
+                                Some(d) => egui::Button::new(RichText::new(label)).right_text(RichText::new(d).small().weak()),
+                                None => egui::Button::new(RichText::new(label)),
+                            };
+                            if ui.add(text.frame_when_inactive(false).truncate().min_size(egui::vec2(ui.available_width(), 28.0))).clicked()
+                            {
+                                pick = Some(p.clone());
+                            }
                         }
-                    }
+                    })
                 });
             },
         );
@@ -203,14 +203,14 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
 
 /// Above the card while Pi works: what it is doing now, how many steps so far, for how long; always in sight however
 /// far the conversation is scrolled. The send button turns into Stop meanwhile (Escape too).
-fn run_line(tab: &Tab, ui: &mut egui::Ui, pad: i8) {
+fn run_line(tab: &Tab, ui: &mut egui::Ui) {
     if !tab.t.state().is_running() {
         return;
     }
     let entries = tab.t.entries();
     let secs = tab.t.run_started().map_or(0, |t| t.elapsed().as_secs());
     let t = style::theme(ui);
-    egui::Frame::new().outer_margin(egui::Margin { left: pad + 12, right: pad, top: 0, bottom: 6 }).show(ui, |ui| {
+    egui::Frame::new().outer_margin(egui::Margin { left: 12, right: 0, top: 0, bottom: 6 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             style::spinning(ui, 12.0, t.accent);

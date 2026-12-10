@@ -10,12 +10,15 @@ use pier::settings::{
 };
 
 /// The pages: key, title, icon, group, what it is for.
-const PAGES: [(&str, &str, icons::Icon, &str, &str); 9] = [
+const PAGES: [(&str, &str, icons::Icon, &str, &str); 12] = [
     ("appearance", "Appearance", icons::PALETTE, "Pier", "Theme, accent, backdrop, fonts and the window."),
     ("conversations", "Conversations", icons::MESSAGE_SQUARE, "Pier", "What the conversation view shows and does."),
     ("notifications", "Notifications", icons::BELL, "Pier", "When Pier calls you back."),
     ("projects", "Projects", icons::FOLDER, "Pi", "Each project's name, icon and colour in Pier, and how Pi works in it."),
     ("everywhere", "Everywhere", icons::SLIDERS_HORIZONTAL, "Pi", "What Pi is told in every project."),
+    ("skills", "Skills", icons::SPARKLES, "Pi", "Instructions Pi loads when a task fits them, everywhere or in one project."),
+    ("mcp", "MCP servers", icons::PLUG, "Pi", "Tools and data from other programs and services, through the Model Context Protocol."),
+    ("packages", "Packages", icons::PACKAGE, "Pi", "Extensions, skills, prompts and themes shared as one, from npm or git."),
     ("models", "Models", icons::CPU, "Pi", "The providers Pi may use, and the model new conversations start with."),
     ("approvals", "Approvals", icons::SHIELD, "Pi", "What Pi may do without asking, and how long a request waits for you."),
     ("restore", "Restore points", icons::HISTORY, "Pi", "The folder's files, saved before each of your messages."),
@@ -111,6 +114,7 @@ impl PierApp {
         let PierApp { settings: s, settings_error: error, ws, history, .. } = self;
         let projects = history.projects.get_or_insert_with(|| pier::projects::Projects::load(pier::projects::path()));
         let mut action = None;
+        let folders = super::projects_page::listed(ws, projects);
         let mut rows = rows(s, error);
         rows.extend(model_rows());
         egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 32, right: 32, top: 26, bottom: 0 })).show(ui, |ui| {
@@ -133,6 +137,7 @@ impl PierApp {
                         match page {
                             "projects" => action = super::projects_page::projects(ui, ws, projects),
                             "everywhere" => super::projects_page::everywhere(ui),
+                            p if let Some(kind) = super::addons_page::Kind::of(p) => super::addons_page::show(ui, kind, &folders),
                             _ => groups(ui, rows.iter_mut().filter(|r| r.page == page)),
                         }
                     } else {
@@ -704,18 +709,12 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
                  then restart Pier, for the desktop, Mica or Acrylic to show behind it."
             },
             Box::new(move |ui| {
-                let options = [
-                    (Material::Solid, "Solid"),
-                    (Material::Clear, "Clear"),
-                    (Material::Mica, "Mica"),
-                    (Material::MicaAlt, "Mica Alt"),
-                    (Material::Acrylic, "Acrylic"),
-                ];
+                let options =
+                    [(Material::Solid, "Solid"), (Material::Clear, "Clear"), (Material::Mica, "Mica"), (Material::Acrylic, "Acrylic")];
                 let details = [
                     "The theme's colour, nothing behind.",
                     "The desktop shows through.",
                     "Tinted by the wallpaper, quiet.",
-                    "Mica, more of the wallpaper's colour.",
                     "The windows behind, blurred.",
                 ];
                 style::dropdown_described(ui, material, &options, &details);

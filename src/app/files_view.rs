@@ -337,8 +337,9 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     key(a) == key(b)
 }
 
-/// The open file, in place of the conversation; returns true on Escape (back to the conversation).
-pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[String]) -> bool {
+/// The open file, in place of the conversation; returns true on Escape (back to the conversation). `named`: its name
+/// in its head (a pane's head says it already).
+pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[String], named: bool) -> bool {
     let t = style::theme(ui);
     let now = ui.input(|i| i.time);
     let mut close = false;
@@ -354,13 +355,15 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[String]) -> bool
         // The head: the file's name and folder, the modes, Save, the system's app, close.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let icon = if is_markdown(&page.path) { icons::FILE_TEXT } else { icons::FILE_CODE };
-            ui.add(style::image(icon, 16.0).tint(kind_color(&page.path, &t)));
-            let rel = page.relative();
-            let (dir, name) = rel.rsplit_once('/').map_or(("", rel.as_str()), |(d, n)| (d, n));
-            ui.label(style::strong(name));
-            if !dir.is_empty() {
-                ui.label(RichText::new(dir).small().color(t.dim));
+            if named {
+                let icon = if is_markdown(&page.path) { icons::FILE_TEXT } else { icons::FILE_CODE };
+                ui.add(style::image(icon, 16.0).tint(kind_color(&page.path, &t)));
+                let rel = page.relative();
+                let (dir, name) = rel.rsplit_once('/').map_or(("", rel.as_str()), |(d, n)| (d, n));
+                ui.label(style::strong(name));
+                if !dir.is_empty() {
+                    ui.label(RichText::new(dir).small().color(t.dim));
+                }
             }
             // Nothing here comes and goes with an edit: the tab shows the dot, Save is always in its place.
             // Right to left: the file's actions (the system's app, read again, Save), a hairline, then the modes. All

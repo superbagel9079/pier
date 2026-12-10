@@ -149,7 +149,6 @@ pub fn frame(frame: &eframe::Frame, dark: bool, material: Option<pier::settings:
             Material::Solid | Material::Clear => 1,
             Material::Mica => 2,
             Material::Acrylic => 3,
-            Material::MicaAlt => 4,
         };
         set(SYSTEMBACKDROP_TYPE, backdrop);
     }

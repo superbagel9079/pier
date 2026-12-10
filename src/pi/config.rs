@@ -95,7 +95,7 @@ pub fn read_object(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn write_object(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
+pub(crate) fn write_object(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }

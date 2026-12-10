@@ -34,6 +34,13 @@ pub enum Look {
     Everforest,
     Solarized,
     Github,
+    // Added later: kept after the others, as the settings keep a look by its place.
+    Dracula,
+    OneDark,
+    Kanagawa,
+    Ayu,
+    Monokai,
+    Flexoki,
 }
 
 /// The soft light behind the window: pier-interface's gradient styles.
@@ -89,10 +96,9 @@ pub enum Material {
     Solid,
     /// The desktop shows through, at the window's opacity.
     Clear,
-    /// Windows 11's Mica: the wallpaper's colours, blurred.
+    /// Windows 11's Mica: the wallpaper's colours, blurred. (Mica Alt, once offered, looked the same: read as Mica.)
+    #[serde(alias = "micaAlt")]
     Mica,
-    /// Mica with more of the wallpaper's tint.
-    MicaAlt,
     /// Frosted glass over whatever lies behind.
     Acrylic,
 }
@@ -246,6 +252,11 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mica_alt_once_chosen_is_read_as_mica() {
+        assert_eq!(serde_json::from_str::<Material>("\"micaAlt\"").unwrap(), Material::Mica);
+    }
 
     #[test]
     fn saved_settings_come_back_and_gaps_take_the_defaults() {

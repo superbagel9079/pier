@@ -101,6 +101,12 @@ pub fn texture(ctx: &egui::Context, chosen: Option<&str>) -> Option<egui::Textur
     state.texture.clone()
 }
 
+/// The machine's wallpaper, read whole (a preview of it).
+#[cfg(test)]
+pub fn own_wallpaper() -> Option<image::RgbaImage> {
+    Some(image::open(wallpaper()?).ok()?.to_rgba8())
+}
+
 /// The previews' picture, instead of the wallpaper of the machine they run on.
 #[cfg(test)]
 pub fn show(ctx: &egui::Context, image: image::RgbaImage) {
@@ -154,13 +160,7 @@ pub fn colour(image: &image::DynamicImage) -> Option<[u8; 3]> {
 /// over a whole window), the GPU's straight-line blend from texel to texel showed as faint lines a few dozen pixels
 /// apart, and the 8-bit steps of a soft blur as bands.
 fn soften(image: &image::DynamicImage) -> egui::ColorImage {
-    let ratio = image.height() as f32 / image.width().max(1) as f32;
-    let height = (WIDTH as f32 * ratio).round().clamp(1.0, 4.0 * WIDTH as f32);
-    let small = image.thumbnail_exact(WIDTH, height as u32).to_rgba8();
-    let blurred = image::imageops::blur(&small, 2.5);
-    // Smoothly up (a Gaussian has no corners for the eye to catch), to a size the screen magnifies only a few times.
-    let up_h = (SMOOTH_WIDTH as f32 * ratio).round().clamp(1.0, 4.0 * SMOOTH_WIDTH as f32) as u32;
-    let mut smooth = image::imageops::resize(&blurred, SMOOTH_WIDTH, up_h, image::imageops::FilterType::Gaussian);
+    let mut smooth = smoothed(image);
     // About a colour level of noise, so the rounding to 8 bits falls either way from pixel to pixel.
     for (x, y, p) in smooth.enumerate_pixels_mut() {
         let n = super::style::white_noise(x as usize, y as usize) - 0.5;
@@ -170,6 +170,20 @@ fn soften(image: &image::DynamicImage) -> egui::ColorImage {
     }
     let size = [smooth.width() as usize, smooth.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, smooth.as_raw())
+}
+
+/// `image` made small, blurred, and drawn back up smoothly (`soften` without its noise).
+fn smoothed(image: &image::DynamicImage) -> image::RgbaImage {
+    let ratio = image.height() as f32 / image.width().max(1) as f32;
+    let height = (WIDTH as f32 * ratio).round().clamp(1.0, 4.0 * WIDTH as f32);
+    let small = image.thumbnail_exact(WIDTH, height as u32).to_rgba8();
+    let blurred = image::imageops::blur(&small, 2.5);
+    // Up to a size the screen magnifies only a few times, then blurred again there over about a small pixel's width:
+    // `image`'s Gaussian resize is narrow (σ ½ pixel), and left each small pixel a soft bump of its own, which showed
+    // as stripes a small pixel wide (17 points on a wide window) wherever the picture had detail.
+    let up_h = (SMOOTH_WIDTH as f32 * ratio).round().clamp(1.0, 4.0 * SMOOTH_WIDTH as f32) as u32;
+    let up = image::imageops::resize(&blurred, SMOOTH_WIDTH, up_h, image::imageops::FilterType::Triangle);
+    image::imageops::blur(&up, SMOOTH_WIDTH as f32 / WIDTH as f32 * 0.6)
 }
 
 /// Windows' wallpaper: the file the desktop names, or the copy Windows keeps of it (a slideshow's, Spotlight's).

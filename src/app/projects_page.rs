@@ -27,7 +27,7 @@ pub(super) fn edit(ctx: &egui::Context, folder: &Path) {
 }
 
 /// The projects as the sidebar lists them: those with a conversation open, then the recent ones, in the user's order.
-fn listed(ws: &Workspace, projects: &mut Projects) -> Vec<PathBuf> {
+pub(super) fn listed(ws: &Workspace, projects: &mut Projects) -> Vec<PathBuf> {
     let mut present: Vec<PathBuf> = Vec::new();
     for folder in ws.tabs.iter().map(|t| &t.folder).chain(&ws.recent) {
         if !present.iter().any(|p| same(p, folder)) && !pier::recent::is_no_folder(folder) {

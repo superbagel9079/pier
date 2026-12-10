@@ -161,7 +161,7 @@ pub fn project_tone(c: [u8; 3], t: &Theme) -> Color32 {
 }
 
 /// Every look and its name, in `Look`'s order: `LOOK` holds an index into it.
-pub const LOOKS: [(Look, &str); 12] = [
+pub const LOOKS: [(Look, &str); 18] = [
     (Look::Pier, "Pier"),
     (Look::Graphite, "Graphite"),
     (Look::Paper, "Paper"),
@@ -174,6 +174,12 @@ pub const LOOKS: [(Look, &str); 12] = [
     (Look::Everforest, "Everforest"),
     (Look::Solarized, "Solarized"),
     (Look::Github, "GitHub"),
+    (Look::Dracula, "Dracula"),
+    (Look::OneDark, "One"),
+    (Look::Kanagawa, "Kanagawa"),
+    (Look::Ayu, "Ayu"),
+    (Look::Monokai, "Monokai"),
+    (Look::Flexoki, "Flexoki"),
 ];
 
 fn look() -> Look {
@@ -528,6 +534,114 @@ impl Theme {
                 rgb(9, 105, 218),
                 rgb(9, 105, 218),
             ),
+            (Look::Dracula, true) => make(
+                rgb(40, 42, 54),
+                rgb(52, 55, 70),
+                rgb(248, 248, 242),
+                rgb(139, 148, 184),
+                rgb(68, 71, 90),
+                rgb(189, 147, 249),
+                rgb(139, 233, 253),
+            ),
+            (Look::Dracula, false) => make(
+                rgb(255, 251, 235),
+                rgb(240, 236, 218),
+                rgb(31, 31, 31),
+                rgb(99, 93, 151),
+                rgb(222, 218, 198),
+                rgb(100, 74, 201),
+                rgb(3, 106, 150),
+            ),
+            (Look::OneDark, true) => make(
+                rgb(40, 44, 52),
+                rgb(49, 54, 63),
+                rgb(220, 223, 228),
+                rgb(127, 132, 142),
+                rgb(62, 68, 81),
+                rgb(97, 175, 239),
+                rgb(86, 182, 194),
+            ),
+            (Look::OneDark, false) => make(
+                rgb(250, 250, 250),
+                rgb(240, 240, 241),
+                rgb(56, 58, 66),
+                rgb(105, 108, 119),
+                rgb(219, 219, 220),
+                rgb(64, 120, 242),
+                rgb(1, 132, 188),
+            ),
+            (Look::Kanagawa, true) => make(
+                rgb(31, 31, 40),
+                rgb(42, 42, 55),
+                rgb(220, 215, 186),
+                rgb(140, 138, 125),
+                rgb(54, 54, 70),
+                rgb(126, 156, 216),
+                rgb(127, 180, 202),
+            ),
+            (Look::Kanagawa, false) => make(
+                rgb(242, 236, 188),
+                rgb(231, 219, 160),
+                rgb(84, 84, 100),
+                rgb(128, 127, 118),
+                rgb(220, 213, 172),
+                rgb(77, 105, 155),
+                rgb(93, 87, 163),
+            ),
+            (Look::Ayu, true) => make(
+                rgb(31, 36, 48),
+                rgb(39, 45, 59),
+                rgb(204, 202, 194),
+                rgb(112, 122, 140),
+                rgb(52, 60, 77),
+                rgb(255, 204, 102),
+                rgb(115, 208, 255),
+            ),
+            (Look::Ayu, false) => make(
+                rgb(252, 252, 252),
+                rgb(243, 244, 245),
+                rgb(92, 97, 102),
+                rgb(128, 135, 143),
+                rgb(225, 228, 232),
+                rgb(250, 141, 62),
+                rgb(57, 158, 230),
+            ),
+            (Look::Monokai, true) => make(
+                rgb(45, 42, 46),
+                rgb(55, 52, 56),
+                rgb(252, 252, 250),
+                rgb(147, 146, 147),
+                rgb(70, 67, 71),
+                rgb(255, 216, 102),
+                rgb(120, 220, 232),
+            ),
+            (Look::Monokai, false) => make(
+                rgb(250, 244, 242),
+                rgb(240, 233, 231),
+                rgb(41, 36, 42),
+                rgb(112, 106, 110),
+                rgb(225, 217, 215),
+                rgb(204, 122, 10),
+                rgb(28, 140, 168),
+            ),
+            (Look::Flexoki, true) => make(
+                rgb(16, 15, 15),
+                rgb(28, 27, 26),
+                rgb(206, 205, 195),
+                rgb(135, 133, 128),
+                rgb(40, 39, 38),
+                rgb(67, 133, 190),
+                rgb(58, 169, 159),
+            ),
+            (Look::Flexoki, false) => make(
+                rgb(255, 252, 240),
+                rgb(242, 240, 229),
+                rgb(16, 15, 15),
+                rgb(111, 110, 105),
+                rgb(230, 228, 217),
+                rgb(32, 94, 166),
+                rgb(36, 131, 123),
+            ),
         };
         // The palettes' own green, red and yellow, where they have them: a Nord or a Gruvbox in its own colours
         // throughout (a done dot, a failure, an edited file), not in Pier's.
@@ -575,6 +689,23 @@ fn states(look: Look, dark: bool) -> Option<[[u8; 3]; 3]> {
         (Look::Solarized, _) => [[133, 153, 0], [220, 50, 47], [181, 137, 0]],
         (Look::Github, true) => [[63, 185, 80], [248, 81, 73], [210, 153, 34]],
         (Look::Github, false) => [[26, 127, 55], [207, 34, 46], [154, 103, 0]],
+        // Dracula and its light sibling, Alucard.
+        (Look::Dracula, true) => [[80, 250, 123], [255, 85, 85], [241, 250, 140]],
+        (Look::Dracula, false) => [[20, 113, 10], [203, 58, 42], [132, 110, 21]],
+        // One Dark and One Light.
+        (Look::OneDark, true) => [[152, 195, 121], [224, 108, 117], [229, 192, 123]],
+        (Look::OneDark, false) => [[80, 161, 79], [228, 86, 73], [193, 132, 1]],
+        // Wave and Lotus.
+        (Look::Kanagawa, true) => [[152, 187, 108], [228, 104, 118], [230, 195, 132]],
+        (Look::Kanagawa, false) => [[111, 137, 78], [200, 64, 83], [119, 113, 63]],
+        // Mirage and Light.
+        (Look::Ayu, true) => [[170, 217, 76], [255, 102, 102], [255, 213, 128]],
+        (Look::Ayu, false) => [[134, 179, 0], [240, 113, 113], [242, 174, 73]],
+        // Pro and its light filter; orange is its warning.
+        (Look::Monokai, true) => [[169, 220, 118], [255, 97, 136], [252, 152, 103]],
+        (Look::Monokai, false) => [[38, 157, 105], [225, 71, 106], [225, 96, 50]],
+        (Look::Flexoki, true) => [[135, 154, 57], [209, 77, 65], [208, 162, 21]],
+        (Look::Flexoki, false) => [[102, 128, 11], [175, 48, 41], [173, 131, 1]],
         (Look::Pier | Look::Graphite | Look::Midnight, _) => return None,
     })
 }
@@ -809,59 +940,6 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
     ctx.layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
 }
 
-/// Over the conversation's `rect`, a veil of the theme's background when the backdrop would make text hard to read:
-/// the picture, a vivid gradient (Intensity past 30) a little. Strongest in the middle where the text is, it thins out
-/// smoothly to nothing at the sides, so it shows no edge. Painted after the panels beside it, on the background layer,
-/// so under the conversation's text.
-pub fn paint_veil(ui: &egui::Ui, s: &Settings, rect: egui::Rect) {
-    let amount = match s.backdrop {
-        Backdrop::Picture => 0.4,
-        Backdrop::Gradient if s.gradient != Gradient::Off => ((f32::from(s.gradient_intensity) - 30.0) / 30.0).clamp(0.0, 1.0) * 0.3,
-        Backdrop::Gradient => 0.0,
-    };
-    if amount <= 0.0 {
-        return;
-    }
-    let t = theme(ui);
-    // Across the rect, a bell: full over the reading column's width, smoothstep down to nothing at the edges. Worked
-    // out for every pixel across and rounded through a noise, into a texture: on a dark theme the veil spans only a
-    // dozen colour levels, and a smooth mesh showed each level's step as a band down the conversation.
-    const TILE: usize = 64;
-    let ctx = ui.ctx();
-    let ppp = ctx.pixels_per_point();
-    let wide = (rect.width() * ppp).round().clamp(1.0, 8192.0) as usize;
-    let half = (super::transcript_view::COLUMN / 2.0).min(rect.width() / 2.0);
-    let key = egui::Id::NULL.with(("veil", wide, amount.to_bits(), t.bg, half.to_bits(), ppp.to_bits()));
-    // One texture kept, made again when what it is drawn from changes (a resize, a theme).
-    let slot = egui::Id::NULL.with("veil_texture");
-    let kept = ctx.data(|d| d.get_temp::<(egui::Id, egui::TextureHandle)>(slot)).filter(|(k, _)| *k == key).map(|(_, tex)| tex);
-    let texture = kept.unwrap_or_else(|| {
-        let centre = wide as f32 / 2.0;
-        let core = half * ppp * 0.6;
-        let reach = (centre - core).max(1.0);
-        let mut pixels = Vec::with_capacity(wide * TILE);
-        for y in 0..TILE {
-            for x in 0..wide {
-                let off = ((x as f32 + 0.5 - centre).abs() - core) / reach;
-                let e = 1.0 - off.clamp(0.0, 1.0);
-                let a = (amount * e * e * (3.0 - 2.0 * e) * 255.0).round();
-                // The noise goes in the colour, not the alpha: premultiplied, the colour adds straight to what the
-                // screen shows (a level for a level), where a 255th more alpha moves it by a tenth of a level, too
-                // little to break the steps. Triangular, a level either way, so no step survives.
-                let n = white_noise(x, y) + white_noise(x + 7919, y + 104_729) - 1.0;
-                let c = |v: u8| (f32::from(v) * a / 255.0 + n).round().clamp(0.0, 255.0) as u8;
-                pixels.push(Color32::from_rgba_premultiplied(c(t.bg.r()), c(t.bg.g()), c(t.bg.b()), a as u8));
-            }
-        }
-        let texture = ctx.load_texture("veil", egui::ColorImage::new([wide, TILE], pixels), egui::TextureOptions::NEAREST_REPEAT);
-        ctx.data_mut(|d| d.insert_temp(slot, (key, texture.clone())));
-        texture
-    });
-    let mut mesh = egui::Mesh::with_texture(texture.id());
-    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, rect.height() * ppp / TILE as f32));
-    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
-    ctx.layer_painter(egui::LayerId::background()).add(mesh);
-}
 /// How much of the picture shows through the theme's veil: from the Intensity setting, less over a light background
 /// (a picture lit up to white turns grey).
 fn picture_share(t: &Theme, s: &Settings) -> f32 {
@@ -1171,6 +1249,18 @@ pub fn card(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new().fill(t.card).stroke(stroke).corner_radius(radius(ui)).inner_margin(16)
 }
 
+/// `body` in the conversation's column: as wide as the reading column at most, centred in what is left.
+pub fn in_column<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let room = ui.available_width();
+    let width = room.min(super::transcript_view::COLUMN);
+    let rect = egui::Rect::from_min_size(egui::pos2(ui.cursor().left() + (room - width) / 2.0, ui.cursor().top()), egui::vec2(width, 0.0));
+    let child = ui.scope_builder(egui::UiBuilder::new().max_rect(rect.with_max_y(ui.max_rect().bottom())), |ui| {
+        ui.set_width(width);
+        body(ui)
+    });
+    child.inner
+}
+
 /// The Corners setting's radius.
 pub fn radius(ui: &egui::Ui) -> u8 {
     ui.visuals().widgets.noninteractive.corner_radius.nw
@@ -1245,6 +1335,19 @@ pub fn spinning(ui: &mut egui::Ui, size: f32, color: Color32) -> egui::Response 
 /// A square icon button (28 px, a 16 px icon), quiet until hovered; `on` keeps it lit (a chosen view).
 pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, hint: &str, on: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    icon_button_in(ui, rect, response, icon, hint, on)
+}
+
+/// As `icon_button`, in `rect`, already sensed (`response`): a button that reaches past its row's edge, as Copy
+/// under an answer does to line its icon up with the text, without moving the row.
+pub fn icon_button_in(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: egui::Response,
+    icon: icons::Icon,
+    hint: &str,
+    on: bool,
+) -> egui::Response {
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
     let response = if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response };
