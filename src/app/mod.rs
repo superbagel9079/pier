@@ -577,6 +577,10 @@ impl PierApp {
             info::show(&mut self.ws, ui, self.new_page.is_some(), current.as_deref());
         }
         self.take_file_request(ui);
+        // The Git view's "Open as a project": the New conversation page, in that folder.
+        if let Some(folder) = git_view::take_open(ui.ctx()) {
+            self.new_page = Some(new_page::NewPage { folder: Some(folder), ..Default::default() });
+        }
         // Another conversation chosen (the sidebar, a shortcut): it shows, not the file.
         if self.file_shown.is_some() && self.ws.active_tab().map(|t| t.id) != self.file_tab {
             self.file_shown = None;

@@ -78,6 +78,19 @@ pub(super) fn confirm_id(tab_id: u64) -> egui::Id {
     egui::Id::NULL.with(("restore_confirm", tab_id))
 }
 
+/// A spinner and a line in the middle of the conversation, while there is nothing to show yet.
+fn waiting_for_pi(ui: &mut egui::Ui, what: &str) {
+    let t = style::theme(ui);
+    let rect = ui.max_rect();
+    let at = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.4);
+    let text = ui.painter().layout_no_wrap(what.to_owned(), egui::TextStyle::Body.resolve(ui.style()), t.dim);
+    let total = 16.0 + 8.0 + text.size().x;
+    let spin = egui::Rect::from_center_size(egui::pos2(at.x - total / 2.0 + 8.0, at.y), egui::vec2(16.0, 16.0));
+    style::spinner(ui, spin, 14.0, t.dim);
+    ui.painter().galley(egui::pos2(spin.right() + 8.0, at.y - text.size().y / 2.0), text, t.dim);
+    ui.ctx().request_repaint();
+}
+
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
     // No side margin: the scroll area spans the conversation, so its bar runs at the very right; the reading column
     // keeps its own 24 points (SIDE) from the edges inside it.
@@ -106,6 +119,14 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             heights = Heights { width, rows: Vec::new() }; // wrapping changed: every height is stale
         }
         let entries = tab.t.entries();
+        // Pi starting, or a conversation's history on its way: said in the middle, not an empty page.
+        let starting = tab.mode().is_none() && tab.t.state() != pier::session::state::State::Crashed;
+        if entries.is_empty() && (starting || tab.t.awaiting_history) {
+            let what = if tab.t.awaiting_history { "Opening the conversation…" } else { "Starting Pi…" };
+            waiting_for_pi(ui, what);
+            ui.data_mut(|d| d.insert_temp(heights_id, heights));
+            return;
+        }
         heights.rows.truncate(entries.len()); // a fork starts the transcript over
         let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
         let chars_per_line = ((width / (row * 0.5)) as usize).max(20);

@@ -187,6 +187,7 @@ impl Tab {
         tab.send(Command::GetSessionStats);
         tab.send(Command::GetCommands);
         if resumed || forked {
+            tab.t.awaiting_history = true;
             tab.send(Command::GetMessages);
         }
         tab

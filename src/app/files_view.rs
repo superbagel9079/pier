@@ -201,6 +201,8 @@ pub struct FilePage {
     doc: super::markdown::Doc,
     /// Why the file is not shown as text (too big, not text, unreadable).
     problem: Option<String>,
+    /// A picture (PNG, JPEG, GIF, BMP, WebP, SVG): its bytes, shown as it is rather than as text.
+    picture: Option<(String, std::sync::Arc<[u8]>)>,
     save_error: Option<String>,
     /// The file changed on disk since it was read (someone else's edit): only "Save mine anyway" writes over it.
     changed_outside: bool,
@@ -221,6 +223,7 @@ impl FilePage {
             own_diff: None,
             doc: Default::default(),
             problem: None,
+            picture: None,
             save_error: None,
             changed_outside: false,
             saved_at: None,
@@ -255,6 +258,24 @@ impl FilePage {
         self.problem = None;
         self.changed_outside = false;
         self.generation += 1;
+        if is_picture(&self.path) {
+            // A new address each read, so egui decodes the file again rather than showing the old picture.
+            self.picture = match std::fs::read(&self.path) {
+                Ok(bytes) if bytes.len() as u64 <= SIZE_MAX * 8 => {
+                    let ext = self.path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                    Some((format!("bytes://pier-file/{}/{}.{ext}", self.generation, self.path.display()), bytes.into()))
+                }
+                Ok(_) => {
+                    self.problem = Some("Too big to show here.".into());
+                    None
+                }
+                Err(e) => {
+                    self.problem = Some(format!("Cannot read it: {e}"));
+                    None
+                }
+            };
+            return;
+        }
         match Self::load(&self.path) {
             Ok((text, crlf)) => {
                 self.disk = text.clone();
@@ -432,6 +453,17 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[String], named: 
             style::notice(ui, t.red, &e, |_| ());
         }
         ui.add_space(6.0);
+        if let Some((uri, bytes)) = &page.picture {
+            // As big as it is, smaller when it does not fit; centred.
+            ui.add_space(12.0);
+            let room = ui.available_size() - egui::vec2(24.0, 24.0);
+            ui.vertical_centered(|ui| {
+                ui.add(
+                    egui::Image::from_bytes(uri.clone(), egui::load::Bytes::Shared(bytes.clone())).max_size(room).fit_to_original_size(1.0),
+                );
+            });
+            return;
+        }
         if let Some(problem) = &page.problem {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
@@ -826,6 +858,12 @@ fn draw_open(
             draw_open(ui, state, row, &path, depth + 1, kids, hidden, toggle, open_file);
         }
     }
+}
+
+/// A file shown as a picture, by its extension.
+fn is_picture(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "svg")
 }
 
 #[cfg(test)]

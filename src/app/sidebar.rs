@@ -526,6 +526,7 @@ impl PierApp {
         // In the user's order: opening or closing a conversation moves nothing.
         let folders = projects.arrange(&present);
         let (mut select, mut close, mut start_in, mut rename) = (None, None, None, None);
+        let mut remove: Option<PathBuf> = None;
         // While a project is held: it is not in the list, and the room where it would land opens.
         let mut room = Room::new(self.history.dragging.as_ref(), false, ROW);
         let mut middles = Vec::new();
@@ -541,10 +542,30 @@ impl PierApp {
             let (head, new_in) = folder_row(ui, folder, Some(open));
             // Right-click: its page in the settings (name, icon, colour, what Pi is told there, Remove).
             if !pier::recent::is_no_folder(folder) {
-                head.context_menu(|ui| {
+                let open_here = self.ws.tabs.iter().filter(|t| pier::recent::same(&t.folder, folder)).count();
+                super::menu::context(ui, &head, 210.0, |ui| {
                     if super::menu::Item::new("Edit project…").icon(icons::SETTINGS).show(ui).clicked() {
                         super::projects_page::edit(ui.ctx(), folder);
                         ui.close();
+                    }
+                    super::menu::separator(ui);
+                    // Out of Pier's lists, on a second click; armed only while this menu stays open.
+                    let armed_id = egui::Id::NULL.with(("remove project armed", folder));
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let armed = ui.data(|d| d.get_temp::<u64>(armed_id)).is_some_and(|at| at + 1 >= frame);
+                    if open_here > 0 {
+                        let s = if open_here == 1 { "" } else { "s" };
+                        super::menu::note(ui, &format!("To remove it, close its {open_here} open conversation{s} first."));
+                    } else if armed {
+                        ui.data_mut(|d| d.insert_temp(armed_id, frame));
+                        if super::menu::Item::new("Click again to remove").icon(icons::TRASH).danger().show(ui).clicked() {
+                            remove = Some(folder.clone());
+                            ui.data_mut(|d| d.remove::<u64>(armed_id));
+                            ui.close();
+                        }
+                        super::menu::note(ui, "Its files and Pi's conversations stay on disk.");
+                    } else if super::menu::Item::new("Remove from Pier…").icon(icons::TRASH).danger().show(ui).clicked() {
+                        ui.data_mut(|d| d.insert_temp(armed_id, frame));
                     }
                 });
             }
@@ -578,6 +599,12 @@ impl PierApp {
         }
         if let Some(i) = close {
             self.close_tab(ui.ctx(), i);
+        }
+        if let Some(folder) = remove {
+            self.ws.forget_folder(&folder);
+            if let Some(projects) = self.history.projects.as_mut() {
+                projects.forget(&folder);
+            }
         }
         if let Some(folder) = start_in {
             self.new_page = Some(super::new_page::NewPage { folder: Some(folder), ..Default::default() });
@@ -706,15 +733,8 @@ impl PierApp {
                 }
             }
         }
-        // A hairline between the open conversations and the saved ones, when both are there.
-        // On the edge between the two (rows have room around their text), so nothing moves when there are none.
-        let line_y = ui.cursor().top();
-        let before = line_y;
+        // The saved ones follow, with no line between: it fell between a conversation and its forks.
         self.saved(ui, folder, !has_tabs);
-        if has_tabs && ui.cursor().top() > before + 1.0 {
-            let x = ui.max_rect().x_range();
-            ui.painter().hline(x.min + CHILD..=x.max - 10.0, line_y, egui::Stroke::new(1.0, t.line));
-        }
     }
 
     /// A folder's saved sessions that are not open: a click resumes one in a new conversation. `say_none`: a line

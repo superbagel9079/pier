@@ -24,6 +24,8 @@ struct Entry {
     job: Option<String>,
     /// How the last action went: done, or what git said.
     said: Option<(bool, String)>,
+    /// Repositories of their own right inside the project's folder (a clone put there).
+    nested: Vec<PathBuf>,
 }
 
 static STATE: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
@@ -54,7 +56,9 @@ fn load(ctx: &egui::Context, folder: &Path) {
     let (ctx, folder) = (ctx.clone(), folder.to_path_buf());
     std::thread::spawn(move || {
         let read = git::read(&folder);
+        let nested = git::repositories_in(&folder);
         with(&folder, |e| {
+            e.nested = nested;
             match read {
                 Ok(r) => {
                     e.repo = Some(r.map(Arc::new));
@@ -116,7 +120,9 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
         ui.label(RichText::new("Reading the repository…").weak());
         return;
     };
+    let nested = with(folder, |e| e.nested.clone());
     let Some(repo) = repo else {
+        nested_card(ui, &nested);
         let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
         super::info::section(ui, "Not a git repository", "", |ui| {
             ui.label(RichText::new(format!("This conversation's project, {name}, is not under git:")).small().weak());
@@ -137,6 +143,7 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
     if let Some(e) = error {
         style::notice(ui, t.red, &e, |_| ());
     }
+    nested_card(ui, &nested);
     let running = job(folder);
     let said = with(folder, |e| e.said.clone());
 
@@ -257,6 +264,40 @@ fn account_line(ui: &mut egui::Ui, web: &str) {
                     pier::forge::start_sign_in(f, host, None);
                 }
             }
+        }
+    });
+}
+
+fn open_id() -> egui::Id {
+    egui::Id::NULL.with("git view: open as project")
+}
+
+/// The folder a "Open as a project" click asked for, taken once (the app starts a conversation there).
+pub(super) fn take_open(ctx: &egui::Context) -> Option<PathBuf> {
+    ctx.data_mut(|d| d.remove_temp::<PathBuf>(open_id()))
+}
+
+/// The repositories inside the project's folder, each to open as a project of its own.
+fn nested_card(ui: &mut egui::Ui, nested: &[PathBuf]) {
+    if nested.is_empty() {
+        return;
+    }
+    let t = style::theme(ui);
+    let n = nested.len();
+    let title = if n == 1 { "A repository inside" } else { "Repositories inside" };
+    super::info::section(ui, title, "", |ui| {
+        ui.label(RichText::new("Each has its own branches and history: open it as a project to work in it.").small().weak());
+        for path in nested {
+            ui.horizontal(|ui| {
+                ui.add(style::image(icons::GIT_BRANCH, 14.0).tint(t.dim));
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                ui.label(name).on_hover_text(path.display().to_string());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Open as a project").on_hover_text("A new conversation in it").clicked() {
+                        ui.data_mut(|d| d.insert_temp(open_id(), path.clone()));
+                    }
+                });
+            });
         }
     });
 }

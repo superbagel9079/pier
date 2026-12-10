@@ -252,6 +252,33 @@ pub fn forge(web: &str) -> Option<&'static str> {
     }
 }
 
+/// A path as Git Bash writes it, as Windows knows it: `/c/x` is `C:/x`, `/tmp` the user's temp folder, `~` home.
+fn native(p: &str) -> PathBuf {
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        return PathBuf::from(format!("{}:/{}", (b[1] as char).to_ascii_uppercase(), p.get(3..).unwrap_or("")));
+    }
+    if p == "/tmp" || p.starts_with("/tmp/") {
+        let temp = std::env::var_os("TEMP").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        return temp.join(p.trim_start_matches("/tmp").trim_start_matches('/'));
+    }
+    if (p == "~" || p.starts_with("~/"))
+        && let Some(home) = std::env::var_os("USERPROFILE")
+    {
+        return PathBuf::from(home).join(p.trim_start_matches('~').trim_start_matches('/'));
+    }
+    PathBuf::from(p)
+}
+
+/// The folders right inside `folder` that are git repositories of their own (a clone put in a project).
+pub fn repositories_in(folder: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = std::fs::read_dir(folder) else { return vec![] };
+    let mut found: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.join(".git").exists()).collect();
+    found.sort();
+    found.truncate(20);
+    found
+}
+
 /// Where a shell command's `git clone` puts the repository: its folder argument, or the address's last part,
 /// from the folder the command `cd`s to before it (else `cwd`). `None` when the command clones nothing.
 pub fn cloned_into(command: &str, cwd: &Path) -> Option<PathBuf> {
@@ -263,7 +290,7 @@ pub fn cloned_into(command: &str, cwd: &Path) -> Option<PathBuf> {
         let words: Vec<String> = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_owned()).collect();
         let Some(first) = words.first() else { continue };
         if (first == "cd" || first.eq_ignore_ascii_case("set-location")) && words.len() >= 2 {
-            let to = PathBuf::from(words[1..].join(" ").trim_start_matches("/d ").trim());
+            let to = native(words[1..].join(" ").trim_start_matches("/d ").trim());
             base = if to.is_absolute() { to } else { base.join(to) };
             continue;
         }
@@ -296,7 +323,7 @@ pub fn cloned_into(command: &str, cwd: &Path) -> Option<PathBuf> {
         }
         let url = plain.first()?;
         let dir = match plain.get(1) {
-            Some(d) => PathBuf::from(d),
+            Some(d) => native(d),
             None => PathBuf::from(url.trim_end_matches('/').rsplit(['/', ':', '\\']).next()?.trim_end_matches(".git")),
         };
         return Some(if dir.is_absolute() { dir } else { at.join(dir) });
@@ -368,6 +395,11 @@ mod tests {
             Some(PathBuf::from("C:/work/test/app"))
         );
         assert_eq!(cloned_into("git clone https://x.org/a/b C:/elsewhere/b2", here), Some(PathBuf::from("C:/elsewhere/b2")));
+        assert_eq!(cloned_into("cd /c/Users/me && git clone https://x.org/a/b", here), Some(PathBuf::from("C:/Users/me/b")));
+        assert!(
+            cloned_into("cd /tmp && git clone https://github.com/acme/conclave", here)
+                .is_some_and(|p| p.is_absolute() && p.ends_with("conclave"))
+        );
         assert_eq!(cloned_into("git status", here), None);
         assert_eq!(cloned_into("echo git clone", here), None);
     }

@@ -119,6 +119,8 @@ pub struct Transcript {
     pub(crate) approvals: VecDeque<Approval>,
     /// Pi's session file, from `get_state` (or the one being resumed): two Pi writing one file would corrupt it.
     pub(crate) session_file: Option<PathBuf>,
+    /// A resumed or forked session's past messages are asked for and not here yet (the view says so meanwhile).
+    pub awaiting_history: bool,
     /// Lines for the tab's journal file; the UI writes them out.
     pub(crate) journal: Vec<Record>,
     /// Current model and thinking level, from `get_state`.
@@ -621,6 +623,7 @@ impl Transcript {
 
     /// Shows a resumed session's past messages, in the same entry kinds as a live run.
     fn load_history(&mut self, messages: &serde_json::Value) {
+        self.awaiting_history = false;
         let list = messages.as_array().map(Vec::as_slice).unwrap_or_default();
         for raw in list {
             match <HistoryMessage as serde::Deserialize>::deserialize(raw) {
