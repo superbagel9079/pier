@@ -181,6 +181,26 @@ export default function (pi: any) {
 		});
 	}
 
+	// The model told which one it is: on a model that routes, Pi names only "Auto", and the model cannot know.
+	pi.on("before_agent_start", async (event: any, ctx: any) => {
+		if (ctx.model?.provider !== "pier") return;
+		syncAccounts();
+		const registry = ctx.modelRegistry;
+		const role = ctx.model.id === "auto" ? (event.images?.length && config().roles?.vision?.length ? "vision" : "orchestrator") : ctx.model.id;
+		const list = chain(registry, role);
+		const now = list.find((m) => !resting(m)) ?? list[0];
+		if (!now || !event.systemPromptOptions?.sections) return;
+		const then = list.filter((m) => m !== now).map(label);
+		event.systemPromptOptions.sections["pier-model"] = [
+			`You are ${now.name ?? now.id} (${now.provider}/${now.id}), reached through ${accountName(now.provider)}.`,
+			`The user picked Pier's "Auto" model, which chooses the model of each request by role; this one is the ${role}'s.`,
+			then.length ? `When it runs out, the ${role} carries on with: ${then.join(", ")}.` : "",
+			"When asked which model you are, say so.",
+		]
+			.filter(Boolean)
+			.join(" ");
+	});
+
 	// A failure Pi does not retry (no credit, a key refused): once Pi has settled, the next model of the role takes the
 	// request up again.
 	let pending: { failed: any; then: any; why: string } | undefined;

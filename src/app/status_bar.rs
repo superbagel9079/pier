@@ -488,7 +488,13 @@ pub(super) fn context_ring(tab: &Tab, ui: &mut egui::Ui) {
 pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     // Pi says "unknown" when it has no model it may use.
     let chosen = tab.t.model().filter(|m| m.id != "unknown");
-    let current = chosen.map_or_else(|| "Choose a model".to_owned(), |m| m.name.clone().unwrap_or_else(|| m.id.clone()));
+    let current = match (chosen, tab.t.answered_by.as_deref()) {
+        // Auto: the model it picked last, so you see who answers.
+        (Some(m), Some(by)) if m.provider == "pier" => format!("Auto → {}", super::catalog::model_label(by)),
+        (Some(m), _) if m.provider == "pier" && m.id == "auto" => "Auto".to_owned(),
+        (Some(m), _) => m.name.clone().unwrap_or_else(|| m.id.clone()),
+        (None, _) => "Choose a model".to_owned(),
+    };
     let current_key = chosen.map(|m| m.key());
     // The filter's text is pure UI state: kept in egui's memory, not in the tab.
     let filter_id = ui.make_persistent_id(("model_filter", tab.id));

@@ -572,3 +572,28 @@ fn a_tools_pictures_stay_on_its_result() {
     assert_eq!(shot.images.iter().map(|i| &**i).collect::<Vec<_>>(), ["iVBORw0K"]);
     assert!(t.entries.iter().find(|e| e.tool_id.as_deref() == Some("b1")).unwrap().images.is_empty());
 }
+
+#[test]
+fn an_answer_remembers_the_model_that_wrote_it() {
+    let mut t = Transcript::default();
+    feed(
+        &mut t,
+        &[
+            r#"{"type":"agent_start"}"#,
+            r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"which model are you?"}]}}"#,
+            r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Claude."}}"#,
+        ],
+    );
+    let kinds: Vec<_> = t.entries.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [Kind::User, Kind::Assistant]);
+    feed(
+        &mut t,
+        &[
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Claude."}],"provider":"anthropic~work","model":"claude-opus-5-5","stopReason":"stop"}}"#,
+        ],
+    );
+    assert_eq!(t.answered_by.as_deref(), Some("anthropic~work/claude-opus-5-5"));
+    assert_eq!(t.entries[1].model.as_deref(), Some("anthropic~work/claude-opus-5-5"));
+}

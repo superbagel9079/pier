@@ -168,6 +168,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                 .filter(|&i| tab.t.entries()[i..].iter().all(|e| e.kind != Kind::User))
                 .filter(|_| tab.t.entries().iter().any(|e| e.kind == Kind::User)),
             retry: false,
+            routed: tab.t.model().is_some_and(|m| m.provider == "pier"),
         };
 
         let heights_id = ui.make_persistent_id(("transcript_heights", tab.id));
@@ -682,6 +683,8 @@ struct Actions<'a> {
     /// The error Retry goes under: the last one, after the last message, while nothing runs.
     retry_at: Option<usize>,
     retry: bool,
+    /// The conversation's model picks another for each request (Pier's Auto): each answer names the one that wrote it.
+    routed: bool,
 }
 
 /// Where a step's open state is kept: the same from its line and from the search.
@@ -782,7 +785,8 @@ fn pi_header(ui: &mut egui::Ui) {
 }
 
 /// Under a finished answer: Copy, quiet until hovered ("Copied" for a moment once clicked).
-fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str) {
+/// Copy, then the model that wrote it when the conversation's model routes (Auto): "claude-opus-5-5 · Anthropic (work)".
+fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str, by: Option<&str>) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         // The icon lines up with the text, its button reaching 6 px past it. Sensed there rather than laid out
@@ -798,6 +802,9 @@ fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str) {
             ui.ctx().copy_text(text.to_owned());
             ui.data_mut(|d| d.insert_temp(id, now));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+        }
+        if let Some(by) = by {
+            ui.label(RichText::new(super::catalog::model_label(by)).small().color(style::theme(ui).dim)).tip(by);
         }
     });
 }
@@ -977,7 +984,8 @@ The folder's files as they were before this message."),
             ui.add_space(2.0);
             super::markdown::show(ui, &e.text);
             if act.answer_ends.contains(&i) {
-                answer_footer(ui, i, &e.text);
+                let by = e.model.as_deref().filter(|_| act.routed);
+                answer_footer(ui, i, &e.text, by);
                 if let Some(end) = act.ends.get(&i).filter(|e| !e.files.is_empty()).cloned() {
                     run_end_line(ui, &end, act);
                 }

@@ -59,6 +59,8 @@ pub struct Entry {
     pub images: Vec<std::sync::Arc<str>>,
     /// For a call of the agents Pi runs (`subagent`): them, as last reported. Shared, so copies stay cheap.
     pub agents: Option<std::sync::Arc<crate::session::agents::Call>>,
+    /// The model that wrote an answer (`provider/id`), as Pi reports it.
+    pub model: Option<String>,
 }
 
 impl Entry {
@@ -82,6 +84,7 @@ impl Entry {
             allowed: None,
             images: vec![],
             agents: None,
+            model: None,
         }
     }
 }
@@ -104,6 +107,8 @@ fn cap(text: String) -> String {
 #[derive(Default)]
 pub struct Transcript {
     pub(crate) entries: Vec<Entry>,
+    /// The model that wrote the last answer (`provider/id`): under Pier's Auto, the one it picked.
+    pub answered_by: Option<String>,
     pub(crate) state: State,
     /// The last assistant message of the current run ended in error.
     run_failed: bool,
@@ -527,6 +532,14 @@ impl Transcript {
             // Each finished answer moves the context gauge, even in the middle of a long run.
             Event::MessageEnd { message } if message.role == Role::Assistant && !message.is_error() => {
                 self.outbox.push(Command::GetSessionStats);
+                if let Some(by) = message.written_by() {
+                    // The answer it wrote, if this message wrote one (not a call to tools alone).
+                    let user = self.entries.iter().rposition(|e| e.kind == Kind::User).unwrap_or(0);
+                    if let Some(e) = self.entries[user..].iter_mut().rev().find(|e| e.kind == Kind::Assistant) {
+                        e.model.get_or_insert_with(|| by.clone());
+                    }
+                    self.answered_by = Some(by);
+                }
             }
             Event::MessageEnd { message } if message.is_error() => {
                 self.run_failed = true;

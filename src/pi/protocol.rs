@@ -185,9 +185,19 @@ pub struct Message {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub error_message: Option<String>,
+    /// The model that wrote an answer: under a model that routes (Pier's Auto), the one it picked.
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl Message {
+    /// `provider/id` of the model that wrote it.
+    pub fn written_by(&self) -> Option<String> {
+        Some(format!("{}/{}", self.provider.as_deref()?, self.model.as_deref()?))
+    }
+
     pub fn is_error(&self) -> bool {
         self.role == Role::Assistant && self.stop_reason.as_deref() == Some("error")
     }

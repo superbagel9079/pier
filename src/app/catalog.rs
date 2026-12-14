@@ -32,6 +32,7 @@ pub fn provider_name(id: &str) -> String {
 pub fn model_label(key: &str) -> String {
     match key.split_once('/') {
         Some(("pier", "auto")) => "Auto".into(),
+        Some(("pier", role)) => format!("Pier's {role}"),
         Some((provider, id)) if provider.contains('~') => format!("{id} · {}", provider_name(provider)),
         Some((_, id)) => id.to_owned(),
         None => key.to_owned(),
