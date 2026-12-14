@@ -661,6 +661,27 @@ fn preview_custom_models() {
     shoot_on("settings-models-form", egui::vec2(1200.0, 1700.0), true, models, |app| app.settings_open = true);
 }
 
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_roles() {
+    let _gpu = gpu();
+    // Pi's folder and Pier's roles of their own: the user's real files are not read or changed.
+    let dir = std::env::temp_dir().join("pier-preview-roles");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("auth.json"), r#"{"anthropic":{"type":"api_key","key":"x"},"anthropic~work":{"type":"oauth"}}"#);
+    let _ = std::fs::write(
+        dir.join("roles.json"),
+        r#"{"accounts":[{"id":"anthropic~work","base":"anthropic","name":"Anthropic (work)"},{"id":"openai~personal","base":"openai","name":"OpenAI (personal)"}],
+            "roles":{"orchestrator":["anthropic/claude-sonnet-4-5","anthropic~work/claude-sonnet-4-5"],"vision":["google/gemini-3-pro"],"worker":["anthropic~work/claude-haiku-4-5"]}}"#,
+    );
+    // SAFETY: an ignored test run alone; nothing else reads the environment meanwhile.
+    unsafe {
+        std::env::set_var("PI_CODING_AGENT_DIR", &dir);
+        std::env::set_var("PIER_ROLES", dir.join("roles.json"));
+    }
+    shoot_on("settings-models-roles", egui::vec2(1200.0, 1500.0), true, page("models"), |app| app.settings_open = true);
+}
+
 /// The tab the search preview looks in.
 static SEARCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

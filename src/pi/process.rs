@@ -50,6 +50,7 @@ fn pi_command() -> process::Command {
 /// Pi in a console window of its own, for what only its terminal does (signing in with /login).
 pub fn open_console() -> std::io::Result<()> {
     let mut cmd = pi_command();
+    cmd.arg("-e").arg(models_extension()?); // Pier's accounts: /login lists them
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -62,7 +63,7 @@ pub fn open_console() -> std::io::Result<()> {
 /// `pi --list-models`: Pi's table of the models it has credentials for, with no window.
 pub fn list_models() -> std::io::Result<String> {
     let mut cmd = pi_command();
-    cmd.arg("--list-models").stdin(process::Stdio::null()).stderr(process::Stdio::null());
+    cmd.arg("-e").arg(models_extension()?).arg("--list-models").stdin(process::Stdio::null()).stderr(process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -94,6 +95,14 @@ pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
 
 /// Pier's agents: Pi's `subagent` tool as Pier ships it (supervised, a git worktree per agent run in parallel).
 pub(crate) const AGENTS_EXTENSION: &str = include_str!("../../extension/pier-agents.ts");
+
+/// Pier's accounts (a second key or sign-in for a provider) and roles (`pier/auto`, a model for each of its agents).
+pub(crate) const MODELS_EXTENSION: &str = include_str!("../../extension/pier-models.ts");
+
+/// Writes Pier's models extension, as `approvals_extension` does.
+fn models_extension() -> std::io::Result<PathBuf> {
+    extension_file("pier-models", MODELS_EXTENSION)
+}
 
 /// Writes Pier's approval extension where Pi can load it, named by content hash so two Pier builds never clash.
 // shortcut: old versions' files are never pruned, prune them if the folder ever matters.
@@ -148,9 +157,12 @@ impl Process {
     ) -> std::io::Result<Self> {
         let mut cmd = pi_command();
         let approvals = approvals_extension()?;
-        cmd.args(["--mode", "rpc", "-e"]).arg(&approvals).arg("-e").arg(agents_extension()?).args(extra_args);
-        // Each agent Pier's agents extension starts loads it too: no agent without supervision.
-        cmd.env("PIER_APPROVALS_EXTENSION", &approvals);
+        let models = models_extension()?;
+        cmd.args(["--mode", "rpc", "-e"]).arg(&approvals).arg("-e").arg(agents_extension()?).arg("-e").arg(&models);
+        cmd.args(extra_args);
+        // Each agent Pier's agents extension starts loads them too: no agent without supervision, every agent with
+        // Pier's accounts and roles.
+        cmd.env("PIER_APPROVALS_EXTENSION", &approvals).env("PIER_MODELS_EXTENSION", &models);
         let timeout = crate::settings::APPROVAL_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
         cmd.env("PIER_APPROVAL_TIMEOUT_MS", timeout.to_string()); // read by the approval extension
         cmd.envs(git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
@@ -407,6 +419,8 @@ mod tests {
         let a = agents_extension().unwrap();
         assert_eq!(std::fs::read_to_string(&a).unwrap(), AGENTS_EXTENSION);
         assert!(a.file_name().unwrap().to_string_lossy().starts_with("pier-agents-"));
+        let m = models_extension().unwrap();
+        assert_eq!(std::fs::read_to_string(&m).unwrap(), MODELS_EXTENSION);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! by group), the page on the right: its title, one line on what it is for, its rows on a card (what a setting does
 //! on the left, its control on the right). Every change is saved at once.
 
+mod roles;
+
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, Color32, RichText};
@@ -1022,6 +1024,7 @@ fn model_rows<'a>() -> Vec<Row<'a>> {
         }),
     ));
 
+    rows.extend(roles::rows());
     for provider in &PROVIDERS {
         rows.push(row("API keys", provider.name, provider.help, Box::new(move |ui| provider_control(ui, provider))));
     }
@@ -1046,8 +1049,10 @@ fn model_rows<'a>() -> Vec<Row<'a>> {
                 pi_change(opened);
             }
             // Signed in elsewhere: the providers auth.json holds that Pier does not list.
-            let others: Vec<String> =
-                pi_files(|p| config::stored(&p.auth)).into_iter().filter(|id| PROVIDERS.iter().all(|p| p.id != id)).collect();
+            let others: Vec<String> = pi_files(|p| config::stored(&p.auth))
+                .into_iter()
+                .filter(|id| PROVIDERS.iter().all(|p| p.id != id) && !id.contains('~')) // accounts show under Accounts
+                .collect();
             if !others.is_empty() {
                 ui.label(RichText::new(format!("Signed in: {}", others.join(", "))).small().weak());
             }

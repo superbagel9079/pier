@@ -303,7 +303,11 @@ async function runAgent(
 	}
 
 	const args = ["--mode", "rpc", "--no-session", "-e", approvals];
-	const model = agent.model ?? run.defaults.model;
+	// Pier's accounts and roles: the agent's role has a model of its own (pier/worker…), with the next when one runs out.
+	const models = process.env.PIER_MODELS_EXTENSION;
+	if (models && fs.existsSync(models)) args.push("-e", models);
+	const role = models ? pierRole(agent.name) : undefined;
+	const model = agent.model ?? role ?? run.defaults.model;
 	if (model) args.push("--model", model);
 	if (!agent.model && run.defaults.thinking) args.push("--thinking", run.defaults.thinking);
 	if (agent.tools?.length) args.push("--tools", agent.tools.join(","));
@@ -509,6 +513,17 @@ const Params = Type.Object({
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 });
+
+/** `pier/<name>` when Pier's roles give this agent a model (roles.json, as Pier's models extension reads it). */
+function pierRole(name: string): string | undefined {
+	const file = process.env.PIER_ROLES || path.join(process.env.APPDATA || os.tmpdir(), "pier", "roles.json");
+	try {
+		const roles = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")).roles ?? {};
+		return ["scout", "planner", "worker", "reviewer"].includes(name) && roles[name]?.length ? `pier/${name}` : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_result", (event) => {

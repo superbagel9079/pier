@@ -520,6 +520,8 @@ pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
             .t
             .models()
             .iter()
+            // Pier's agents' own models (pier/worker…) are theirs, not a choice for a conversation.
+            .filter(|m| m.provider != "pier" || m.id == "auto")
             .filter_map(|m| {
                 let name = m.name.clone().unwrap_or_else(|| m.id.clone());
                 let found = filter.find(&name).or_else(|| filter.find(&m.key()).map(|_| None))?;
@@ -540,7 +542,7 @@ pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
                         ui.add_space(4.0);
                     }
                     provider = &m.provider;
-                    menu::heading(ui, pier::pi::config::provider_name(provider));
+                    menu::heading(ui, &super::catalog::provider_name(provider));
                 }
                 let mut what = Vec::new();
                 if m.reasoning {

@@ -15,6 +15,7 @@ pub mod pi;
 pub mod presets;
 pub mod projects;
 pub mod recent;
+pub mod roles;
 pub mod session;
 pub mod settings;
 pub mod text;

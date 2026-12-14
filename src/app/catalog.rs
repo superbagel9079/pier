@@ -11,11 +11,32 @@ struct State {
     list: Option<Arc<Vec<Listed>>>,
     loading: bool,
     checked: Option<Instant>,
-    /// auth.json's and models.json's modification times when the list was asked for.
-    auth: Option<(Option<SystemTime>, Option<SystemTime>)>,
+    /// auth.json's, models.json's and roles.json's modification times when the list was asked for.
+    auth: Option<[Option<SystemTime>; 3]>,
+    /// Pier's accounts: provider id, name.
+    accounts: Vec<(String, String)>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { list: None, loading: false, checked: None, auth: None });
+static STATE: Mutex<State> = Mutex::new(State { list: None, loading: false, checked: None, auth: None, accounts: Vec::new() });
+
+/// A provider's name for a heading: an account's own name, Pier for Auto, else Pier's name for it or its id.
+pub fn provider_name(id: &str) -> String {
+    if id == "pier" {
+        return "Pier".into();
+    }
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.accounts.iter().find(|(a, _)| a == id).map_or_else(|| config::provider_name(id).to_owned(), |(_, name)| name.clone())
+}
+
+/// How a picker's button names a model: its id, with the account it goes through when that is one of Pier's.
+pub fn model_label(key: &str) -> String {
+    match key.split_once('/') {
+        Some(("pier", "auto")) => "Auto".into(),
+        Some((provider, id)) if provider.contains('~') => format!("{id} · {}", provider_name(provider)),
+        Some((_, id)) => id.to_owned(),
+        None => key.to_owned(),
+    }
+}
 
 /// The list, `None` while the first one loads. Asked again (on a thread) when auth.json has changed.
 pub fn models(ctx: &egui::Context) -> Option<Arc<Vec<Listed>>> {
@@ -23,13 +44,17 @@ pub fn models(ctx: &egui::Context) -> Option<Arc<Vec<Listed>>> {
     if !s.loading && s.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
         s.checked = Some(Instant::now());
         let modified = |p: std::path::PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let auth = Some((modified(config::auth_path()), modified(pier::pi::models::models_path())));
+        let auth = Some([modified(config::auth_path()), modified(pier::pi::models::models_path()), modified(pier::roles::path())]);
         if s.list.is_none() || auth != s.auth {
             s.auth = auth;
+            let roles = pier::roles::load(&pier::roles::path()).unwrap_or_default();
+            s.accounts = roles.accounts.into_iter().map(|a| (a.id, a.name)).collect();
             s.loading = true;
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let list = pier::pi::process::list_models().map(|t| config::parse_list(&t)).unwrap_or_default();
+                let mut list = pier::pi::process::list_models().map(|t| config::parse_list(&t)).unwrap_or_default();
+                // Pier's agents' own models (pier/worker…) are theirs to use, not a choice for a conversation.
+                list.retain(|m| m.provider != "pier" || m.id == "auto");
                 let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 s.list = Some(Arc::new(list));
                 s.loading = false;
@@ -43,13 +68,36 @@ pub fn models(ctx: &egui::Context) -> Option<Arc<Vec<Listed>>> {
 /// A button with the chosen model (or `unset`), its menu: `unset` first, then the models under their providers, a
 /// search. `Some(choice)` when one was picked (`None` inside: `unset`).
 pub fn picker(ui: &mut egui::Ui, chosen: Option<&str>, unset: &str, id: egui::Id) -> Option<Option<String>> {
+    models(ui.ctx()); // the accounts' names, for the label
+    let label = chosen.map_or_else(|| unset.to_owned(), model_label);
+    let button = ui.add(egui::Button::new(super::style::picked(label, ui)));
+    menu_of_models(ui, button, chosen, Some(unset), id)
+}
+
+/// A small `label` button whose menu adds a model: the one picked.
+pub fn add_picker(ui: &mut egui::Ui, label: &str, id: egui::Id) -> Option<String> {
+    use super::style::Tip;
+    let button = ui
+        .add(egui::Button::new(label).min_size(egui::vec2(24.0, 0.0)))
+        .tip("Another model, to carry on with when the ones before run out: a limit, no credit, a key refused");
+    menu_of_models(ui, button, None, None, id).flatten()
+}
+
+fn menu_of_models(
+    ui: &mut egui::Ui,
+    button: egui::Response,
+    chosen: Option<&str>,
+    unset: Option<&str>,
+    id: egui::Id,
+) -> Option<Option<String>> {
     use super::{icons, menu, style};
     let list = models(ui.ctx());
-    let label = chosen.map_or_else(|| unset.to_owned(), |c| c.split_once('/').map_or(c, |(_, id)| id).to_owned());
-    let (_, picked) = menu::show(ui, egui::Button::new(style::picked(label, ui)), |ui| {
+    let (_, picked) = menu::under(ui, button, |ui| {
         ui.set_min_width(340.0);
         let mut pick = None;
-        if menu::Item::new(unset).chosen(chosen.is_none()).show(ui).clicked() {
+        if let Some(unset) = unset
+            && menu::Item::new(unset).chosen(chosen.is_none()).show(ui).clicked()
+        {
             pick = Some(None);
         }
         match list.as_deref().map(Vec::as_slice) {
@@ -91,7 +139,7 @@ pub fn picker(ui: &mut egui::Ui, chosen: Option<&str>, unset: &str, id: egui::Id
                                 ui.add_space(4.0);
                             }
                             provider = &m.provider;
-                            menu::heading(ui, config::provider_name(provider));
+                            menu::heading(ui, &provider_name(provider));
                         }
                         let key = m.key();
                         let mut what = vec![m.context.as_str()];
