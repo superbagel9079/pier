@@ -3,7 +3,7 @@
 //! only lays the pieces out.
 
 use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// A run of text with one style.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -26,6 +26,8 @@ pub enum Block {
     /// A block of code: its language as the answer names it (may be empty), its text.
     Code(String, String),
     Rule,
+    /// A table: its rows (the header first), each a row of cells.
+    Table(Vec<Vec<Vec<Span>>>),
 }
 
 /// Splits Markdown into blocks. Works on partial text too (a streamed answer): what is open is closed at the end.
@@ -41,6 +43,9 @@ pub fn blocks(text: &str) -> Vec<Block> {
     // One entry per open list: the next number of an ordered list, None for bullets.
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut item: Option<(usize, String)> = None;
+    // The table being read: its rows so far, and the row being read.
+    let mut table: Option<Vec<Vec<Vec<Span>>>> = None;
+    let mut row: Vec<Vec<Span>> = Vec::new();
 
     let add = |spans: &mut Vec<Span>, text: &str, code_span: bool, strong: usize, em: usize, link: usize| {
         let style = Span { text: String::new(), strong: strong > 0, em: em > 0, code: code_span, link: link > 0 };
@@ -50,8 +55,16 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
     };
 
-    for event in Parser::new(text) {
+    for event in Parser::new_ext(text, Options::ENABLE_TABLES) {
         match event {
+            Event::Start(Tag::Table(_)) => table = Some(Vec::new()),
+            Event::End(TagEnd::TableCell) => row.push(trimmed(std::mem::take(&mut spans))),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                if let Some(rows) = &mut table {
+                    rows.push(std::mem::take(&mut row));
+                }
+            }
+            Event::End(TagEnd::Table) => out.push(Block::Table(table.take().unwrap_or_default())),
             Event::Start(Tag::Heading { level, .. }) => heading = Some(heading_number(level)),
             Event::End(TagEnd::Heading(_)) => out.push(Block::Heading(heading.take().unwrap_or(1), std::mem::take(&mut spans))),
             Event::Start(Tag::BlockQuote(_)) => quote += 1,
@@ -116,7 +129,12 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
     }
     // A streamed answer stops anywhere: keep what is still open.
-    if let Some(c) = code {
+    if let Some(mut rows) = table {
+        if !row.is_empty() {
+            rows.push(row);
+        }
+        out.push(Block::Table(rows));
+    } else if let Some(c) = code {
         out.push(Block::Code(language, c.trim_end_matches('\n').to_owned()));
     } else if let Some((depth, marker)) = item {
         out.push(Block::Item(depth, marker, trimmed(spans)));
@@ -361,6 +379,7 @@ fn estimate(block: &Block, row: f32, chars_per_line: usize) -> f32 {
         Block::Heading(_, spans) => lines(spans) as f32 * row * 1.35,
         Block::Paragraph(spans) | Block::Quote(spans) | Block::Item(_, _, spans) => lines(spans) as f32 * row,
         Block::Rule => row * 0.5,
+        Block::Table(rows) => rows.len() as f32 * (row + 10.0) + 12.0,
     }
 }
 
@@ -403,7 +422,62 @@ fn draw(ui: &mut egui::Ui, block: &Block, strip: bool) {
         Block::Rule => {
             ui.separator();
         }
+        Block::Table(rows) => table_block(ui, rows, strip),
     }
+}
+
+/// A table as a grid: the header in bold over a line, each cell wrapped at its share of the width; sideways scrolling
+/// when it is wider still.
+fn table_block(ui: &mut egui::Ui, rows: &[Vec<Vec<Span>>], strip: bool) {
+    let t = super::style::theme(ui);
+    let size = egui::TextStyle::Body.resolve(ui.style()).size * 0.94;
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let header = |r: usize, spans: &[Span]| -> Vec<Span> {
+        if r == 0 { spans.iter().map(|s| Span { strong: true, ..s.clone() }).collect() } else { spans.to_vec() }
+    };
+    // Each column as wide as its widest cell on one line; too wide together, the widest give way first (none under 80).
+    let mut natural = vec![0.0f32; columns];
+    for (r, cells) in rows.iter().enumerate() {
+        for (c, spans) in cells.iter().enumerate() {
+            let mut one = job(ui, &header(r, spans), size, t.fg, strip).0;
+            one.wrap.max_width = f32::INFINITY;
+            natural[c] = natural[c].max(ui.painter().layout_job(one).size().x.ceil());
+        }
+    }
+    let room = ui.available_width() - 20.0 - 16.0 * (columns - 1) as f32;
+    let mut widths = natural.clone();
+    while widths.iter().sum::<f32>() > room {
+        let (widest, w) = widths.iter().copied().enumerate().fold((0, 0.0), |m, (i, w)| if w > m.1 { (i, w) } else { m });
+        let others: f32 = widths.iter().sum::<f32>() - w;
+        let fit = (room - others).max(80.0);
+        if fit >= w || w <= 80.0 {
+            break;
+        }
+        // Down to the next widest, or to what fits.
+        let next = widths.iter().copied().filter(|x| *x < w).fold(0.0, f32::max);
+        widths[widest] = fit.max(next).max(80.0);
+    }
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, t.wash(0.10)))
+        .corner_radius(super::style::radius(ui).min(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt(ui.next_auto_id()).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new(ui.next_auto_id()).spacing(egui::vec2(16.0, 6.0)).show(ui, |ui| {
+                    for (r, cells) in rows.iter().enumerate() {
+                        for (c, width) in widths.iter().enumerate() {
+                            let spans = cells.get(c).map(Vec::as_slice).unwrap_or_default();
+                            let cell = job(ui, &header(r, spans), size, ui.visuals().text_color(), strip);
+                            ui.allocate_ui_with_layout(egui::vec2(*width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(*width);
+                                label(ui, cell);
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
 }
 
 /// A block of code on a card: its language and a Copy button on a bar above it, its text coloured by kind of word for
@@ -412,38 +486,12 @@ fn code_block(ui: &mut egui::Ui, language: &str, code: &str) {
     use egui_extras::syntax_highlighting::{CodeTheme, highlight};
     let t = super::style::theme(ui);
     let radius = super::style::radius(ui);
-    let frame = egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(radius);
-    frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 0.0;
-        // The bar: the language, and Copy (Copied for a moment once clicked).
-        let top = egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 };
-        let bar = egui::Frame::new().fill(t.fg.gamma_multiply(0.04)).corner_radius(top).inner_margin(egui::Margin {
-            left: 12,
-            right: 4,
-            top: 2,
-            bottom: 2,
-        });
-        bar.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let name = if language.is_empty() { "text" } else { language };
-                ui.label(RichText::new(name).small().weak());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let id = egui::Id::NULL.with(("copied", code));
-                    let now = ui.input(|i| i.time);
-                    let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.5);
-                    let (icon, hint) = if copied { (super::icons::CHECK, "Copied") } else { (super::icons::COPY, "Copy") };
-                    if super::style::icon_button(ui, icon, hint, false).clicked() {
-                        ui.ctx().copy_text(code.to_owned());
-                        ui.data_mut(|d| d.insert_temp(id, now));
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
-                    }
-                });
-            });
-        });
-        let separator = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), separator, egui::Stroke::new(1.0, t.line));
-        egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
+    // Flat: a quiet surface, no bar; its language and Copy in the top right corner, Copy under the pointer only.
+    let shown = egui::Frame::new()
+        .fill(t.wash(0.045))
+        .corner_radius(radius)
+        .inner_margin(egui::Margin { left: 12, right: 48, top: 10, bottom: 10 })
+        .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let theme = CodeTheme::from_style(ui.style());
             let mut job = highlight(ui.ctx(), ui.style(), &theme, code, language);
@@ -451,12 +499,43 @@ fn code_block(ui: &mut egui::Ui, language: &str, code: &str) {
             super::search::mark(ui, &mut job);
             ui.add(egui::Label::new(job).selectable(true));
         });
+    let block = shown.response.rect;
+    let id = egui::Id::NULL.with(("copied", code));
+    let now = ui.input(|i| i.time);
+    let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.5);
+    let hovered = ui.rect_contains_pointer(block);
+    let corner =
+        egui::Rect::from_min_max(egui::pos2(block.right() - 120.0, block.top() + 2.0), egui::pos2(block.right() - 4.0, block.top() + 30.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(corner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if hovered || copied {
+            let (icon, hint) = if copied { (super::icons::CHECK, "Copied") } else { (super::icons::COPY, "Copy") };
+            if super::style::icon_button(ui, icon, hint, false).clicked() {
+                ui.ctx().copy_text(code.to_owned());
+                ui.data_mut(|d| d.insert_temp(id, now));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+            }
+        } else if !language.is_empty() {
+            ui.label(RichText::new(language).small().color(t.dim));
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_is_read_as_rows_of_cells() {
+        let text = "| File | Branch |\n|---|---|\n| `a.txt` | pier/one |\n| b.txt | pier/two |\n\nAfter.";
+        let b = blocks(text);
+        let Block::Table(rows) = &b[0] else { panic!("{b:?}") };
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][1][0].text, "Branch");
+        assert!(rows[1][0][0].code);
+        assert_eq!(rows[2][1][0].text, "pier/two");
+        assert!(matches!(&b[1], Block::Paragraph(_)));
+    }
 
     fn plain(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()

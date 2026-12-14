@@ -69,24 +69,31 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
         style::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
+            // What it would do, in the title when it is one short line (a file, a command): no block for one word.
+            let one_line = !a.message.is_empty() && !a.message.contains('\n') && a.message.chars().count() <= 60;
             ui.horizontal(|ui| {
                 pulsing_dot(ui, t.yellow);
                 ui.add_space(2.0);
-                // The countdown first, on the right; the title in what is left, cut short in a narrow pane.
+                // The countdown on the right, quiet until it hurries; the title in what is left.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(d) = a.deadline {
                         let left = d.saturating_duration_since(now);
                         let color = if left <= HURRY { t.red } else { t.dim };
-                        ui.label(RichText::new(format!("auto-deny in {} s", left.as_secs())).small().color(color))
-                            .tip("Pi is told it was refused if nobody answers in time.");
+                        ui.label(RichText::new(format!("{} s", left.as_secs())).small().color(color))
+                            .tip("Refused by itself when nobody answers in time: Pi is told so.");
                         ui.ctx().request_repaint_after(Duration::from_millis(250));
-                    }
-                    if waiting > 0 {
-                        ui.label(RichText::new(format!("{waiting} more waiting ·")).small().color(t.dim));
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let title = heading(a);
-                        ui.add(egui::Label::new(style::strong(&title)).truncate()).on_hover_text(a.tool.clone().unwrap_or(title));
+                        let mut job = egui::text::LayoutJob::default();
+                        let body = egui::TextStyle::Body.resolve(ui.style());
+                        job.append(&title, 0.0, egui::TextFormat::simple(egui::FontId::new(body.size, style::bold()), t.fg));
+                        if one_line {
+                            let mono = egui::TextStyle::Monospace.resolve(ui.style());
+                            let format = egui::TextFormat { background: t.tint(t.link, 0.10), ..egui::TextFormat::simple(mono, t.link) };
+                            job.append(&format!("\u{2009}{}\u{2009}", a.message), 8.0, format);
+                        }
+                        ui.add(egui::Label::new(job).truncate()).on_hover_text(a.tool.clone().unwrap_or(title));
                     });
                 });
             });
@@ -106,57 +113,65 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
             if a.unchecked {
                 ui.weak("Folder not checked for this tool");
             }
-            let message_height = if a.diff.is_some() { (room * 0.3).min(150.0) } else { room };
-            if !a.message.is_empty() {
-                // In a code block, as wide as the card. Keyed by the approval: each one opens at its first line, not
-                // where the previous one was scrolled.
-                egui::Frame::new().fill(t.tint(t.fg, 0.05)).corner_radius(style::radius(ui).min(8)).inner_margin(egui::Margin::symmetric(12, 10)).show(
-                    ui,
-                    |ui| {
+            // A light frame, no fill: the command (when long) or the planned changes.
+            let framed = |ui: &mut egui::Ui, body: &mut dyn FnMut(&mut egui::Ui)| {
+                egui::Frame::new()
+                    .stroke(egui::Stroke::new(1.0, t.wash(0.10)))
+                    .corner_radius(style::radius(ui).min(8))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let area = egui::ScrollArea::vertical().id_salt(("approval_message", &a.id)).max_height(message_height);
-                        style::scrolled(ui, area, [false, true], |ui| {
-                            ui.add(egui::Label::new(RichText::new(&a.message).monospace().color(t.fg)).wrap())
-                        });
-                    },
-                );
+                        body(ui);
+                    });
+            };
+            let message_height = if a.diff.is_some() { (room * 0.3).min(150.0) } else { room };
+            if !a.message.is_empty() && !one_line {
+                // Keyed by the approval: each one opens at its first line, not where the previous one was scrolled.
+                framed(ui, &mut |ui| {
+                    let area = egui::ScrollArea::vertical().id_salt(("approval_message", &a.id)).max_height(message_height);
+                    style::scrolled(ui, area, [false, true], |ui| {
+                        ui.add(egui::Label::new(RichText::new(&a.message).monospace().color(t.fg)).wrap())
+                    });
+                });
             }
             if let Some(diff) = &a.diff {
-                ui.add_space(2.0);
-                let (added, removed) = a.diff_counts;
-                ui.weak(format!("Planned changes (+{added} −{removed}), against the file as it was when asked"));
                 if a.same_file_pending {
                     style::notice(ui, t.yellow, "Another pending change targets this file; this preview does not include it.", |_| ());
                 }
-                diff_view::show(ui, ("approval_diff", &a.id), diff, (room - message_height).max(100.0));
+                // Its hunks only: the file is named in the title already.
+                let hunks: String = diff.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).map(|l| format!("{l}\n")).collect();
+                framed(ui, &mut |ui| diff_view::show(ui, ("approval_diff", &a.id), &hunks, (room - message_height).max(100.0)));
             }
-            ui.add_space(2.0);
-            // Wrapped: in a narrow window the three buttons and the countdown are wider than the column, and a plain
-            // row would push the card past the composer's edge.
+            // What else waits on the left; Deny and Always quiet, Allow the one filled, on the right.
             ui.horizontal_wrapped(|ui| {
                 if !armed {
                     ui.ctx().request_repaint_after(ARM_DELAY);
                 }
-                let allow = style::primary_with(ui, keyed(ui, "Allow", ALLOW_KEY.1, t.primary_fg));
-                if ui.add_enabled(armed, allow).tip(format!("Run it this once ({})", ALLOW_KEY.1)).clicked() {
-                    answer = Some(Answer::Allow);
+                if waiting > 0 {
+                    ui.label(RichText::new(format!("{waiting} more waiting")).small().color(t.dim));
                 }
-                if let Some(entry) = &a.allow_as {
-                    let hint = format!(
-                        "Adds \"{entry}\" to the allowlist: a single command starting with it, inside the folder, will run without asking ({}).\nEdit the list from the mode menu.",
-                        ALWAYS_KEY.1
-                    );
-                    let always = egui::Button::new(keyed(ui, &format!("Always allow \"{entry}\""), ALWAYS_KEY.1, ui.visuals().text_color()));
-                    if ui.add_enabled(armed, always).tip(hint).clicked() {
-                        answer = Some(Answer::AllowAlways);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let allow = style::primary_with(ui, keyed(ui, "Allow", ALLOW_KEY.1, t.primary_fg));
+                    if ui.add_enabled(armed, allow).tip(format!("Run it this once ({})", ALLOW_KEY.1)).clicked() {
+                        answer = Some(Answer::Allow);
                     }
-                }
-                let deny = egui::Button::new(keyed(ui, "Deny", DENY_KEY.1, ui.visuals().text_color()));
-                if ui.add_enabled(armed, deny).tip(format!("Pi is told it was refused ({})", DENY_KEY.1)).clicked() {
-                    answer = Some(Answer::Deny);
-                }
+                    if let Some(entry) = &a.allow_as {
+                        let hint = format!(
+                            "Adds \"{entry}\" to the allowlist: a single command starting with it, inside the folder, will run without asking ({}).\nEdit the list from the mode menu.",
+                            ALWAYS_KEY.1
+                        );
+                        let always = egui::Button::new(keyed(ui, "Always allow", ALWAYS_KEY.1, t.dim)).frame_when_inactive(false);
+                        if ui.add_enabled(armed, always).tip(hint).clicked() {
+                            answer = Some(Answer::AllowAlways);
+                        }
+                    }
+                    let deny = egui::Button::new(keyed(ui, "Deny", DENY_KEY.1, t.fg)).frame_when_inactive(false);
+                    if ui.add_enabled(armed, deny).tip(format!("Pi is told it was refused ({})", DENY_KEY.1)).clicked() {
+                        answer = Some(Answer::Deny);
+                    }
+                });
             });
-    })
+        })
     });
     answer.map(|answer| (a.id.clone(), answer))
 }

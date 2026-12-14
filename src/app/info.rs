@@ -1,12 +1,11 @@
-//! Right side, as pier-interface's: two views behind icons (Details: what waits for the user, the files this
-//! conversation changed, its context; Restore: the restore points), each section a card.
+//! Right side, an inspector: tabs (Overview: what waits for the user, the agents at work, the context; Changes: the
+//! files this conversation changed; Files; History: the restore points; Git), its sections flat, split by a line.
 
 use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, RichText};
 use pier::session::transcript::{Kind, SUPERVISION_KEY, tool_summary};
 use pier::workspace::{Tab, Workspace};
-use std::path::Path;
 use std::time::Instant;
 
 /// From this window width the column shows unless hidden; below it, only when asked for (narrower).
@@ -42,6 +41,7 @@ pub fn toggle(ui: &egui::Ui, wide: bool) {
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Details,
+    Changes,
     Restore,
     Files,
     Git,
@@ -49,6 +49,12 @@ enum View {
 
 fn set_view(ui: &egui::Ui, view: View) {
     ui.data_mut(|d| d.insert_temp(view_id(), view));
+}
+
+/// The Changes tab, chosen (a preview of it).
+#[cfg(test)]
+pub fn choose_changes(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(view_id(), View::Changes));
 }
 
 /// The Git view, shown (the head's branch menu).
@@ -88,30 +94,32 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
         let view = ui.data(|d| d.get_temp::<View>(view_id())).unwrap_or(View::Details);
         // The views' icons, under each an underline for the chosen one; a hairline under them all, level with the head's.
         ui.spacing_mut().item_spacing.y = 0.0;
-        let row = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.available_width(), 40.0));
+        let row = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.available_width(), 44.0));
+        let changed = if new_page { 0 } else { ws.active_tab().map_or(0, |t| touched(t.t.entries()).len()) };
+        // The head's row holds the window's buttons; the inspector's tabs go in a row of their own under it.
+        ui.advance_cursor_after_rect(row);
+        style::hairline_under(ui, row);
+        let row = egui::Rect::from_min_size(row.left_bottom(), egui::vec2(ui.available_width(), 38.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            ui.add_space(12.0);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (icon, hint, this) in [
-                (icons::INFO, "Details", View::Details),
+            ui.add_space(10.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            // Words while they fit, the icons alone in a narrow column.
+            let words = ui.available_width() >= 300.0;
+            let count = if changed > 0 { format!("Changes {changed}") } else { "Changes".to_owned() };
+            for (icon, name, this) in [
+                (icons::INFO, "Overview", View::Details),
+                (icons::FILE_DIFF, count.as_str(), View::Changes),
                 (icons::FOLDER, "Files", View::Files),
-                (icons::HISTORY, "Restore points", View::Restore),
+                (icons::HISTORY, "History", View::Restore),
                 (icons::GIT_BRANCH, "Git", View::Git),
             ] {
-                let r = style::icon_button(ui, icon, hint, view == this);
-                if view == this {
-                    let t = style::theme(ui);
-                    let line = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 4.0, row.bottom() - 2.0), egui::vec2(20.0, 2.0));
-                    ui.painter().rect_filled(line, 0, t.fg);
-                }
+                let r = if words { inspector_tab(ui, name, view == this) } else { style::icon_button(ui, icon, name, view == this) };
                 if r.clicked() {
                     set_view(ui, this);
                 }
             }
         });
         ui.advance_cursor_after_rect(row);
-        // Drawn as the head's is (inside its 40 px, not under them), so the two meet as one line.
-        style::hairline_under(ui, row);
         super::style::scrolled(ui, egui::ScrollArea::vertical().auto_shrink(false), [false, true], |ui| {
             egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
@@ -146,6 +154,13 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
                     }
                     return;
                 }
+                if view == View::Changes {
+                    match tab.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
+                        Some(tab) => files(tab, ui),
+                        None => empty(ui),
+                    }
+                    return;
+                }
                 if view == View::Restore {
                     match tab.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
                         Some(tab) => restore_points(tab, ui),
@@ -158,7 +173,6 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
                 match tab.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
                     Some(tab) => {
                         super::agents_view::section(tab, ui);
-                        files(tab, ui);
                         context(tab, ui);
                         extensions(tab, ui);
                     }
@@ -270,15 +284,43 @@ fn clone_offer(ws: &mut Workspace, ui: &mut egui::Ui) {
 
 /// A card with its title and, at its right, a dim note.
 pub(super) fn section(ui: &mut egui::Ui, title: &str, note: &str, body: impl FnOnce(&mut egui::Ui)) {
-    style::card(ui).show(ui, |ui| {
+    let t = style::theme(ui);
+    let top = ui.cursor().top();
+    ui.scope(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.horizontal(|ui| {
-            ui.label(style::strong(title));
+            ui.label(RichText::new(title).small().strong().color(t.dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(note).small().weak()));
         });
         body(ui);
     });
+    // A line under it, from edge to edge of the column: the sections are split, not boxed.
+    let column = ui.clip_rect();
+    let y = ui.cursor().top() + 6.0;
+    if y > top {
+        ui.painter().hline(column.x_range(), y, egui::Stroke::new(1.0, t.wash(0.07)));
+    }
+    ui.add_space(12.0);
+}
+
+/// One of the inspector's tabs: its name, lit when chosen or under the pointer.
+fn inspector_tab(ui: &mut egui::Ui, name: &str, chosen: bool) -> egui::Response {
+    let t = style::theme(ui);
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let color = if chosen { t.fg } else { t.dim };
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), font, color);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(galley.size().x + 16.0, 26.0), egui::Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, chosen, name));
+    let lit = style::hover_fade(ui, &r, r.hovered());
+    if chosen {
+        ui.painter().rect_filled(rect, style::radius(ui).min(6), t.wash(0.09));
+    } else if lit > 0.0 {
+        ui.painter().rect_filled(rect, style::radius(ui).min(6), t.wash(0.05 * lit));
+    }
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    r
 }
 
 /// A small square answer button (✕ or ✓), tinted.
@@ -358,6 +400,10 @@ pub(super) struct Touched {
     pub added: usize,
     pub removed: usize,
     pub diffs: Vec<String>,
+    /// Pi created it (its first change starts from nothing).
+    pub new: bool,
+    /// The agents that wrote it, each once.
+    pub by: Vec<String>,
 }
 
 /// Each file the conversation wrote or edited, once: how many edits, lines added and removed, and the edits' diffs
@@ -377,6 +423,9 @@ pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touch
                             touched.len() - 1
                         });
                         touched[at].edits += 1;
+                        if !touched[at].by.contains(&agent.name) {
+                            touched[at].by.push(agent.name.clone());
+                        }
                     }
                 }
             }
@@ -396,6 +445,7 @@ pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touch
             Kind::ToolResult => {
                 if let (Some(at), Some(diff)) = (last.take(), &e.diff) {
                     let f = &mut touched[at];
+                    f.new |= f.diffs.is_empty() && f.removed == 0 && diff.contains("@@ -0,0 ");
                     f.added += e.diff_counts.0;
                     f.removed += e.diff_counts.1;
                     f.diffs.push(diff.clone());
@@ -416,49 +466,10 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
         if touched.is_empty() {
             ui.weak("No file changed yet.");
         }
-        for f in &touched {
-            let id = egui::Id::NULL.with(("changes_open", tab.id, &f.path));
-            let mut shown = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-            ui.horizontal(|ui| {
-                let path = &f.path;
-                if super::files_view::inside_by_name(&tab.folder, Path::new(path)) {
-                    let chip = egui::Button::new(RichText::new(path).small().color(t.link)).fill(t.tint(t.link, 0.10)).small();
-                    if ui.add(chip).tip(format!("Open {path}")).clicked() {
-                        open = Some(path.clone());
-                    }
-                } else {
-                    // Outside the project: named, not opened in Pier.
-                    let chip = egui::Button::new(RichText::new(path).small().color(t.dim)).fill(t.tint(t.dim, 0.08)).small();
-                    ui.add_enabled(false, chip).on_disabled_hover_text("Outside the project: Pier opens only the project's files");
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let edits = if f.edits > 1 { format!("{} edits", f.edits) } else { "edited".to_owned() };
-                    if f.diffs.is_empty() {
-                        ui.label(RichText::new(edits).small().weak());
-                        return;
-                    }
-                    // +added −removed, a click shows or hides the changes under the file.
-                    let mut counts = egui::text::LayoutJob::default();
-                    let small = egui::TextStyle::Small.resolve(ui.style());
-                    counts.append(&format!("+{}", f.added), 0.0, egui::TextFormat::simple(small.clone(), t.green));
-                    counts.append(&format!("−{}", f.removed), 4.0, egui::TextFormat::simple(small, t.red));
-                    let hint = if shown { "Hide the changes".to_owned() } else { format!("Show the changes ({edits})") };
-                    let toggle = ui.add(egui::Button::new(counts).frame_when_inactive(false).small()).tip(hint);
-                    // Right while folded, turning down as the changes open.
-                    let turn = super::motion::toggle(ui.ctx(), id.with("chevron"), shown, 0.16, super::motion::ease_out);
-                    let half = std::f32::consts::FRAC_PI_2;
-                    ui.add(style::image(icons::CHEVRON_RIGHT, 12.0).tint(t.dim).rotate(turn * half, egui::Vec2::splat(0.5)));
-                    if toggle.clicked() {
-                        shown = !shown;
-                        ui.data_mut(|d| d.insert_temp(id, shown));
-                    }
-                });
-            });
-            if shown {
-                for (n, diff) in f.diffs.iter().enumerate() {
-                    super::diff_view::show(ui, ("changes_diff", tab.id, &f.path, n), diff, 240.0);
-                }
+        if !touched.is_empty() {
+            open = super::review::tree(tab, ui, &touched);
+            if super::review::footer(ui, &touched) {
+                super::review::request(ui.ctx(), tab.id);
             }
         }
         let has_points = tab.t.entries().iter().any(|e| e.checkpoint.is_some());
@@ -563,20 +574,7 @@ fn context(tab: &Tab, ui: &mut egui::Ui) {
             let tokens = c.tokens.map_or_else(|| "?".to_owned(), thousands);
             pair(ui, "Used", format!("{tokens} of {} tokens", thousands(c.context_window)));
         }
-        if let Some(m) = tab.t.model() {
-            // Auto: the model it picked last, as the box says it.
-            let name = match tab.t.answered_by.as_deref() {
-                Some(by) if m.provider == "pier" => format!("Auto → {}", super::catalog::model_label(by)),
-                _ => m.name.clone().unwrap_or_else(|| m.id.clone()),
-            };
-            pair(ui, "Model", name);
-        }
-        if let Some(level) = tab.t.thinking() {
-            pair(ui, "Thinking", level.to_owned());
-        }
-        if let Some(mode) = tab.mode() {
-            pair(ui, "Mode", mode.to_owned());
-        }
+        // The model, thinking and mode: the box says them, with their menus.
     });
 }
 

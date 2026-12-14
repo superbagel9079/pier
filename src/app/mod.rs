@@ -29,6 +29,7 @@ mod picture;
 mod preview;
 mod projects_page;
 mod queue_view;
+mod review;
 mod search;
 mod settings_page;
 mod sidebar;
@@ -259,6 +260,8 @@ pub struct PierApp {
     quitting: bool,
     /// The conversation the file was opened from: going to another one shows that one.
     file_tab: Option<u64>,
+    /// The conversation whose Changes page shows in the middle, in place of the conversation.
+    review: Option<u64>,
     /// The conversations shown beside and above one another (None: the active one alone).
     panes: Option<panes::Node>,
     /// The active conversation as the panes last saw it: one chosen from the tabs takes its pane.
@@ -304,6 +307,7 @@ impl PierApp {
             quit_ask: false,
             quitting: false,
             file_tab: None,
+            review: None,
             panes: None,
             pane_focus: 0,
             lift: None,
@@ -590,6 +594,20 @@ impl PierApp {
             info::show(&mut self.ws, ui, self.new_page.is_some(), current.as_deref());
         }
         self.take_file_request(ui);
+        if let Some(id) = review::take_request(ui.ctx()) {
+            self.review = Some(id);
+            self.new_page = None;
+            self.file_shown = None;
+            if let Some(i) = self.ws.tabs.iter().position(|t| t.id == id) {
+                self.ws.active = i;
+            }
+        }
+        // Its conversation closed, or another one chosen: the Changes page goes.
+        if self.review.is_some()
+            && (self.new_page.is_some() || self.file_shown.is_some() || self.ws.active_tab().map(|t| t.id) != self.review)
+        {
+            self.review = None;
+        }
         // The Git view's "Open as a project": the New conversation page, in that folder.
         if let Some(folder) = git_view::take_open(ui.ctx()) {
             self.new_page = Some(new_page::NewPage { folder: Some(folder), ..Default::default() });
@@ -619,6 +637,10 @@ impl PierApp {
             if files_view::show(page, ui, &diffs, true) {
                 self.file_shown = None;
             }
+        } else if let Some(tab) = self.review.and_then(|id| self.ws.tabs.iter_mut().find(|t| t.id == id)) {
+            if review::page(tab, ui) {
+                self.review = None;
+            }
         } else if !self.ws.tabs.is_empty() {
             self.show_panes(ui);
         }
@@ -633,6 +655,7 @@ impl PierApp {
         let working = tab.t.state() == pier::session::state::State::Running;
         queue_view::show(tab, ui);
         composer::show(tab, ui, settings.send_with_ctrl_enter);
+        review::summary(tab, ui);
         approvals::show(tab, ui);
         markdown::set_root(ui.ctx(), Some(tab.folder.clone()));
         transcript_view::show(tab, ui, settings.fold_runs);

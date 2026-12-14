@@ -2,6 +2,7 @@
 //! own in Details, each agent with what it does now, its model and what it cost. An agent that worked in a git
 //! worktree of its own shows what it changed there, to merge into the user's branch or discard.
 
+use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, RichText};
 use pier::git::AgentChanges;
@@ -14,25 +15,27 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Height of one agent's row.
-const ROW: f32 = 26.0;
+const CHIP_H: f32 = 28.0;
 
 /// A first guess of the card's height, before it is drawn.
 pub fn estimate(e: &Entry) -> f32 {
     let n = e.agents.as_ref().map_or(1, |c| c.agents.len().max(1));
-    16.0 * 2.0 + 24.0 + 8.0 + ROW * n as f32 + 12.0
+    // Its title, then its chips (four to a line at most).
+    8.0 + 22.0 + 6.0 + (CHIP_H + 6.0) * n.div_ceil(4) as f32 + 8.0
 }
 
 /// The card in the conversation: what Pi asked of each agent, where each one is, and its answer once done.
 pub fn card(ui: &mut egui::Ui, tab_id: u64, i: usize, e: &Entry) {
     let t = style::theme(ui);
-    style::card(ui).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
         let call = e.agents.as_deref();
+        // A quiet title, as the steps have theirs: who Pi called and how; the cost on the right.
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-            style::paint_icon(ui, icons::BOT, rect, 16.0, t.fg);
-            ui.label(style::strong(title(call, e.ok)));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add(style::image(icons::BOT, 14.0).tint(t.dim));
+            ui.label(RichText::new(title(call, e.ok)).color(t.dim));
             if let Some(call) = call {
                 ui.label(RichText::new(note(call)).small().color(t.dim));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -41,15 +44,26 @@ pub fn card(ui: &mut egui::Ui, tab_id: u64, i: usize, e: &Entry) {
             }
         });
         let Some(call) = call else { return };
-        for (k, agent) in call.agents.iter().enumerate() {
-            let id = egui::Id::NULL.with(("agent", tab_id, i, k));
-            let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-            if row(ui, agent, open).clicked() {
-                ui.data_mut(|d| d.insert_temp(id, !open));
+        // One chip per agent, side by side; a click opens what it was asked and said, under them.
+        let mut opened = Vec::new();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for (k, agent) in call.agents.iter().enumerate() {
+                let id = egui::Id::NULL.with(("agent", tab_id, i, k));
+                let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                if chip(ui, agent, open).clicked() {
+                    ui.data_mut(|d| d.insert_temp(id, !open));
+                }
+                if open {
+                    opened.push(agent);
+                }
             }
-            if open {
-                detail(ui, agent);
+        });
+        for agent in opened {
+            if call.agents.len() > 1 {
+                ui.label(RichText::new(&agent.name).small().strong().color(t.dim));
             }
+            detail(ui, agent);
         }
     });
 }
@@ -124,39 +138,52 @@ fn unmark(line: &str) -> String {
 }
 
 /// The model's short name: its id without the provider.
-fn short_model(model: &str) -> &str {
-    model.rsplit('/').next().unwrap_or(model)
+/// A model as a chip says it: its id without its provider or Claude's prefix, and its version as one
+/// (`anthropic/claude-sonnet-5-5` reads `sonnet-5.5`).
+fn short_model(model: &str) -> String {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    let id = id.strip_prefix("claude-").unwrap_or(id);
+    // `…-5-5` at the end: a version written with a dash.
+    let parts: Vec<&str> = id.rsplitn(3, '-').collect();
+    match parts.as_slice() {
+        [minor, major, rest] if is_number(minor) && is_number(major) && !rest.is_empty() => format!("{rest}-{major}.{minor}"),
+        _ => id.to_owned(),
+    }
 }
 
-/// One agent: state, name, what it does, its model. A click shows what it was asked and what it said. The name, the
-/// line and the model sit on one baseline, the state icon centred on the name's letters.
-fn row(ui: &mut egui::Ui, agent: &Agent, open: bool) -> egui::Response {
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// One agent as a chip: its state, its name, its model in short. Under the pointer: what it does or did, and its cost.
+fn chip(ui: &mut egui::Ui, agent: &Agent, open: bool) -> egui::Response {
     let t = style::theme(ui);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let lit = style::hover_fade(ui, &response, response.hovered());
-    if lit > 0.0 || open {
-        ui.painter().rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), style::radius(ui), t.wash(0.05 * lit.max(f32::from(open))));
-    }
-    let painter = ui.painter();
     let body = egui::TextStyle::Body.resolve(ui.style());
-    let letters = body.size * 0.36;
     let small = egui::TextStyle::Small.resolve(ui.style());
-    let name = painter.layout_no_wrap(agent.name.clone(), body, t.fg);
-    let model = painter.layout_no_wrap(agent.model.as_deref().map(short_model).unwrap_or_default().to_owned(), small.clone(), t.dim);
-    // The name centred in the row; the baseline every text sits on.
-    let top = rect.center().y - name.size().y / 2.0;
-    let base = top + style::baseline(&name);
-    let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 7.0, base - letters), egui::vec2(14.0, 14.0));
+    let name = ui.painter().layout_no_wrap(agent.name.clone(), body, t.fg);
+    let model = agent.model.as_deref().map(short_model).unwrap_or_default();
+    let model = ui.painter().layout_no_wrap(model, small, t.dim);
+    let gap = if model.size().x > 0.0 { 6.0 + model.size().x } else { 0.0 };
+    let width = 10.0 + 14.0 + 6.0 + name.size().x + gap + 12.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CHIP_H), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &agent.name));
+    let lit = style::hover_fade(ui, &response, response.hovered());
+    let fill = t.wash(0.05 + 0.04 * lit + if open { 0.05 } else { 0.0 });
+    let r = style::radius(ui).min(8);
+    ui.painter().rect_filled(rect, r, fill);
+    let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::vec2(14.0, 14.0));
     state_icon_at(ui, icon, agent);
-    let x = icon.right() + 8.0;
-    painter.galley(egui::pos2(x, top), name.clone(), t.fg);
-    let x = x + name.size().x + 8.0;
-    let room = (rect.right() - model.size().x - 12.0 - x).max(0.0);
-    let text = style::faded(ui, &line(agent), small, t.dim, room);
-    painter.galley(egui::pos2(x, base - style::baseline(&text)), text, t.dim);
-    painter.galley(egui::pos2(rect.right() - model.size().x, base - style::baseline(&model)), model, t.dim);
-    response
+    let x = icon.right() + 6.0;
+    let base = rect.center().y - name.size().y / 2.0 + style::baseline(&name);
+    ui.painter().galley(egui::pos2(x, base - style::baseline(&name)), name.clone(), t.fg);
+    ui.painter().galley(egui::pos2(x + name.size().x + 6.0, base - style::baseline(&model)), model, t.dim);
+    let mut tip = line(agent);
+    let cost = money(agent.cost);
+    if !cost.is_empty() {
+        tip = if tip.is_empty() { cost } else { format!("{tip}\n{cost}") };
+    }
+    if tip.is_empty() { response } else { response.tip(tip) }
 }
 
 /// Unfolded: what it was asked, then its answer.
@@ -381,6 +408,11 @@ pub fn section(tab: &Tab, ui: &mut egui::Ui) {
     let t = style::theme(ui);
     let all: Vec<&Agent> = calls.iter().flat_map(|c| c.agents.iter()).collect();
     let running = all.iter().filter(|a| a.status == Status::Running).count();
+    // The conversation shows each agent's line already: here only while one works, or one's copy waits to be merged.
+    let waiting = all.iter().any(|a| a.worktree.as_ref().is_some_and(|w| w.path.exists()));
+    if running == 0 && !waiting {
+        return;
+    }
     let note = if running > 0 { format!("{} · {running} running", all.len()) } else { all.len().to_string() };
     super::info::section(ui, "Agents", &note, |ui| {
         // The latest call's agents, then a line for the earlier ones.
@@ -397,9 +429,6 @@ pub fn section(tab: &Tab, ui: &mut egui::Ui) {
                     job.append(&format!(" {} ", short_model(m)), 0.0, tag);
                     ui.label(job);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(money(agent.cost)).small().color(t.dim));
-                });
             });
             let doing = line(agent);
             if agent.status == Status::Running && !doing.is_empty() {
@@ -449,7 +478,9 @@ mod tests {
         assert_eq!(note(&call), "· in parallel · 1 running");
         assert_eq!(title(None, None), "Pi is calling agents…");
         assert_eq!((money(0.0), money(0.004), money(0.123)), (String::new(), "<$0.01".into(), "$0.12".into()));
-        assert_eq!(short_model("anthropic/claude-haiku-4-5"), "claude-haiku-4-5");
+        assert_eq!(short_model("anthropic/claude-haiku-4-5"), "haiku-4.5");
+        assert_eq!(short_model("openai/gpt-5.6-sol"), "gpt-5.6-sol");
+        assert_eq!(short_model("deepseek-v4.1-flash"), "deepseek-v4.1-flash");
         let asked = Agent { task: "Fix the parser\nthen the tests".into(), ..agent("worker", Status::Done) };
         assert_eq!(commit_message(&asked), "worker: Fix the parser");
         assert_eq!(unmark("Done! I've created **goodbye.py** with `print`"), "Done! I've created goodbye.py with print");

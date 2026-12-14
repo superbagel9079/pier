@@ -235,6 +235,7 @@ pub(super) fn harness_with<'a>(
         quit_ask: false,
         quitting: false,
         file_tab: None,
+        review: None,
         panes: None,
         pane_focus: 0,
         lift: None,
@@ -350,6 +351,17 @@ fn preview() {
     shoot_on("compare-settings", egui::vec2(1456.0, 916.0), true, page("conversations"), |app| app.settings_open = true);
     shoot_on("compare-palette", egui::vec2(1456.0, 916.0), true, super::palette::open, tabs(false));
     shoot("conversation-light", egui::vec2(1200.0, 820.0), false, tabs(true));
+    // The inspector's Changes tab, beside the conversation that edited a file.
+    shoot_on("inspector-changes", egui::vec2(1200.0, 820.0), true, super::info::choose_changes, tabs(true));
+    // The Changes page of the conversation that edited a file.
+    shoot("review-page", egui::vec2(1200.0, 820.0), true, |app| {
+        tabs(true)(app);
+        let tab = app.ws.tabs.iter().find(|t| super::info::touched(t.t.entries()).iter().any(|f| !f.diffs.is_empty()));
+        app.review = tab.map(|t| t.id);
+        if let Some(i) = app.ws.tabs.iter().position(|t| Some(t.id) == app.review) {
+            app.ws.active = i;
+        }
+    });
     shoot("conversation-narrow", egui::vec2(640.0, 820.0), true, tabs(true));
     shoot("new-first-launch", egui::vec2(1200.0, 820.0), true, |app| app.ws.recent = vec!["C:/work/blog".into()]);
     shoot("new-with-tabs", egui::vec2(1200.0, 820.0), false, |app| {
@@ -692,7 +704,7 @@ fn sample_project() -> std::path::PathBuf {
     let _ = std::fs::create_dir_all(dir.join("docs"));
     let _ = std::fs::write(
         dir.join("README.md"),
-        "# Blog\n\nA small blog, built with **Pier**.\n\n## Run\n\n```sh\ncargo run\n```\n\n- Write posts in `posts/`\n- Publish with `make deploy`\n\n> Drafts are not published.\n",
+        "# Blog\n\nA small blog, built with **Pier**.\n\n## Run\n\n```sh\ncargo run\n```\n\n- Write posts in `posts/`\n- Publish with `make deploy`\n\n> Drafts are not published.\n\n| File | Branch | Worktree |\n|---|---|---|\n| `hello2.txt` | `pier/worker-mxnw02ki0` | C:/Users/me/AppData/Local/Pier/worktrees/blog/worker-mxnw02ki0 |\n| `hello3.txt` | `pier/worker-mxnw02qn1` | C:/Users/me/AppData/Local/Pier/worktrees/blog/worker-mxnw02qn1 |\n",
     );
     let _ = std::fs::write(
         dir.join("src/main.rs"),
