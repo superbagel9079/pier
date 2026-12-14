@@ -442,6 +442,7 @@ mod tests {
             said: String::new(),
             error: None,
             worktree: None,
+            files: Vec::new(),
         };
         let call = Call { mode: Mode::Parallel, agents: vec![agent("scout", Status::Done), agent("worker", Status::Running)] };
         assert_eq!(title(Some(&call), None), "Pi called 2 agents");

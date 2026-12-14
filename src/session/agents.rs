@@ -38,6 +38,8 @@ pub struct Agent {
     pub error: Option<String>,
     /// The git worktree it worked in, when it had one of its own (run in parallel, and able to write).
     pub worktree: Option<Worktree>,
+    /// The files it wrote or edited, as its tool calls named them, each once.
+    pub files: Vec<String>,
 }
 
 /// A worktree Pier's agents extension made for one agent: its folder, branch, the commit it started from, and the
@@ -116,7 +118,34 @@ fn agent(r: &Value) -> Agent {
         said: said(messages),
         error,
         worktree: r.get("worktree").and_then(worktree),
+        files: files(messages),
     }
+}
+
+/// The files its `write` and `edit` calls changed (those whose result was not an error), each once.
+fn files(messages: &[Value]) -> Vec<String> {
+    let failed: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("toolResult") && m.get("isError").and_then(Value::as_bool) == Some(true))
+        .filter_map(|m| m.get("toolCallId").and_then(Value::as_str))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for m in messages.iter().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+        for call in m.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+            if call.get("type").and_then(Value::as_str) != Some("toolCall") || !matches!(name, "write" | "edit") {
+                continue;
+            }
+            if call.get("id").and_then(Value::as_str).is_some_and(|id| failed.contains(id)) {
+                continue;
+            }
+            let path = call.get("arguments").and_then(|a| a.get("path")).and_then(Value::as_str).unwrap_or_default();
+            if !path.is_empty() && !out.iter().any(|p| p == path) {
+                out.push(path.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn worktree(w: &Value) -> Option<Worktree> {
@@ -192,6 +221,7 @@ mod tests {
         let [scout, worker] = &call.agents[..] else { panic!("two agents") };
         assert_eq!((scout.name.as_str(), scout.status, scout.turns), ("scout", Status::Done, 3));
         assert_eq!(scout.doing, "read src/config.rs");
+        assert!(scout.files.is_empty(), "a read changes nothing");
         assert_eq!(scout.said, "Four files read it.");
         assert_eq!((worker.status, worker.doing.as_str()), (Status::Running, "bash cargo check"));
     }
@@ -203,5 +233,24 @@ mod tests {
         assert_eq!((call.mode, call.agents[0].status), (Mode::Single, Status::Failed));
         assert_eq!(call.agents[0].error.as_deref(), Some("no key"));
         assert_eq!(Call::from_details(&json!({ "patch": "…" })), None);
+    }
+
+    #[test]
+    fn an_agents_files_are_those_it_changed() {
+        let call = Call::from_details(&json!({ "mode": "single", "results": [{
+            "agent": "worker", "task": "t", "status": "done",
+            "messages": [
+                { "role": "assistant", "content": [
+                    { "type": "toolCall", "id": "1", "name": "write", "arguments": { "path": "hello.txt", "content": "hi" } },
+                    { "type": "toolCall", "id": "2", "name": "edit", "arguments": { "path": "locked.txt" } },
+                    { "type": "toolCall", "id": "3", "name": "read", "arguments": { "path": "other.txt" } }
+                ] },
+                { "role": "toolResult", "toolCallId": "1", "isError": false },
+                { "role": "toolResult", "toolCallId": "2", "isError": true },
+                { "role": "assistant", "content": [{ "type": "toolCall", "id": "4", "name": "edit", "arguments": { "path": "hello.txt" } }] }
+            ]
+        }] }))
+        .unwrap();
+        assert_eq!(call.agents[0].files, ["hello.txt"]);
     }
 }

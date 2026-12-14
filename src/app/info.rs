@@ -367,6 +367,19 @@ pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touch
     let mut last: Option<usize> = None;
     for e in entries {
         match e.kind {
+            // The files Pier's agents changed in the folder itself (an agent in a worktree changes its own copy).
+            Kind::Tool if e.agents.is_some() => {
+                last = None;
+                for agent in e.agents.iter().flat_map(|c| &c.agents).filter(|a| a.worktree.is_none()) {
+                    for path in &agent.files {
+                        let at = touched.iter().position(|f| &f.path == path).unwrap_or_else(|| {
+                            touched.push(Touched { path: path.clone(), ..Default::default() });
+                            touched.len() - 1
+                        });
+                        touched[at].edits += 1;
+                    }
+                }
+            }
             Kind::Tool => {
                 last = None;
                 let (name, target) = tool_summary(&e.text);
@@ -551,7 +564,12 @@ fn context(tab: &Tab, ui: &mut egui::Ui) {
             pair(ui, "Used", format!("{tokens} of {} tokens", thousands(c.context_window)));
         }
         if let Some(m) = tab.t.model() {
-            pair(ui, "Model", m.name.clone().unwrap_or_else(|| m.id.clone()));
+            // Auto: the model it picked last, as the box says it.
+            let name = match tab.t.answered_by.as_deref() {
+                Some(by) if m.provider == "pier" => format!("Auto → {}", super::catalog::model_label(by)),
+                _ => m.name.clone().unwrap_or_else(|| m.id.clone()),
+            };
+            pair(ui, "Model", name);
         }
         if let Some(level) = tab.t.thinking() {
             pair(ui, "Thinking", level.to_owned());

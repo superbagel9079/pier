@@ -32,15 +32,15 @@ pub fn state_style(state: State, v: &egui::Visuals) -> (&'static str, Color32) {
 }
 
 impl PierApp {
-    /// The head of the middle column (the conversation's title and folder, its actions, the right column's toggle),
-    /// then the tabs of the open conversations, as in pier-interface.
+    /// The head of the middle column: the open conversations as chips (the active one whole, its folder's mark on
+    /// each), then its actions and the right column's toggle.
     pub(super) fn head(&mut self, ui: &mut egui::Ui, info_shown: bool) {
         let room_for_info = self.info_has_content();
         let wide = ui.ctx().content_rect().width() >= super::info::MIN_WINDOW;
         let new_page = self.new_page.is_some() || (self.ws.tabs.is_empty() && self.file_shown.is_none());
         // The title starts where the first tab's icon does (the strip's margin plus the tab's own), not at its tint.
-        let margin = egui::Margin { left: 12 + TAB_PAD as i8, right: 12, top: 0, bottom: 0 };
-        let head = egui::Panel::top("head").exact_size(40.0).frame(style::clear(margin)).show(ui, |ui| {
+        let margin = egui::Margin { left: 8, right: 12, top: 0, bottom: 0 };
+        let head = egui::Panel::top("head").exact_size(44.0).frame(style::clear(margin)).show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if !info_shown {
@@ -57,11 +57,8 @@ impl PierApp {
                         super::info::toggle(ui, wide);
                     }
                 }
-                let tab = if new_page { None } else { self.ws.active_tab() };
-                if let Some(tab) = tab {
-                    // Cost and context: the ring beside the send button, and Details, say them.
-                    // A dot and a word in the state's colour, no pill: it tells without shouting. On the right, so a
-                    // long title is cut before it rather than it.
+                if let Some(tab) = if new_page { None } else { self.ws.active_tab() } {
+                    // A dot and a word in the state's colour, no pill: it tells without shouting.
                     let state = tab.t.state();
                     if matches!(state, State::Blocked | State::Failed | State::Crashed) {
                         let (label, color) = state_style(state, ui.visuals());
@@ -71,30 +68,23 @@ impl PierApp {
                         ui.painter().circle_filled(dot.center(), 3.0, color);
                     }
                     // The branch, and its menu (when the project is under git).
-                    if !pier::recent::is_no_folder(&tab.folder) && ui.available_width() > 320.0 {
+                    if !pier::recent::is_no_folder(&tab.folder) && ui.available_width() > 420.0 {
                         let folder = tab.folder.clone();
                         super::git_view::chip(ui, &folder);
                     }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        // Narrow, what does not fit is cut here rather than drawn under the buttons.
-                        ui.shrink_clip_rect(ui.max_rect());
-                        ui.add(egui::Label::new(style::strong(tab.title())).truncate());
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(super::folder_name(&tab.folder)).weak()).tip(tab.folder.display().to_string());
-                    });
-                } else {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(style::strong("New conversation"));
-                    });
                 }
+                // The open conversations, files and pages, in what is left: the head says no title of its own.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.shrink_clip_rect(ui.max_rect());
+                    self.tab_row(ui, new_page);
+                });
             });
         });
         style::hairline_under(ui, head.response.rect);
-        self.tab_strip(ui, new_page);
     }
 
-    /// The open conversations as tabs; + opens the New conversation page.
-    fn tab_strip(&mut self, ui: &mut egui::Ui, new_page: bool) {
+    /// The open conversations as chips; + opens the New conversation page.
+    fn tab_row(&mut self, ui: &mut egui::Ui, new_page: bool) {
         let (mut select, mut close, mut cancel, mut add, mut rename) = (None, None, false, false, None);
         // From a tab's menu: opened in a pane on a side of the active one, or its pane closed.
         let mut pane_to: Option<(u64, Option<super::panes::Zone>)> = None;
@@ -104,14 +94,21 @@ impl PierApp {
         let in_pane: Vec<bool> = self.ws.tabs.iter().map(|t| self.in_pane(t.id)).collect();
         let (mut select_file, mut close_file) = (None, None);
         let (mut select_page, mut close_page, mut new_browser) = (None, None, false);
-        // The hairline under the strip takes its last pixel: a bottom margin of one keeps the tabs centred between the
-        // two lines, TAB_GAP above and below.
-        let height = TAB_H + 2.0 * TAB_GAP + 1.0;
-        let margin = egui::Margin { left: 12, right: 12, top: 0, bottom: 1 };
-        let strip = egui::Panel::top("tabs").exact_size(height).frame(style::clear(margin)).show(ui, |ui| {
-            // The tabs share the strip, so + stays in sight: 180 px of title at most, 60 at least.
+        {
+            // The active chip shows its whole title (up to 380 px); the others share what is left, + still in sight.
             let count = self.ws.tabs.len() + self.files.len() + self.browsers.pages.len() + usize::from(new_page);
-            let max_title = ((ui.available_width() - 40.0) / count.max(1) as f32 - 64.0).clamp(60.0, 180.0);
+            // A chip is its title and 58 px of icon, × and padding; + and the globe take 84 with their gaps.
+            let others = count.saturating_sub(1) as f32;
+            let text_room = ui.available_width() - 84.0 - count as f32 * (58.0 + 4.0);
+            // Short of room (less than 56 px of title each, 120 left to the active one): the others show their mark
+            // alone, their title in their tip.
+            let compact = others > 0.0 && (text_room - 120.0) / others < 56.0;
+            let (active_title, max_title) = if compact {
+                ((ui.available_width() - 84.0 - 62.0 - others * (CHIP_ALONE + 4.0)).clamp(60.0, 380.0), 0.0)
+            } else {
+                let active = (text_room - others * 60.0).clamp(60.0, 380.0);
+                (active, if others > 0.0 { ((text_room - active) / others).clamp(56.0, 140.0) } else { 140.0 })
+            };
             egui::ScrollArea::horizontal()
                 .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -122,8 +119,9 @@ impl PierApp {
                             let active = i == self.ws.active && !new_page && self.file_shown.is_none();
                             let title = tab.title();
                             let state = tab.t.state();
-                            let (r, closed) =
-                                tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, max_title, active, true, Some(state), false);
+                            let width = if active { active_title } else { max_title };
+                            let look = Look { mark: Some(&tab.folder), state: Some(state), edited: false };
+                            let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, width, active, true, look);
                             // The whole title (the tab may cut it), its folder, and what Pi is doing there.
                             let mut tip = format!("{title}\n{}", super::folder_name(&tab.folder));
                             if state != State::Ready {
@@ -172,7 +170,9 @@ impl PierApp {
                             let active = self.file_shown == Some(j) && !new_page;
                             let icon = if super::files_view::is_markdown(&file.path) { icons::FILE_TEXT } else { icons::FILE_CODE };
                             let id = super::panes::file_id(&file.path);
-                            let (r, closed) = tab_item(ui, id, icon, &file.name(), max_title, active, true, None, file.dirty());
+                            let width = if active { active_title } else { max_title };
+                            let look = Look { mark: None, state: None, edited: file.dirty() };
+                            let (r, closed) = tab_item(ui, id, icon, &file.name(), width, active, true, look);
                             // Taken by the pointer, a file goes beside a conversation, in a pane.
                             if r.drag_started()
                                 && let Some(at) = r.interact_pointer_pos()
@@ -195,7 +195,8 @@ Drag it beside a conversation to see both",
                         for page in &self.browsers.pages {
                             let title = page.title();
                             let active = self.in_pane(page.id) && !new_page && self.file_shown.is_none();
-                            let (r, closed) = tab_item(ui, page.id, icons::GLOBE, &title, max_title, active, true, None, false);
+                            let width = if active { active_title } else { max_title };
+                            let (r, closed) = tab_item(ui, page.id, icons::GLOBE, &title, width, active, true, Look::default());
                             if r.drag_started()
                                 && let Some(at) = r.interact_pointer_pos()
                             {
@@ -223,11 +224,10 @@ Drag it beside a conversation to see both",
                                 u64::MAX,
                                 icons::SQUARE_PEN,
                                 "New conversation",
-                                max_title,
+                                active_title,
                                 true,
                                 !self.ws.tabs.is_empty(),
-                                None,
-                                false,
+                                Look::default(),
                             );
                             cancel = closed;
                         }
@@ -258,8 +258,7 @@ Drag it beside a conversation to see both",
                         }
                     });
                 });
-        });
-        style::hairline_under(ui, strip.response.rect);
+        }
         if let Some(i) = select {
             self.ws.active = i;
             self.new_page = None;
@@ -311,12 +310,22 @@ Drag it beside a conversation to see both",
 
 /// From a tab's edge to its icon.
 const TAB_PAD: f32 = 10.0;
-/// A tab's height, and the room above and below it in the strip.
-const TAB_H: f32 = 30.0;
-const TAB_GAP: f32 = 6.0;
+/// A chip's height.
+const TAB_H: f32 = 28.0;
+/// A chip with no title: its icon and ×.
+const CHIP_ALONE: f32 = TAB_PAD + 14.0 + 26.0;
 
-/// A tab: its icon, its title (fading out past 180 px) and x when it can close; the active one tinted.
-/// `state`, a conversation's: the icon turns while Pi works, and takes a dot when it waits on you (orange) or failed
+/// How a chip looks beyond its icon and title: its folder's mark in the icon's place (a conversation's), what Pi is
+/// doing there, and whether it holds unsaved edits (a file's).
+#[derive(Default, Clone, Copy)]
+struct Look<'a> {
+    mark: Option<&'a std::path::Path>,
+    state: Option<State>,
+    edited: bool,
+}
+
+/// A chip: its icon (or its folder's mark), its title (fading out past `max_title`) and x when it can close; the
+/// active one tinted. A conversation's turns while Pi works, and takes a dot when it waits on you (orange) or failed
 /// (red).
 #[allow(clippy::too_many_arguments)]
 fn tab_item(
@@ -327,14 +336,16 @@ fn tab_item(
     max_title: f32,
     active: bool,
     closable: bool,
-    state: Option<State>,
-    edited: bool,
+    look: Look,
 ) -> (egui::Response, bool) {
+    let Look { mark, state, edited } = look;
     let t = style::theme(ui);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let color = if active { t.fg } else { t.dim };
-    let galley = style::faded(ui, title, font, color, max_title);
-    let width = TAB_PAD + 14.0 + 8.0 + galley.size().x.min(max_title) + if closable { 26.0 } else { 12.0 };
+    // No room for a title: the icon alone (its tip says the title).
+    let galley = (max_title > 0.0).then(|| style::faded(ui, title, font, color, max_title));
+    let text = galley.as_ref().map_or(0.0, |g| 8.0 + g.size().x.min(max_title));
+    let width = TAB_PAD + 14.0 + text + if closable { 26.0 } else { 12.0 };
     // Conversations' and files' tabs are taken by the pointer to a pane.
     let sense = if id == u64::MAX { egui::Sense::click() } else { egui::Sense::click_and_drag() };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TAB_H), sense);
@@ -353,6 +364,9 @@ fn tab_item(
         let spot = egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, TAB_H));
         if state == Some(State::Running) {
             style::spinner(ui, spot, 14.0, color);
+        } else if let Some(folder) = mark {
+            let square = egui::Rect::from_center_size(spot.center(), egui::vec2(14.0, 14.0));
+            style::paint_folder_mark(ui.painter(), square, folder, r.min(3));
         } else {
             style::paint_icon(ui, icon, spot, 14.0, color);
         }
@@ -367,7 +381,9 @@ fn tab_item(
             let ring = if active { t.tint(t.accent, 0.12) } else { t.bg };
             ui.painter().circle(at, 3.5, dot, egui::Stroke::new(1.5, ring));
         }
-        ui.painter().galley(egui::pos2(rect.left() + TAB_PAD + 22.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        if let Some(galley) = galley {
+            ui.painter().galley(egui::pos2(rect.left() + TAB_PAD + 22.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        }
         if let Some(close) = &close {
             if close.hovered() {
                 ui.painter().rect_filled(close_rect, r, t.wash(0.10));
