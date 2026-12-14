@@ -34,8 +34,17 @@ fn main() -> eframe::Result {
         // One frame queued, not two: what the hand does shows a frame sooner (Pier's frames are light). Through
         // DirectComposition, Windows' compositor adds one more of its own.
         options.wgpu_options.surface = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
-        if see_through && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-            setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+            if see_through {
+                setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            }
+            // Dual-source blending, when the GPU has it: text drawn per sub-pixel, as ClearType does (vendor/epaint).
+            let egui_device = setup.device_descriptor.clone();
+            setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+                let mut device = egui_device(adapter);
+                device.required_features |= adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING;
+                device
+            });
         }
         let args = pi_args.clone();
         let (settings, error) = (settings.clone(), settings_error.clone());
@@ -43,6 +52,17 @@ fn main() -> eframe::Result {
             "Pier",
             options,
             Box::new(move |cc| {
+                // Before any glyph is drawn: the atlas keeps what it drew.
+                let dual =
+                    cc.wgpu_render_state.as_ref().is_some_and(|r| r.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING));
+                app::window::set_subpixel_possible(dual);
+                eframe::egui::epaint::text::set_subpixel_rgb(dual && settings.subpixel_text);
+                // Drawn by Windows itself, as every other window's text; epaint's own sub-pixel glyphs otherwise.
+                let windows_text = dual && settings.subpixel_text && app::dwrite::install();
+                pier::diag::info(
+                    pier::diag::Source::Pier,
+                    format!("text: sub-pixel {}, drawn by Windows {windows_text}", dual && settings.subpixel_text),
+                );
                 app::style::apply(&cc.egui_ctx, &settings);
                 Ok(Box::new(app::PierApp::new(args, settings, error, see_through)))
             }),

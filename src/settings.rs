@@ -96,17 +96,17 @@ pub enum Material {
     Solid,
     /// The desktop shows through, at the window's opacity.
     Clear,
-    /// Windows 11's Mica: the wallpaper's colours, blurred. (Mica Alt, once offered, looked the same: read as Mica.)
+    /// Windows 11's Mica, once offered: read as Solid now (the Picture backdrop shows the wallpaper behind the window).
     #[serde(alias = "micaAlt")]
     Mica,
-    /// Frosted glass over whatever lies behind.
+    /// Windows 11's Acrylic, once offered: read as Solid now.
     Acrylic,
 }
 
 impl Material {
     /// The window must be made see-through when it opens: every material but Solid.
     pub fn see_through(self) -> bool {
-        self != Material::Solid
+        self == Material::Clear
     }
 }
 
@@ -136,6 +136,8 @@ pub struct Settings {
     pub theme: Theme,
     /// Percent of the normal size.
     pub text_size: u16,
+    /// Text drawn per sub-pixel (red, green, blue), as Windows' ClearType: sharper on a 100 % screen. From the next start.
+    pub subpixel_text: bool,
     pub corners: Corners,
     pub motion: Motion,
     /// A finished run's steps fold into one line.
@@ -192,6 +194,7 @@ impl Default for Settings {
             look: Look::Pier,
             theme: Theme::System,
             text_size: 100,
+            subpixel_text: true,
             corners: Corners::Square,
             motion: Motion::System,
             fold_runs: true,
@@ -248,8 +251,14 @@ pub fn path() -> PathBuf {
 /// No file: the defaults. A broken file: the defaults and the error to show (the file is left as it is).
 pub fn load(path: &Path) -> (Settings, Option<String>) {
     match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(s) => (s, None),
+        Ok(text) => match serde_json::from_str::<Settings>(&text) {
+            Ok(mut s) => {
+                // Mica and Acrylic are no longer offered: Solid, as they now draw.
+                if matches!(s.material, Material::Mica | Material::Acrylic) {
+                    s.material = Material::Solid;
+                }
+                (s, None)
+            }
             Err(e) => (Settings::default(), Some(format!("{} is invalid, defaults used: {e}", path.display()))),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),

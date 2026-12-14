@@ -57,6 +57,11 @@ pub fn set_picture_accent(rgb: Option<[u8; 3]>) {
     PICTURE_ACCENT.store(rgb.map_or(0, packed), Ordering::Relaxed);
 }
 
+/// Whether the picture read last had a colour to take (`false` too before one is read).
+pub fn picture_has_accent() -> bool {
+    PICTURE_ACCENT.load(Ordering::Relaxed) != 0
+}
+
 fn packed([r, g, b]: [u8; 3]) -> u32 {
     0xFF00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
 }
@@ -365,7 +370,8 @@ impl Theme {
                 rgb(20, 20, 20),
                 rgb(27, 27, 27),
                 rgb(236, 236, 236),
-                rgb(154, 154, 154),
+                // Brighter than pier-interface's 154: small grey text on near-black read as blurred.
+                rgb(188, 188, 188),
                 rgb(42, 42, 42),
                 rgb(236, 236, 236),
                 rgb(140, 196, 255),
@@ -768,8 +774,8 @@ pub fn theme(ui: &egui::Ui) -> Theme {
     Theme::of(ui.visuals().dark_mode)
 }
 
-/// How full a glyph's edges are drawn, in dark and in light: coverage raised to this.
-const TEXT_GAMMA: (f32, f32) = (0.4, 0.8);
+/// How full a glyph's edges are drawn in light: coverage raised to this.
+const TEXT_GAMMA: f32 = 0.8;
 
 /// One radius for every box (buttons, fields, cards, menus), from the Corners setting.
 fn visuals(dark: bool, radius: u8) -> egui::Visuals {
@@ -797,9 +803,13 @@ fn visuals(dark: bool, radius: u8) -> egui::Visuals {
     v.selection.stroke = Stroke::new(1.0, t.fg);
     // The text cursor in the theme's accent, not egui's own blue.
     v.text_cursor.stroke = Stroke::new(2.0, t.accent);
-    // Thin text came out greyer than titles of the same colour: a glyph's edges are drawn a little fuller (egui's own
-    // curves are about 0.5 in dark and 1.0 in light).
-    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if dark { TEXT_GAMMA.0 } else { TEXT_GAMMA.1 });
+    // In dark, egui's own curve: a fuller one (coverage^0.4) haloed every letter's edge and read as blurred on a 100 %
+    // screen. In light, glyph edges a little fuller than egui's 1.0, so thin text doesn't come out grey.
+    v.text_options.color_transfer_function = if dark {
+        egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT
+    } else {
+        egui::epaint::FontColorTransferFunction::Gamma(TEXT_GAMMA)
+    };
     // What answers a click says so to the pointer (cursor.rs keeps Windows' habit: the arrow).
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.collapsing_header_frame = false;
@@ -873,6 +883,16 @@ pub fn installed_fonts() -> &'static (Vec<&'static str>, Vec<&'static str>) {
 const EMOJI_TWEAK: (f32, f32) = (0.9, 0.22);
 
 /// The interface and code fonts the settings name, when Windows has them (Segoe UI and Cascadia Mono otherwise);
+/// Windows' fonts hinted as Windows does: each horizontal stroke snapped to a whole row of pixels. egui's default
+/// (symmetric rendering) left the bars of an E across two rows at 135 %, and every letter looked blurred.
+fn crisp() -> egui::epaint::text::FontTweak {
+    use egui::epaint::text::{HintingTarget, SmoothHinting};
+    egui::epaint::text::FontTweak {
+        hinting_target: HintingTarget::Smooth(SmoothHinting { light: true, symmetric_rendering: false, preserve_linear_metrics: false }),
+        ..Default::default()
+    }
+}
+
 /// egui's fonts stay as fallbacks.
 pub fn fonts(s: &Settings) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
@@ -881,6 +901,7 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
     fonts.families.insert(bold(), proportional);
     let ui = UI_FONTS.iter().find(|f| f.0 == s.ui_font).unwrap_or(&UI_FONTS[0]);
     let code = CODE_FONTS.iter().find(|f| f.0 == s.code_font).unwrap_or(&CODE_FONTS[0]);
+    let mut files = Vec::new();
     for (name, file, family) in [
         ("ui", ui.1, FontFamily::Proportional),
         ("ui", ui.1, bold()),
@@ -890,12 +911,18 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
         if !fonts.font_data.contains_key(name)
             && let Ok(bytes) = std::fs::read(windows.join(file))
         {
-            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes).tweak(crisp())));
         }
         if fonts.font_data.contains_key(name) {
             fonts.families.entry(family).or_default().insert(0, name.into());
+            files.push((name.to_owned(), windows.join(file)));
         }
     }
+    // Windows draws these (sub-pixel text): the same files, under the same names.
+    #[cfg(windows)]
+    super::dwrite::use_fonts(files);
+    #[cfg(not(windows))]
+    drop(files);
     // Colour emoji from Windows' own font, set on the text's line: found on its own it sat off the line.
     if let Ok(bytes) = std::fs::read(windows.join("seguiemj.ttf")) {
         let tweak = egui::epaint::text::FontTweak { scale: EMOJI_TWEAK.0, y_offset_factor: EMOJI_TWEAK.1, ..Default::default() };
@@ -947,7 +974,12 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
     let t = theme(ui);
     let window = ui.ctx().content_rect();
     // Over a material, the background and its gradient keep the Opacity setting's share; the cards stay opaque.
-    let keep = if see_through && s.material.see_through() { f32::from(s.opacity.clamp(20, 100)) / 100.0 } else { 1.0 };
+    // Only a gradient goes over a see-through window: a picture covers what lies behind anyway.
+    let keep = if see_through && s.material.see_through() && s.backdrop == Backdrop::Gradient {
+        f32::from(s.opacity.clamp(20, 100)) / 100.0
+    } else {
+        1.0
+    };
     // A new gradient comes in over the one it replaces.
     let old = GRADIENT_FROM
         .lock()
@@ -965,7 +997,22 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
         if s.backdrop == Backdrop::Picture
             && let Some(texture) = super::picture::texture(ctx, s.backdrop_image.as_deref())
         {
-            shapes.push(picture(&texture, lit, Color32::WHITE.gamma_multiply(share * picture_share(&t, s))));
+            // Windows' wallpaper: the part of it behind the window, as if Pier were a pane of frosted glass on the desktop.
+            let behind = s.backdrop_image.is_none().then(|| super::picture::behind_window(texture.size())).flatten();
+            let tint = Color32::WHITE.gamma_multiply(share * picture_share(&t, s));
+            shapes.push(match behind {
+                Some(uv) => {
+                    // `lit` may be only part of the window (the conversation): its part of the window's share.
+                    let f = |p: egui::Pos2| {
+                        egui::pos2(
+                            uv.left() + uv.width() * (p.x - window.left()) / window.width().max(1.0),
+                            uv.top() + uv.height() * (p.y - window.top()) / window.height().max(1.0),
+                        )
+                    };
+                    egui::Shape::image(texture.id(), lit, egui::Rect::from_min_max(f(lit.min), f(lit.max)), tint)
+                }
+                None => picture(&texture, lit, tint),
+            });
             continue;
         }
         let drifting = s.gradient_drift && s.gradient != Gradient::Off && !super::motion::reduced();
@@ -1560,7 +1607,11 @@ pub fn paint_project_mark_as(
     }
     let letter = name.trim_start_matches(['~', '/', '\\', '.']).chars().next().unwrap_or('?').to_uppercase().to_string();
     let font = egui::FontId::new(rect.height() * 0.625, bold());
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, letter, font, Color32::WHITE);
+    // Centred on the letter's ink, not on its line (which keeps room below for descenders and sets a capital off).
+    let galley = painter.layout_no_wrap(letter, font, Color32::WHITE);
+    let ink = galley.rows.first().map(|r| r.visuals.mesh_bounds).filter(|b| b.is_positive());
+    let middle = ink.map_or(galley.rect.center(), |b| b.center());
+    painter.galley((rect.center() - middle.to_vec2()).round(), galley, Color32::WHITE);
 }
 
 /// A project's picture as a texture, read once (a small PNG `import_picture` made); `None` when it can't be read.
@@ -1810,11 +1861,19 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
         let edge = mix(t.tint(t.fg, 0.35 + hover), t.accent, tint);
         let fill = t.tint(t.accent, 0.20 + hover).gamma_multiply(tint);
         let r = (f32::from(radius(ui)) * 1.25).min(10.0);
-        ui.painter().rect(rect, r, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-        let knob = egui::Rect::from_center_size(
-            egui::pos2(egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), how_on), rect.center().y),
-            egui::vec2(12.0, 12.0),
-        );
+        // On whole physical pixels, the knob as far from the top as from the bottom: at 125 % or 150 % the track
+        // fell between pixels, its outline blurred and the knob sat a pixel low.
+        let ppp = ctx.pixels_per_point();
+        let rect = egui::emath::GuiRounding::round_to_pixels(rect, ppp);
+        let height = (rect.height() * ppp).round();
+        let side = height - 2.0 * ((height - 12.0 * ppp) / 2.0).round();
+        let gap = (height - side) / 2.0 / ppp;
+        // Its outline a whole number of pixels thick: 1.5 at 150 % left half a grey line.
+        ui.painter().rect(rect, r, fill, Stroke::new(ppp.round().max(1.0) / ppp, edge), egui::StrokeKind::Inside);
+        let side = side / ppp;
+        let left = egui::lerp((rect.left() + gap)..=(rect.right() - gap - side), how_on);
+        let left = if how_on == 0.0 || how_on == 1.0 { left } else { (left * ppp).round() / ppp };
+        let knob = egui::Rect::from_min_size(egui::pos2(left, rect.top() + gap), egui::vec2(side, side));
         let knob_color = mix(t.tint(t.fg, 0.5), t.accent, tint);
         ui.painter().rect_filled(knob, (r - 4.0).max(0.0), knob_color);
     }

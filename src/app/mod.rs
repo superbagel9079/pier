@@ -3,12 +3,15 @@
 
 mod accounts_page;
 mod addons_page;
+mod agents_view;
 mod approvals;
 mod browser;
 mod catalog;
 mod composer;
 mod diagnostics_page;
 mod diff_view;
+#[cfg(windows)]
+pub mod dwrite;
 mod files_view;
 mod git_view;
 mod health_page;
@@ -268,6 +271,7 @@ pub struct PierApp {
 
 impl PierApp {
     pub fn new(pi_args: Vec<String>, settings: Settings, settings_error: Option<String>, see_through: bool) -> Self {
+        window::set_opened_see_through(see_through);
         let kept = Duration::from_secs(settings.restore_points_days.max(1) * 24 * 3600);
         // Pier's browser for Pi: its address known before any Pi starts, its server among Pi's.
         if let Some(endpoint) = browser::serve() {
@@ -419,6 +423,9 @@ impl eframe::App for PierApp {
     /// Runs before every frame and also while the window is minimized or covered, when `ui` does not run:
     /// Pi's events, deadlines, taskbar alerts, keep-awake and replies to Pi must not wait for the window.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.see_through {
+            window::pace();
+        }
         self.ws.update(Instant::now());
         if self.ws.any_approval_pending() {
             ctx.request_repaint_after(Duration::from_secs(1)); // countdown and expiry without input
@@ -659,6 +666,20 @@ impl PierApp {
     }
 
     /// Closes file tab `i`; with unsaved edits, asks first.
+    /// Takes a project out of Pier's lists (its files and Pi's conversations stay): the sidebar, the projects, and the
+    /// New conversation page, which goes to the next project rather than keep the one removed.
+    pub(super) fn remove_project(&mut self, folder: &std::path::Path) {
+        self.ws.forget_folder(folder);
+        if let Some(projects) = self.history.projects.as_mut() {
+            projects.forget(folder);
+        }
+        if let Some(page) = self.new_page.as_mut()
+            && page.folder.as_deref().is_some_and(|f| pier::recent::same(f, folder))
+        {
+            page.folder = self.ws.recent.first().cloned();
+        }
+    }
+
     pub(super) fn close_file(&mut self, i: usize, ask: bool) {
         if ask && self.files[i].dirty() {
             self.closing_file = Some(i);
@@ -670,7 +691,13 @@ impl PierApp {
             Some(j) if j > i => Some(j - 1),
             other => other,
         };
+        // The file shown closed: its neighbour in the strip shows, the one on its right, else on its left, as a
+        // browser does; the conversation only once no file is left.
+        let was_shown = self.file_shown == Some(i);
         self.file_shown = after(self.file_shown);
+        if was_shown && !self.files.is_empty() {
+            self.file_shown = Some(i.min(self.files.len() - 1));
+        }
         self.closing_file = after(self.closing_file);
     }
 
