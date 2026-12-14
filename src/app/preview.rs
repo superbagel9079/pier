@@ -63,6 +63,35 @@ fn sample_tab(live: bool) -> Tab {
     tab
 }
 
+/// A conversation where Pi called three agents in parallel: one done, one running, one failed.
+fn agents_tab() -> Tab {
+    let mut tab = Tab::offline("C:/work/blog");
+    let call = r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"id":"s1","name":"subagent","arguments":{"tasks":[]}}}}"#;
+    let results = r#"[
+        {"agent":"scout","task":"Find every place that reads the config file.","status":"completed","exitCode":0,"model":"anthropic/claude-haiku-4-5","usage":{"cost":0.012,"contextTokens":8200,"turns":3},
+         "messages":[{"role":"assistant","content":[{"type":"text","text":"Four files read it: src/config.rs, src/main.rs, src/server.rs and tests/config.rs."}]}]},
+        {"agent":"worker","task":"Move the config reading into one function.","status":"running","exitCode":null,"model":"openrouter/deepseek-v4.1-flash","usage":{"cost":0.031,"contextTokens":21000,"turns":5},
+         "messages":[{"role":"assistant","content":[{"type":"toolCall","name":"edit","arguments":{"path":"src/config.rs"}}]}]},
+        {"agent":"reviewer","task":"Review the change.","status":"failed","exitCode":1,"errorMessage":"No API key for provider: openai","usage":{}}
+    ]"#;
+    let update = format!(
+        r#"{{"type":"tool_execution_update","toolCallId":"s1","toolName":"subagent","partialResult":{{"details":{{"mode":"parallel","isError":false,"results":{}}}}}}}"#,
+        results.replace('\n', "")
+    );
+    for line in [
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_start","message":{"role":"user","content":"Clean up how the config is read, and have it reviewed."}}"#,
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"s1","toolName":"subagent"}}"#,
+        call,
+        &update,
+    ] {
+        let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
+        tab.t.apply_event(&event);
+    }
+    tab
+}
+
 /// The conversation of a run that failed at once: an extension's notice and statuses (with emoji and em dashes), a
 /// short message, the provider's error as raw JSON.
 fn failed_tab() -> Tab {
@@ -109,6 +138,29 @@ fn shoot_on(name: &str, size: egui::Vec2, dark: bool, first: impl Fn(&egui::Cont
 
 /// Pier in an off-screen window, its first frames drawn.
 fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a, setup: impl FnOnce(&mut PierApp)) -> Harness<'a> {
+    harness_at(1.0, size, dark, first, setup)
+}
+
+/// As `harness`, at `ppp` pixels a point (125 %, 150 %…).
+fn harness_at<'a>(
+    ppp: f32,
+    size: egui::Vec2,
+    dark: bool,
+    first: impl Fn(&egui::Context) + 'a,
+    setup: impl FnOnce(&mut PierApp),
+) -> Harness<'a> {
+    harness_with(Harness::builder(), ppp, size, dark, first, setup)
+}
+
+/// As `harness_at`, drawn by `builder`'s renderer (the window's own pipeline: `dwrite::tests::as_on_screen`).
+pub(super) fn harness_with<'a>(
+    builder: egui_kittest::HarnessBuilder,
+    ppp: f32,
+    size: egui::Vec2,
+    dark: bool,
+    first: impl Fn(&egui::Context) + 'a,
+    setup: impl FnOnce(&mut PierApp),
+) -> Harness<'a> {
     // Each shot as its animations end.
     super::motion::still();
     let recent = std::env::temp_dir().join("pier-preview-recent.json");
@@ -141,7 +193,7 @@ fn harness<'a>(size: egui::Vec2, dark: bool, first: impl Fn(&egui::Context) + 'a
     };
     setup(&mut app);
     let settings = app.settings.clone();
-    let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
+    let mut harness = builder.with_size(size).with_pixels_per_point(ppp).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
             first(ui.ctx());
             super::style::apply(ui.ctx(), &settings);
@@ -466,10 +518,10 @@ fn preview() {
         hovered.run_steps(40);
         save(&mut hovered, name);
     }
-    // Appearance with Mica chosen: its own row shows (opacity).
+    // Appearance with Clear chosen: its own row shows (opacity).
     shoot_on("settings-appearance-glass", egui::vec2(1200.0, 1900.0), true, page("appearance"), |app| {
         app.settings_open = true;
-        app.settings.material = pier::settings::Material::Mica;
+        app.settings.material = pier::settings::Material::Clear;
     });
     // Appearance with the picture backdrop: its rows only, none of the gradient's.
     let wallpaper = |ctx: &egui::Context| {
@@ -512,6 +564,51 @@ fn preview() {
     }
 }
 
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_short_settings() {
+    let _gpu = gpu();
+    // A short window: the wheel over the pages scrolls them.
+    let mut short = harness(egui::vec2(900.0, 420.0), true, page("appearance"), |app| app.settings_open = true);
+    short.hover_at(egui::pos2(100.0, 300.0));
+    short.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -400.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    short.run_steps(30);
+    save(&mut short, "settings-short-scrolled");
+    // The switches at 150 %: the knob as far from the top as from the bottom.
+    for (ppp, name) in [(1.25, "settings-125"), (1.5, "settings-150")] {
+        let mut scaled = harness_at(ppp, egui::vec2(900.0, 600.0), true, page("notifications"), |app| app.settings_open = true);
+        save(&mut scaled, name);
+    }
+}
+
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_custom_models() {
+    let _gpu = gpu();
+    // Pi's folder of its own, with one local server: the user's real models.json is not read or changed.
+    let dir = std::env::temp_dir().join("pier-preview-agent");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(
+        dir.join("models.json"),
+        r#"{"providers":{"ollama":{"name":"Ollama","baseUrl":"http://localhost:11434/v1","api":"openai-completions","apiKey":"ollama","models":[{"id":"qwen2.5-coder:7b"},{"id":"llama3.2:3b"}]}}}"#,
+    );
+    // SAFETY: an ignored test run alone; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("PI_CODING_AGENT_DIR", &dir) };
+    let models = |ctx: &egui::Context| {
+        page("models")(ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("preview_scroll_models"), true));
+    };
+    shoot_on("settings-models-custom", egui::vec2(1200.0, 1400.0), true, models, |app| app.settings_open = true);
+    super::settings_page::preview_custom_form();
+    shoot_on("settings-models-form", egui::vec2(1200.0, 1700.0), true, models, |app| app.settings_open = true);
+}
+
 /// The tab the search preview looks in.
 static SEARCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -542,6 +639,11 @@ fn sample_project() -> std::path::PathBuf {
 #[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
 fn preview_features() {
     let _gpu = gpu();
+    // The agents Pi called: a card in the conversation, a section in Details.
+    shoot("agents", egui::vec2(1400.0, 820.0), true, |app| {
+        app.ws.tabs = vec![agents_tab()];
+        app.ws.active = 0;
+    });
     // Two conversations side by side.
     shoot("split-narrow", egui::vec2(1100.0, 820.0), true, |app| {
         tabs(true)(app);

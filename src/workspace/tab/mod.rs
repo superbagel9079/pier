@@ -52,6 +52,8 @@ fn next_tab_id() -> u64 {
 pub struct Tab {
     /// Unique for the life of Pier; keys the tab's UI state.
     pub id: u64,
+    /// A resumed or forked conversation's title, last write and size, read from its file: shown while it opens.
+    pub opening: Option<(String, std::time::SystemTime, u64)>,
     proc: Option<Process>,
     pub t: Transcript,
     /// Editor text; a cleared steer comes back here.
@@ -137,6 +139,10 @@ impl Tab {
                 label = Some(p.name.clone());
             }
         }
+        let opening = match launch {
+            Launch::Resume(path) | Launch::Fork(path) => crate::pi::sessions::about(path),
+            _ => None,
+        };
         let resumed = matches!(launch, Launch::Resume(_));
         let forked = matches!(launch, Launch::Fork(_));
         let folder = cwd.to_path_buf();
@@ -155,6 +161,7 @@ impl Tab {
         let image_channel = channel();
         let mut tab = Self {
             id: next_tab_id(),
+            opening,
             proc,
             t,
             input: String::new(),
@@ -199,6 +206,10 @@ impl Tab {
             return name.chars().take(TITLE_CHARS).collect();
         }
         let Some(first) = self.t.entries.iter().find(|e| e.kind == Kind::User) else {
+            // Its history on its way: the title its file gives.
+            if let Some((title, ..)) = &self.opening {
+                return title.clone();
+            }
             return self.label.clone().unwrap_or_else(|| "New session".into());
         };
         crate::attach::titled(&first.text).lines().next().unwrap_or_default().chars().take(TITLE_CHARS).collect()
@@ -519,6 +530,7 @@ impl Tab {
         let image_channel = channel();
         Self {
             id: next_tab_id(),
+            opening: None,
             proc: None,
             t: Transcript::default(),
             input: String::new(),

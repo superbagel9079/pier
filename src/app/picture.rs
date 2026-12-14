@@ -186,6 +186,93 @@ fn smoothed(image: &image::DynamicImage) -> image::RgbaImage {
     image::imageops::blur(&up, SMOOTH_WIDTH as f32 / WIDTH as f32 * 0.6)
 }
 
+/// The window's inside and its monitor, in screen pixels: x, y, width, height.
+pub struct Geometry {
+    pub client: [i32; 4],
+    pub monitor: [i32; 4],
+}
+
+#[cfg(windows)]
+pub fn geometry() -> Option<Geometry> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let hwnd = super::window::hwnd()?;
+    #[cfg(test)]
+    let _ = &hwnd;
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut origin = POINT { x: 0, y: 0 };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..unsafe { std::mem::zeroed() } };
+    // SAFETY: Pier's own live window; each call writes into a local that outlives it.
+    let ok = unsafe {
+        GetClientRect(hwnd, &mut client) != 0
+            && ClientToScreen(hwnd, &mut origin) != 0
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+    };
+    let m = info.rcMonitor;
+    (ok && m.right > m.left && m.bottom > m.top).then(|| Geometry {
+        client: [origin.x, origin.y, client.right - client.left, client.bottom - client.top],
+        monitor: [m.left, m.top, m.right - m.left, m.bottom - m.top],
+    })
+}
+
+#[cfg(not(windows))]
+pub fn geometry() -> Option<Geometry> {
+    None
+}
+
+/// Where Pier's window lies on Windows' wallpaper, as a share of the picture (0 to 1 each way): the part of the
+/// wallpaper behind the window, as the desktop lays it on the monitor (filling it, or stretched). `size`: the picture's.
+pub fn behind_window(size: [usize; 2]) -> Option<egui::Rect> {
+    let g = geometry()?;
+    let [mx, my, mw, mh] = g.monitor.map(|v| v as f32);
+    let [cx, cy, cw, ch] = g.client.map(|v| v as f32);
+    // The monitor on the picture: all of it when stretched, else its middle at the monitor's proportions.
+    let (iw, ih) = (size[0].max(1) as f32, size[1].max(1) as f32);
+    let screen = if stretched() {
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+    } else {
+        let (image, monitor) = (iw / ih, mw / mh);
+        if image > monitor {
+            let part = monitor / image;
+            egui::Rect::from_min_max(egui::pos2((1.0 - part) / 2.0, 0.0), egui::pos2((1.0 + part) / 2.0, 1.0))
+        } else {
+            let part = image / monitor;
+            egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - part) / 2.0), egui::pos2(1.0, (1.0 + part) / 2.0))
+        }
+    };
+    let at = |x: f32, y: f32| egui::pos2(screen.left() + screen.width() * (x - mx) / mw, screen.top() + screen.height() * (y - my) / mh);
+    Some(egui::Rect::from_min_max(at(cx, cy), at(cx + cw, cy + ch)))
+}
+
+/// Whether Windows stretches the wallpaper over the screen (its "Stretch" fit) rather than filling it.
+#[cfg(windows)]
+fn stretched() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"Control Panel\Desktop"), wide("WallpaperStyle"));
+    let mut style = [0u16; 8];
+    let mut size = (style.len() * 2) as u32;
+    // SAFETY: reads one short string into a local buffer whose size is given; the names are NUL-terminated.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            style.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    status == 0 && String::from_utf16_lossy(&style[..style.iter().position(|&c| c == 0).unwrap_or(0)]) == "2"
+}
+
+#[cfg(not(windows))]
+fn stretched() -> bool {
+    false
+}
+
 /// Windows' wallpaper: the file the desktop names, or the copy Windows keeps of it (a slideshow's, Spotlight's).
 #[cfg(windows)]
 fn wallpaper() -> Option<PathBuf> {

@@ -147,6 +147,10 @@ fn row(
         }
         let font = egui::TextStyle::Body.resolve(ui.style());
         let small = egui::TextStyle::Small.resolve(ui.style());
+        // The title is centred; the smaller texts after it (what Pi said, how long ago) sit on its baseline.
+        let line = ui.painter().layout_no_wrap("A".into(), font.clone(), color);
+        let base = rect.center().y - line.size().y / 2.0 + baseline(&line);
+        let on_base = |g: &egui::Galley| base - baseline(g);
         let mut right = rect.right() - 10.0;
         if let Some(close) = &close {
             if close.hovered() {
@@ -160,7 +164,7 @@ fn row(
                 End::Text(text, c) => {
                     let g = ui.painter().layout_no_wrap(text, small.clone(), c);
                     right -= g.size().x;
-                    ui.painter().galley(egui::pos2(right, rect.center().y - g.size().y / 2.0), g, c);
+                    ui.painter().galley(egui::pos2(right, on_base(&g)), g, c);
                     right -= 8.0;
                 }
                 End::Dot(c) => {
@@ -194,11 +198,16 @@ fn row(
         let room = right - (left + used + 8.0);
         if !detail.is_empty() && room > 40.0 {
             let d = style::faded(ui, detail, small, t.dim.gamma_multiply(0.85), room);
-            ui.painter().galley(egui::pos2(left + used + 8.0, rect.center().y - d.size().y / 2.0), d, t.dim);
+            ui.painter().galley(egui::pos2(left + used + 8.0, on_base(&d)), d, t.dim);
         }
     }
     let closed = close.is_some_and(|c| c.clicked());
     (response, closed)
+}
+
+/// How far down a galley its first line's baseline is.
+fn baseline(g: &egui::Galley) -> f32 {
+    g.rows.first().and_then(|r| r.glyphs.first().map(|glyph| r.pos.y + glyph.pos.y)).unwrap_or(g.size().y)
 }
 
 impl PierApp {
@@ -246,6 +255,22 @@ impl PierApp {
         style::hairline_right(ui, rail.response.rect);
     }
 
+    /// Whether a folder is listed (in the list, and as a mark in the rail): every project is; "No folder" only when it
+    /// has a conversation, one open or one saved and not archived (its saved list loads for this).
+    fn listed(&mut self, ctx: &egui::Context, folder: &Path) -> bool {
+        if !pier::recent::is_no_folder(folder) || self.ws.tabs.iter().any(|t| pier::recent::same(&t.folder, folder)) {
+            return true;
+        }
+        let tabs = self.ws.tabs.len();
+        let (list, loaded_for) = self.history.lists.entry(folder.to_path_buf()).or_insert_with(|| (Browser::default(), usize::MAX));
+        if *loaded_for != tabs {
+            *loaded_for = tabs;
+            list.load(folder.to_path_buf(), waker(ctx));
+        }
+        list.poll();
+        list.sessions.iter().any(|s| !self.ws.archive.contains(&s.session.path))
+    }
+
     /// The list folded: the projects, as the list has them, as marks under the rail's buttons (as many as fit above
     /// `bottom`). A click goes to the project's conversation (the one shown last), or starts one in a project with
     /// none open; the active one has a bar.
@@ -256,6 +281,7 @@ impl PierApp {
                 present.push(folder.clone());
             }
         }
+        present.retain(|folder| self.listed(ui.ctx(), folder));
         if present.is_empty() {
             return;
         }
@@ -496,10 +522,11 @@ impl PierApp {
         }
         let mut present: Vec<PathBuf> = Vec::new();
         for folder in self.ws.tabs.iter().map(|t| &t.folder).chain(&self.ws.recent) {
-            if !present.contains(folder) {
+            if !present.iter().any(|p| pier::recent::same(p, folder)) {
                 present.push(folder.clone());
             }
         }
+        present.retain(|folder| self.listed(ui.ctx(), folder));
         if present.is_empty() {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -601,10 +628,7 @@ impl PierApp {
             self.close_tab(ui.ctx(), i);
         }
         if let Some(folder) = remove {
-            self.ws.forget_folder(&folder);
-            if let Some(projects) = self.history.projects.as_mut() {
-                projects.forget(&folder);
-            }
+            self.remove_project(&folder);
         }
         if let Some(folder) = start_in {
             self.new_page = Some(super::new_page::NewPage { folder: Some(folder), ..Default::default() });
@@ -676,7 +700,8 @@ impl PierApp {
         }
     }
 
-    /// An unfolded project's open conversations, then its saved ones.
+    /// An unfolded project's conversations: the open ones, then the saved ones, each fork right under the one it
+    /// came from (open or not), so opening a conversation never parts it from its forks.
     fn folder_contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -684,78 +709,66 @@ impl PierApp {
         (select, close, rename): (&mut Option<usize>, &mut Option<usize>, &mut Option<(usize, String)>),
     ) {
         let t = style::theme(ui);
-        let mut has_tabs = false;
-        {
-            // Each fork right under the conversation it came from, when that one is open too.
-            let here: Vec<usize> = (0..self.ws.tabs.len()).filter(|&i| self.ws.tabs[i].folder == *folder).collect();
-            let files: Vec<Option<PathBuf>> = here.iter().map(|&i| self.ws.tabs[i].t.session_file().cloned()).collect();
-            let parents: Vec<Option<PathBuf>> = files
-                .iter()
-                .map(|f| {
-                    let f = f.as_ref()?;
-                    self.history.parents.entry(f.clone()).or_insert_with(|| pier::pi::sessions::parent_of(f)).clone()
-                })
-                .collect();
-            let keys: Vec<(Option<&Path>, Option<&Path>)> = files.iter().zip(&parents).map(|(f, p)| (f.as_deref(), p.as_deref())).collect();
-            for (k, fork) in branch_order(&keys) {
-                let i = here[k];
-                let tab = &self.ws.tabs[i];
-                has_tabs = true;
-                let title = tab.title();
-                let state = tab.t.state();
-                let (label, _) = super::status_bar::state_style(state, ui.visuals());
-                let end = match state {
-                    State::Running => End::Working,
-                    State::Blocked => End::Dot(t.yellow),
-                    State::Failed | State::Crashed => End::Text("failed".into(), t.red),
-                    State::Stopped => End::Text("stopped".into(), t.dim),
-                    _ => End::None,
-                };
-                let selected = i == self.ws.active && self.new_page.is_none();
-                let detail = open_detail(tab);
-                let (response, closed) = row(ui, ("tab", tab.id), (&title, &detail), t.fg, selected, end, (true, fork));
-                let response = response.tip(label);
-                let file = tab.t.session_file().cloned();
-                let projects = self.history.projects.as_mut();
-                let pin = |ui: &mut egui::Ui| {
-                    if let (Some(file), Some(projects)) = (file, projects) {
-                        pin_item(ui, projects, Pin { file, folder: folder.clone(), title: title.clone() });
-                    }
-                };
-                if let Some(name) = conversation_menu(ui, &response, &title, pin) {
-                    *rename = Some((i, name));
-                }
-                if response.clicked() && !closed {
-                    *select = Some(i);
-                }
-                if closed {
-                    *close = Some(i);
-                }
-            }
-        }
-        // The saved ones follow, with no line between: it fell between a conversation and its forks.
-        self.saved(ui, folder, !has_tabs);
-    }
-
-    /// A folder's saved sessions that are not open: a click resumes one in a new conversation. `say_none`: a line
-    /// when it has none (a project with nothing else under it).
-    fn saved(&mut self, ui: &mut egui::Ui, folder: &PathBuf, say_none: bool) {
+        // The saved list, out of the map while drawn, so the rows can change the rest of the history.
         let tabs = self.ws.tabs.len();
-        // Out of the map while drawn, so the rows can change the rest of the history.
         let (mut list, mut loaded_for) = self.history.lists.remove(folder).unwrap_or_else(|| (Browser::default(), usize::MAX));
         if loaded_for != tabs {
             loaded_for = tabs;
             list.load(folder.clone(), waker(ui.ctx()));
         }
         list.poll();
-        self.saved_rows(ui, folder, say_none, &list);
-        self.history.lists.insert(folder.clone(), (list, loaded_for));
-    }
 
-    fn saved_rows(&mut self, ui: &mut egui::Ui, folder: &PathBuf, say_none: bool, list: &Browser) {
-        let t = style::theme(ui);
-        let ws = &mut self.ws;
-        let h = &mut self.history;
+        let here: Vec<usize> = (0..self.ws.tabs.len()).filter(|&i| self.ws.tabs[i].folder == *folder).collect();
+        let files: Vec<Option<PathBuf>> = here.iter().map(|&i| self.ws.tabs[i].t.session_file().cloned()).collect();
+        let parents: Vec<Option<PathBuf>> = files
+            .iter()
+            .map(|f| {
+                let f = f.as_ref()?;
+                self.history.parents.entry(f.clone()).or_insert_with(|| pier::pi::sessions::parent_of(f)).clone()
+            })
+            .collect();
+        // Listed again (a tab opened or closed): the rows already there stay until the new list comes.
+        let waiting = list.loading && list.sessions.is_empty();
+        let open_now = self.ws.open_files();
+        let saved: Vec<usize> = if waiting {
+            vec![]
+        } else {
+            (0..list.sessions.len())
+                .filter(|&k| {
+                    let listed = &list.sessions[k];
+                    let is_open = listed.canonical.as_ref().is_some_and(|c| open_now.contains(c));
+                    let archived = self.ws.archive.contains(&listed.session.path);
+                    !is_open && (!archived || self.history.show_archived)
+                })
+                .collect()
+        };
+        let mut keys: Vec<(Option<&Path>, Option<&Path>)> = files.iter().zip(&parents).map(|(f, p)| (f.as_deref(), p.as_deref())).collect();
+        keys.extend(saved.iter().map(|&k| (Some(list.sessions[k].session.path.as_path()), list.sessions[k].session.parent.as_deref())));
+
+        let more_id = egui::Id::NULL.with(("saved_more", folder));
+        let all = ui.data(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
+        let mut acts = SavedActs::default();
+        let (mut shown, mut hidden) = (0, 0);
+        for (k, fork) in branch_order(&keys) {
+            if k < here.len() {
+                self.open_row(ui, folder, here[k], fork, (&mut *select, &mut *close, &mut *rename));
+                continue;
+            }
+            // A saved one: the first few, then "N more"; one right under its open conversation always shows.
+            let under_open = fork == Fork::Under && list.sessions[saved[k - here.len()]].session.parent.is_some() && {
+                let p = list.sessions[saved[k - here.len()]].session.parent.as_deref();
+                files.iter().flatten().any(|f| p.is_some_and(|p| same_file(f, p)))
+            };
+            if !under_open {
+                if shown >= FIRST_SAVED && !all {
+                    hidden += 1;
+                    continue;
+                }
+                shown += 1;
+            }
+            self.saved_row(ui, folder, &list.sessions[saved[k - here.len()]].session, fork, &mut acts);
+        }
+
         let note = |ui: &mut egui::Ui, text: &str| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -767,71 +780,9 @@ impl PierApp {
         if let Some(e) = &list.error {
             style::notice(ui, t.red, e, |_| ());
         }
-        // Listed again (a tab opened or closed): the rows already there stay until the new list comes.
-        if list.loading && list.sessions.is_empty() {
+        if waiting {
             note(ui, "Loading…");
-            return;
-        }
-        let more_id = egui::Id::NULL.with(("saved_more", folder));
-        let all = ui.data(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
-        let open_now = ws.open_files();
-        let (mut chosen, mut archive, mut rename) = (None, None, None);
-        let mut shown = 0;
-        let mut hidden = 0;
-        let keys: Vec<(Option<&Path>, Option<&Path>)> =
-            list.sessions.iter().map(|l| (Some(l.session.path.as_path()), l.session.parent.as_deref())).collect();
-        for (k, fork) in branch_order(&keys) {
-            let listed = &list.sessions[k];
-            let s = &listed.session;
-            let archived = ws.archive.contains(&s.path);
-            let is_open = listed.canonical.as_ref().is_some_and(|c| open_now.contains(c));
-            if is_open || (archived && !h.show_archived) {
-                continue;
-            }
-            if shown >= FIRST_SAVED && !all {
-                hidden += 1;
-                continue;
-            }
-            shown += 1;
-            let when = s.modified.elapsed().map(|d| ago(d.as_secs())).unwrap_or_default();
-            // When and how long, then what Pi last said (Pi's file path says nothing to read).
-            let said = if s.last.is_empty() { String::new() } else { format!("\n{}", s.last) };
-            let hover = format!("{when}  ·  {} KB{said}", s.bytes.div_ceil(1024));
-            // A little paler than the open ones above.
-            let color = if archived { t.dim } else { style::mix(t.dim, t.fg, 0.8) };
-            let end = End::Text(short_ago(&when).to_owned(), t.dim);
-            let (response, _) = row(ui, ("saved", &s.path), (&s.title, &s.last), color, false, end, (false, fork));
-            let response = response.tip(hover);
-            if response.clicked() {
-                chosen = Some(s.path.clone());
-            }
-            let renamed = conversation_menu(ui, &response, &s.title, |ui| {
-                if let Some(projects) = h.projects.as_mut() {
-                    pin_item(ui, projects, Pin { file: s.path.clone(), folder: folder.clone(), title: s.title.clone() });
-                }
-                let label = if archived { "Unarchive" } else { "Archive" };
-                let icon = if archived { icons::ARCHIVE_RESTORE } else { icons::ARCHIVE };
-                if menu::Item::new(label).icon(icon).show(ui).tip("Hides it from this list only; Pi's file stays as it is").clicked() {
-                    archive = Some((s.path.clone(), !archived));
-                    ui.close();
-                }
-                menu::separator(ui);
-                if menu::Item::new("Delete…")
-                    .icon(icons::TRASH)
-                    .danger()
-                    .show(ui)
-                    .tip("Asks first, then moves Pi's file to the Recycle Bin")
-                    .clicked()
-                {
-                    h.deleting = Some((s.path.clone(), s.title.clone()));
-                    ui.close();
-                }
-            });
-            if let Some(name) = renamed {
-                rename = Some((s.path.clone(), name));
-            }
-        }
-        if say_none && shown == 0 && hidden == 0 {
+        } else if here.is_empty() && saved.is_empty() {
             note(ui, "No saved conversation.");
         }
         if hidden > 0 || (all && shown > FIRST_SAVED) {
@@ -841,16 +792,18 @@ impl PierApp {
                 ui.data_mut(|d| d.insert_temp(more_id, !all));
             }
         }
-        if let Some((path, on)) = archive {
-            ws.set_archived(&path, on);
+        self.history.lists.insert(folder.clone(), (list, loaded_for));
+
+        if let Some((path, on)) = acts.archive {
+            self.ws.set_archived(&path, on);
         }
         // Resumed in the folder it was saved for: not the active one, and no folder to pick.
-        if let Some(path) = chosen {
+        if let Some(path) = acts.chosen {
             self.ws.open(folder, Launch::Resume(&path), waker(ui.ctx()));
             self.new_page = None;
         }
         // Only Pi writes its session files: a saved conversation is opened to be renamed, the name sent once Pi runs.
-        if let Some((path, name)) = rename {
+        if let Some((path, name)) = acts.rename {
             let before = self.ws.tabs.len();
             self.ws.open(folder, Launch::Resume(&path), waker(ui.ctx()));
             if self.ws.tabs.len() > before {
@@ -859,6 +812,101 @@ impl PierApp {
             }
         }
     }
+
+    /// An open conversation's row: its state at the end, a click goes to it, × closes it.
+    fn open_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        folder: &Path,
+        i: usize,
+        fork: Fork,
+        (select, close, rename): (&mut Option<usize>, &mut Option<usize>, &mut Option<(usize, String)>),
+    ) {
+        let t = style::theme(ui);
+        let tab = &self.ws.tabs[i];
+        let title = tab.title();
+        let state = tab.t.state();
+        let (label, _) = super::status_bar::state_style(state, ui.visuals());
+        let end = match state {
+            State::Running => End::Working,
+            State::Blocked => End::Dot(t.yellow),
+            State::Failed | State::Crashed => End::Text("failed".into(), t.red),
+            State::Stopped => End::Text("stopped".into(), t.dim),
+            _ => End::None,
+        };
+        let selected = i == self.ws.active && self.new_page.is_none();
+        let detail = open_detail(tab);
+        let (response, closed) = row(ui, ("tab", tab.id), (&title, &detail), t.fg, selected, end, (true, fork));
+        let response = response.tip(label);
+        let file = tab.t.session_file().cloned();
+        let projects = self.history.projects.as_mut();
+        let pin = |ui: &mut egui::Ui| {
+            if let (Some(file), Some(projects)) = (file, projects) {
+                pin_item(ui, projects, Pin { file, folder: folder.to_path_buf(), title: title.clone() });
+            }
+        };
+        if let Some(name) = conversation_menu(ui, &response, &title, pin) {
+            *rename = Some((i, name));
+        }
+        if response.clicked() && !closed {
+            *select = Some(i);
+        }
+        if closed {
+            *close = Some(i);
+        }
+    }
+
+    /// A saved conversation's row: a click resumes it in a new conversation; its menu pins, archives, deletes.
+    fn saved_row(&mut self, ui: &mut egui::Ui, folder: &Path, s: &pier::pi::sessions::SavedSession, fork: Fork, acts: &mut SavedActs) {
+        let t = style::theme(ui);
+        let h = &mut self.history;
+        let archived = self.ws.archive.contains(&s.path);
+        let when = s.modified.elapsed().map(|d| ago(d.as_secs())).unwrap_or_default();
+        // When and how long, then what Pi last said (Pi's file path says nothing to read).
+        let said = if s.last.is_empty() { String::new() } else { format!("\n{}", s.last) };
+        let hover = format!("{when}  ·  {} KB{said}", s.bytes.div_ceil(1024));
+        // A little paler than the open ones.
+        let color = if archived { t.dim } else { style::mix(t.dim, t.fg, 0.8) };
+        let end = End::Text(short_ago(&when).to_owned(), t.dim);
+        let (response, _) = row(ui, ("saved", &s.path), (&s.title, &s.last), color, false, end, (false, fork));
+        let response = response.tip(hover);
+        if response.clicked() {
+            acts.chosen = Some(s.path.clone());
+        }
+        let renamed = conversation_menu(ui, &response, &s.title, |ui| {
+            if let Some(projects) = h.projects.as_mut() {
+                pin_item(ui, projects, Pin { file: s.path.clone(), folder: folder.to_path_buf(), title: s.title.clone() });
+            }
+            let label = if archived { "Unarchive" } else { "Archive" };
+            let icon = if archived { icons::ARCHIVE_RESTORE } else { icons::ARCHIVE };
+            if menu::Item::new(label).icon(icon).show(ui).tip("Hides it from this list only; Pi's file stays as it is").clicked() {
+                acts.archive = Some((s.path.clone(), !archived));
+                ui.close();
+            }
+            menu::separator(ui);
+            if menu::Item::new("Delete…")
+                .icon(icons::TRASH)
+                .danger()
+                .show(ui)
+                .tip("Asks first, then moves Pi's file to the Recycle Bin")
+                .clicked()
+            {
+                h.deleting = Some((s.path.clone(), s.title.clone()));
+                ui.close();
+            }
+        });
+        if let Some(name) = renamed {
+            acts.rename = Some((s.path.clone(), name));
+        }
+    }
+}
+
+/// What the saved rows asked for, done once they are drawn.
+#[derive(Default)]
+struct SavedActs {
+    chosen: Option<PathBuf>,
+    archive: Option<(PathBuf, bool)>,
+    rename: Option<(PathBuf, String)>,
 }
 
 /// Pin or Unpin in a conversation's menu.

@@ -474,10 +474,13 @@ fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Opti
             egui::TextEdit::multiline(&mut draft.text)
                 .id_salt(("instructions editor", &file.path))
                 .interactive(!draft.unreadable)
-                .font(font)
+                .font(font.clone())
                 .desired_rows(10)
                 .desired_width(f32::INFINITY)
-                .hint_text(hint)
+                // Room around the text, as much above as on the side: tight at the top, it read as too high.
+                .margin(egui::Margin::symmetric(12, 10))
+                // In the editor's own font: a hint in another sits off the cursor's line.
+                .hint_text(RichText::new(hint).font(font).color(t.dim))
                 .background_color(t.wash(0.04)),
         );
         ui.add_space(8.0);

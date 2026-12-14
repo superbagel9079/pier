@@ -161,30 +161,37 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
                 ui.label(RichText::new(format!("→ {up}")).small().weak());
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            let enabled = running.is_none();
-            if repo.upstream.is_some() && ui.add_enabled(enabled, egui::Button::new("Pull")).on_hover_text("git pull --ff-only").clicked() {
-                act(ui.ctx(), folder, "Pull", vec!["pull".into(), "--ff-only".into()]);
-            }
-            let push = if repo.upstream.is_some() { "Push" } else { "Publish" };
-            let push_args: Vec<String> = if repo.upstream.is_some() {
-                vec!["push".into()]
-            } else {
-                vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()]
-            };
-            let can_push = repo.branch.is_some() && (repo.upstream.is_none() || repo.ahead > 0);
-            if pushable(&repo)
-                && ui
-                    .add_enabled(enabled && can_push, egui::Button::new(push))
-                    .on_hover_text(format!("git {}", push_args.join(" ")))
-                    .clicked()
-            {
-                act(ui.ctx(), folder, push, push_args);
-            }
-            if repo.has_origin && ui.add_enabled(enabled, egui::Button::new("Fetch")).on_hover_text("git fetch --all --prune").clicked() {
-                act(ui.ctx(), folder, "Fetch", vec!["fetch".into(), "--all".into(), "--prune".into()]);
-            }
-        });
+        // No row at all when there is no button (a fresh repository without a remote): no empty line.
+        let any_button = repo.upstream.is_some() || pushable(&repo) || repo.has_origin;
+        if any_button {
+            ui.horizontal_wrapped(|ui| {
+                let enabled = running.is_none();
+                if repo.upstream.is_some()
+                    && ui.add_enabled(enabled, egui::Button::new("Pull")).on_hover_text("git pull --ff-only").clicked()
+                {
+                    act(ui.ctx(), folder, "Pull", vec!["pull".into(), "--ff-only".into()]);
+                }
+                let push = if repo.upstream.is_some() { "Push" } else { "Publish" };
+                let push_args: Vec<String> = if repo.upstream.is_some() {
+                    vec!["push".into()]
+                } else {
+                    vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()]
+                };
+                let can_push = repo.branch.is_some() && (repo.upstream.is_none() || repo.ahead > 0);
+                if pushable(&repo)
+                    && ui
+                        .add_enabled(enabled && can_push, egui::Button::new(push))
+                        .on_hover_text(format!("git {}", push_args.join(" ")))
+                        .clicked()
+                {
+                    act(ui.ctx(), folder, push, push_args);
+                }
+                if repo.has_origin && ui.add_enabled(enabled, egui::Button::new("Fetch")).on_hover_text("git fetch --all --prune").clicked()
+                {
+                    act(ui.ctx(), folder, "Fetch", vec!["fetch".into(), "--all".into(), "--prune".into()]);
+                }
+            });
+        }
         if let Some(why) = not_pushable(&repo) {
             ui.label(RichText::new(why).small().weak());
         }
@@ -354,10 +361,11 @@ fn tree(ui: &mut egui::Ui, repo: &Repo) {
     const ROW: f32 = 26.0;
     const LANE: f32 = 12.0;
     let lanes = repo.graph.iter().map(|g| g.width).max().unwrap_or(1).min(8);
-    let left = LANE * lanes as f32 + 8.0;
+    let left = LANE * lanes as f32 + 10.0;
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW * repo.commits.len() as f32), egui::Sense::hover());
-    let x = |lane: usize| rect.left() + 6.0 + LANE * lane.min(7) as f32;
+    // The head's ring (6.5 and its stroke) whole inside the card: the first lane 8 in.
+    let x = |lane: usize| rect.left() + 8.0 + LANE * lane.min(7) as f32;
     let y = |row: usize| rect.top() + ROW * row as f32 + ROW / 2.0;
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     // The lines first, under the dots.

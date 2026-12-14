@@ -138,6 +138,12 @@ fn shorten(text: &str) -> String {
 
 /// The session's name (its last `session_info` entry) if it has one, else its first user message; and the start of
 /// Pi's last answer. Only lines that can hold these are parsed (the last answer once, at the end): files can be large.
+/// A saved session's title, when it was last written and its size: what is shown while it opens.
+pub fn about(path: &Path) -> Option<(String, std::time::SystemTime, u64)> {
+    let meta = path.metadata().ok()?;
+    Some((title_of(path).0, meta.modified().ok()?, meta.len()))
+}
+
 fn title_of(path: &Path) -> (String, String) {
     let fallback = || path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let Ok(file) = std::fs::File::open(path) else { return (fallback(), String::new()) };

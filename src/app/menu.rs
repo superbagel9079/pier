@@ -57,8 +57,16 @@ pub fn show<R>(ui: &mut egui::Ui, button: egui::Button<'_>, content: impl FnOnce
 pub fn under<R>(ui: &egui::Ui, response: egui::Response, content: impl FnOnce(&mut egui::Ui) -> R) -> (egui::Response, Option<R>) {
     let least = response.rect.width() - 2.0 * f32::from(MARGIN);
     let mut opened = 0.0;
-    let inner =
-        egui::Popup::menu(&response).gap(GAP).frame(frame(ui)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    // A button in the right half opens its menu from its right edge: from its left, the menu would run past the
+    // window, be pushed back a frame later (a jump), and lose its right border meanwhile.
+    let screen = response.ctx.content_rect();
+    let align = if response.rect.center().x > screen.center().x { egui::RectAlign::BOTTOM_END } else { egui::RectAlign::BOTTOM_START };
+    let inner = egui::Popup::menu(&response)
+        .align(align)
+        .gap(GAP)
+        .frame(frame(ui))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
             // As wide as its widest row was on the last pass (the first is measured, not shown), never under the
             // button's width: left alone, the rows would take egui's default width for a floating area, 600 points.
             let key = width_key(ui);
