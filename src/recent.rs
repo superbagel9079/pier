@@ -28,13 +28,26 @@ pub fn is_no_folder(folder: &Path) -> bool {
 /// Folders that no longer exist are left out.
 pub fn load(file: &Path) -> Vec<PathBuf> {
     let list: Vec<PathBuf> = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    list.into_iter().filter(|p| p.is_dir()).collect()
+    // One entry per folder, however it was written (a `/` path from Git Bash beside the `\` one).
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in list.into_iter().filter(|p| p.is_dir()) {
+        if !out.iter().any(|o| same(o, &p)) {
+            out.push(native(&p));
+        }
+    }
+    out
 }
 
 /// Windows paths ignore case and a trailing separator.
 pub fn same(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase();
+    // `C:/x\y` and `C:\x\y` are one folder on Windows: a Git Bash path must not make a second project.
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
     if cfg!(windows) { norm(a) == norm(b) } else { a == b }
+}
+
+/// A folder as Windows writes it, `\` between its parts (Git Bash and Pi may write `/`); as it is elsewhere.
+pub fn native(folder: &Path) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(folder.to_string_lossy().replace('/', "\\")) } else { folder.to_path_buf() }
 }
 
 /// Puts `folder` first, without duplicates, keeps at most `MAX`, and saves. Returns the new list.

@@ -128,7 +128,14 @@ pub fn path() -> PathBuf {
 impl Projects {
     /// A missing or broken file starts with no order: projects then come as they are first seen.
     pub fn load(file: PathBuf) -> Self {
-        let stored: Stored = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut stored: Stored = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // One place per folder, however it was written.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        stored.order.retain(|f| {
+            let new = !seen.iter().any(|s| same(s, f));
+            seen.push(f.clone());
+            new
+        });
         publish(&stored.looks);
         Self { file, stored }
     }

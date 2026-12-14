@@ -254,6 +254,10 @@ pub fn forge(web: &str) -> Option<&'static str> {
 
 /// A path as Git Bash writes it, as Windows knows it: `/c/x` is `C:/x`, `/tmp` the user's temp folder, `~` home.
 fn native(p: &str) -> PathBuf {
+    crate::recent::native(&bash_path(p))
+}
+
+fn bash_path(p: &str) -> PathBuf {
     let b = p.as_bytes();
     if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
         return PathBuf::from(format!("{}:/{}", (b[1] as char).to_ascii_uppercase(), p.get(3..).unwrap_or("")));
@@ -395,7 +399,8 @@ mod tests {
             Some(PathBuf::from("C:/work/test/app"))
         );
         assert_eq!(cloned_into("git clone https://x.org/a/b C:/elsewhere/b2", here), Some(PathBuf::from("C:/elsewhere/b2")));
-        assert_eq!(cloned_into("cd /c/Users/me && git clone https://x.org/a/b", here), Some(PathBuf::from("C:/Users/me/b")));
+        let bash = cloned_into("cd /c/Users/me && git clone https://x.org/a/b", here).unwrap();
+        assert!(crate::recent::same(&bash, Path::new(r"C:\Users\me\b")), "{bash:?}");
         assert!(
             cloned_into("cd /tmp && git clone https://github.com/acme/conclave", here)
                 .is_some_and(|p| p.is_absolute() && p.ends_with("conclave"))

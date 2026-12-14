@@ -90,6 +90,7 @@ impl Workspace {
     pub fn open(&mut self, folder: &Path, launch: Launch, wake: impl Fn() + Send + Clone + 'static) {
         let workers = &mut self.workers;
         let worker_wake = wake.clone();
+        let folder = &recent::native(folder);
         let tab = Tab::new(&self.pi_args, folder, launch, wake, |f| worker_for(workers, f, worker_wake));
         self.push(tab);
     }
@@ -114,7 +115,9 @@ impl Workspace {
     /// Closing stops the tab's Pi. Pi keeps the conversation in its own session dir (unless `--no-session`).
     // shortcut: no confirmation when closing a running tab, add one if runs get lost by mistake.
     pub fn close(&mut self, i: usize) {
+        let was_active = i == self.active;
         let tab = self.tabs.remove(i);
+        let tab_folder = tab.folder.clone();
         let file = tab.t.session_file.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
         if let Some(f) = &file {
             lock(&self.closing).push(f.clone());
@@ -130,8 +133,14 @@ impl Workspace {
                 }
             }
         });
-        if i < self.active || self.active >= self.tabs.len() {
-            self.active = self.active.saturating_sub(1);
+        if was_active {
+            // The one shown closed: the nearest conversation of the same project (on its right, else its left), so
+            // the sidebar and the right column stay where they were; else its neighbour in the strip.
+            let same = |j: &usize| self.tabs[*j].folder == tab_folder;
+            self.active =
+                (i..self.tabs.len()).find(same).or_else(|| (0..i).rev().find(same)).unwrap_or(i.min(self.tabs.len().saturating_sub(1)));
+        } else if i < self.active {
+            self.active -= 1;
         }
     }
 
