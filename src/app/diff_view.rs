@@ -25,7 +25,8 @@ pub fn show(ui: &mut egui::Ui, id: impl egui::AsIdSalt, diff: &str, max_height: 
                     LineKind::Note => text.color(v.weak_text_color()).italics(),
                     LineKind::Context => text.color(v.text_color()),
                 };
-                ui.label(text);
+                // One line a row, never wrapped: the rows are counted at one height, and the area scrolls sideways.
+                ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
             }
         },
     );

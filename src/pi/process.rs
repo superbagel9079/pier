@@ -92,15 +92,27 @@ pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Pier's agents: Pi's `subagent` tool as Pier ships it (supervised, a git worktree per agent run in parallel).
+pub(crate) const AGENTS_EXTENSION: &str = include_str!("../../extension/pier-agents.ts");
+
 /// Writes Pier's approval extension where Pi can load it, named by content hash so two Pier builds never clash.
 // shortcut: old versions' files are never pruned, prune them if the folder ever matters.
 fn approvals_extension() -> std::io::Result<PathBuf> {
+    extension_file("pier-approvals", APPROVALS_EXTENSION)
+}
+
+/// Writes Pier's agents extension, as `approvals_extension` does.
+fn agents_extension() -> std::io::Result<PathBuf> {
+    extension_file("pier-agents", AGENTS_EXTENSION)
+}
+
+fn extension_file(name: &str, source: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("pier-approvals-{:016x}.ts", fingerprint(APPROVALS_EXTENSION.as_bytes())));
+    let path = dir.join(format!("{name}-{:016x}.ts", fingerprint(source.as_bytes())));
     // Written atomically: another tab's Pi may be loading the file right now.
-    if std::fs::read(&path).ok().as_deref() != Some(APPROVALS_EXTENSION.as_bytes()) {
-        crate::files::write_atomic(&path, APPROVALS_EXTENSION.as_bytes())?;
+    if std::fs::read(&path).ok().as_deref() != Some(source.as_bytes()) {
+        crate::files::write_atomic(&path, source.as_bytes())?;
     }
     Ok(path)
 }
@@ -135,7 +147,10 @@ impl Process {
         wake: impl Fn() + Send + Clone + 'static,
     ) -> std::io::Result<Self> {
         let mut cmd = pi_command();
-        cmd.args(["--mode", "rpc", "-e"]).arg(approvals_extension()?).args(extra_args);
+        let approvals = approvals_extension()?;
+        cmd.args(["--mode", "rpc", "-e"]).arg(&approvals).arg("-e").arg(agents_extension()?).args(extra_args);
+        // Each agent Pier's agents extension starts loads it too: no agent without supervision.
+        cmd.env("PIER_APPROVALS_EXTENSION", &approvals);
         let timeout = crate::settings::APPROVAL_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
         cmd.env("PIER_APPROVAL_TIMEOUT_MS", timeout.to_string()); // read by the approval extension
         cmd.envs(git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
@@ -389,6 +404,9 @@ mod tests {
         let p = approvals_extension().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), APPROVALS_EXTENSION);
         assert!(p.file_name().unwrap().to_string_lossy().starts_with("pier-approvals-"));
+        let a = agents_extension().unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), AGENTS_EXTENSION);
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("pier-agents-"));
     }
 
     #[test]

@@ -523,6 +523,8 @@ export default function (pi: any) {
 
 	// Each session (a new one, a fork) starts supervised: a mode never outlives the session it was set in.
 	let mode = "supervised";
+	// Read by Pier's agents (pier-agents.ts, in this same Pi): each agent works in the conversation's mode.
+	Object.defineProperty(globalThis, Symbol.for("pier.mode"), { get: () => mode, configurable: true });
 
 	pi.on("session_start", async (_event: any, ctx: any) => {
 		mode = "supervised";

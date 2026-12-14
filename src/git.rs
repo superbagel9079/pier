@@ -75,6 +75,60 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// What an agent changed in its worktree since it started: each file (git's status letter and its path), and the
+/// diff. Its new files count: they are added to the worktree's index first (the agent's copy, not the user's).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentChanges {
+    pub files: Vec<(String, String)>,
+    pub diff: String,
+}
+
+pub fn agent_changes(w: &crate::session::agents::Worktree) -> Result<AgentChanges, String> {
+    git(&w.path, &["add", "-A"])?;
+    let names = git(&w.path, &["diff", "--cached", "--name-status", &w.base])?;
+    let files = names
+        .lines()
+        .filter_map(|l| {
+            let (status, path) = l.split_once('\t')?;
+            // A rename: "R100\told\tnew", shown as the new name.
+            Some((status.chars().next().unwrap_or('M').to_string(), path.rsplit('\t').next().unwrap_or(path).to_owned()))
+        })
+        .collect();
+    let diff = git(&w.path, &["diff", "--cached", &w.base])?;
+    Ok(AgentChanges { files, diff })
+}
+
+/// Brings an agent's work into the user's branch: its changes committed in its worktree (`message`), then merged
+/// into the repository's current branch, and the worktree and its branch removed. On a conflict the merge is undone
+/// and git's reason returned: the worktree stays, to merge by hand.
+pub fn merge_agent(w: &crate::session::agents::Worktree, message: &str) -> Result<String, String> {
+    git(&w.path, &["add", "-A"])?;
+    if git(&w.path, &["diff", "--cached", "--quiet"]).is_err() {
+        git(&w.path, &["commit", "--quiet", "-m", message])?;
+    }
+    let ahead = git(&w.repo, &["rev-list", "--count", &format!("{}..{}", w.base, w.branch)])?;
+    if ahead.trim() == "0" {
+        return Err("Nothing to merge: the agent changed nothing".into());
+    }
+    let into = git(&w.repo, &["branch", "--show-current"]).map(|b| b.trim().to_owned()).unwrap_or_default();
+    if let Err(e) = git(&w.repo, &["merge", "--no-ff", "--no-edit", &w.branch]) {
+        let _ = git(&w.repo, &["merge", "--abort"]);
+        return Err(e);
+    }
+    let _ = git(&w.repo, &["worktree", "remove", "--force", &w.path.to_string_lossy()]);
+    let _ = git(&w.repo, &["branch", "-d", &w.branch]);
+    Ok(if into.is_empty() { "Merged".into() } else { format!("Merged into {into}") })
+}
+
+/// Throws an agent's work away: its worktree and its branch.
+pub fn discard_agent(w: &crate::session::agents::Worktree) -> Result<(), String> {
+    if w.path.exists() {
+        git(&w.repo, &["worktree", "remove", "--force", &w.path.to_string_lossy()])?;
+    }
+    let _ = git(&w.repo, &["worktree", "prune"]);
+    git(&w.repo, &["branch", "-D", &w.branch]).map(|_| ())
+}
+
 /// What git said went wrong, in a line: its first `fatal:` or `error:` (the cause; the last one is often only
 /// "failed to push some refs"), else its last line.
 fn reason(said: &str) -> String {
@@ -439,5 +493,43 @@ error: failed to push some refs"
         assert_eq!(forge("https://codeberg.org/o/r"), Some("Forgejo"));
         assert_eq!(forge("https://github.com/o/r"), Some("GitHub"));
         assert!(valid_branch("feat/cafe") && !valid_branch("a b") && !valid_branch("-x") && !valid_branch("a..b"));
+    }
+
+    #[test]
+    fn an_agents_worktree_is_merged_or_discarded() {
+        use crate::session::agents::Worktree;
+        let root = std::env::temp_dir().join(format!("pier-agent-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"]] {
+            git(&repo, args).unwrap();
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "first"]).unwrap();
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        let make = |name: &str| {
+            let w = Worktree { path: root.join(name), branch: format!("pier/{name}"), base: base.clone(), repo: repo.clone() };
+            git(&repo, &["worktree", "add", "-q", "-b", &w.branch, &w.path.to_string_lossy(), &base]).unwrap();
+            w
+        };
+
+        let w = make("worker-1");
+        std::fs::write(w.path.join("a.txt"), "two\n").unwrap();
+        std::fs::write(w.path.join("b.txt"), "new\n").unwrap();
+        let changes = agent_changes(&w).unwrap();
+        assert_eq!(changes.files, vec![("M".into(), "a.txt".into()), ("A".into(), "b.txt".into())]);
+        assert!(changes.diff.contains("+two"));
+        assert_eq!(merge_agent(&w, "worker: change a").unwrap(), "Merged into main");
+        assert_eq!(std::fs::read_to_string(repo.join("b.txt")).unwrap().trim(), "new");
+        assert!(!w.path.exists());
+
+        let idle = make("scout-2");
+        assert!(merge_agent(&idle, "nothing").unwrap_err().starts_with("Nothing to merge"));
+        discard_agent(&idle).unwrap();
+        assert!(!idle.path.exists());
+        assert!(git(&repo, &["rev-parse", "--verify", "pier/scout-2"]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

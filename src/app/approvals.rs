@@ -173,12 +173,22 @@ fn keyed(ui: &egui::Ui, text: &str, key: &str, color: egui::Color32) -> egui::te
     job
 }
 
-/// What Pi asks, in words: "Pi wants to run a command" rather than the tool's "Allow bash?".
+/// What Pi asks, in words: "Pi wants to run a command" rather than the tool's "Allow bash?"; "The worker agent wants
+/// to run a command" when one of the agents Pi called asks.
 pub(super) fn heading(a: &Approval) -> String {
+    let said = pi_heading(a);
+    match (&a.agent, said.strip_prefix("Pi ")) {
+        (Some(agent), Some(rest)) => format!("The {agent} agent {rest}"),
+        _ => said,
+    }
+}
+
+fn pi_heading(a: &Approval) -> String {
     match a.tool.as_deref() {
         Some("bash" | "powershell") => "Pi wants to run a command".into(),
         Some("write") => "Pi wants to write a file".into(),
         Some("edit") => "Pi wants to edit a file".into(),
+        Some("subagent") => "Pi wants to call agents".into(),
         Some(tool) if tool.starts_with("mcp__pier_browser__") || tool.starts_with("mcp__pier-browser__") => {
             let action = tool.rsplit("__").next().unwrap_or(tool).trim_start_matches("browser_");
             let what = match action {

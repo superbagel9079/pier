@@ -1,5 +1,6 @@
-//! The agents Pi calls: each one a separate `pi` run (the `subagent` extension, from Pi's examples), reported in the
-//! tool's details as it goes (`tool_execution_update`) and when it ends. Only what Pier shows of them.
+//! The agents Pi calls: each one a separate `pi` run (Pier's `subagent` tool, extension/pier-agents.ts, or Pi's own
+//! example), reported in the tool's details as it goes (`tool_execution_update`) and when it ends. Only what Pier shows
+//! of them.
 
 use serde_json::Value;
 
@@ -35,6 +36,18 @@ pub struct Agent {
     pub said: String,
     /// Why it failed, when it did.
     pub error: Option<String>,
+    /// The git worktree it worked in, when it had one of its own (run in parallel, and able to write).
+    pub worktree: Option<Worktree>,
+}
+
+/// A worktree Pier's agents extension made for one agent: its folder, branch, the commit it started from, and the
+/// repository (the main folder) its work goes back into.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Worktree {
+    pub path: std::path::PathBuf,
+    pub branch: String,
+    pub base: String,
+    pub repo: std::path::PathBuf,
 }
 
 /// How the agents of one call were run.
@@ -102,7 +115,13 @@ fn agent(r: &Value) -> Agent {
         doing: doing(messages),
         said: said(messages),
         error,
+        worktree: r.get("worktree").and_then(worktree),
     }
+}
+
+fn worktree(w: &Value) -> Option<Worktree> {
+    let text = |k: &str| w.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    Some(Worktree { path: text("path")?.into(), branch: text("branch")?, base: text("base")?, repo: text("repo")?.into() })
 }
 
 /// Its last tool call, as a step line says it (`read src/config.rs`).
@@ -158,6 +177,7 @@ mod tests {
                 },
                 {
                     "agent": "worker", "task": "fix it", "status": "running", "exitCode": null,
+                    "worktree": { "path": "C:/wt/worker-1", "branch": "pier/worker-1", "base": "abc", "repo": "C:/repo" },
                     "usage": { "cost": 0.02 },
                     "messages": [{ "role": "assistant", "content": [{ "type": "toolCall", "name": "bash", "arguments": { "command": "cargo check" } }] }]
                 }
@@ -167,6 +187,8 @@ mod tests {
         assert_eq!(call.mode, Mode::Parallel);
         assert_eq!(call.running(), 1);
         assert!((call.cost() - 0.032).abs() < 1e-9);
+        assert_eq!(call.agents[1].worktree.as_ref().map(|w| w.branch.as_str()), Some("pier/worker-1"));
+        assert_eq!(call.agents[0].worktree, None);
         let [scout, worker] = &call.agents[..] else { panic!("two agents") };
         assert_eq!((scout.name.as_str(), scout.status, scout.turns), ("scout", Status::Done, 3));
         assert_eq!(scout.doing, "read src/config.rs");

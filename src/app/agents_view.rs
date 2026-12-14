@@ -1,11 +1,17 @@
 //! The agents Pi calls (the `subagent` tool): a card where Pi calls them in the conversation, and a section of their
-//! own in Details, each agent with what it does now, its model and what it cost.
+//! own in Details, each agent with what it does now, its model and what it cost. An agent that worked in a git
+//! worktree of its own shows what it changed there, to merge into the user's branch or discard.
 
 use super::{icons, style};
 use eframe::egui::{self, RichText};
-use pier::session::agents::{Agent, Call, Mode, Status};
+use pier::git::AgentChanges;
+use pier::session::agents::{Agent, Call, Mode, Status, Worktree};
 use pier::session::transcript::Entry;
 use pier::workspace::Tab;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Height of one agent's row.
 const ROW: f32 = 26.0;
@@ -162,8 +168,189 @@ fn detail(ui: &mut egui::Ui, agent: &Agent) {
         if !facts.is_empty() {
             ui.label(RichText::new(facts.join(" · ")).small().color(t.dim));
         }
+        if let Some(w) = &agent.worktree {
+            ui.add_space(4.0);
+            worktree(ui, agent, w);
+        }
         ui.add_space(4.0);
     });
+}
+
+/// An agent's worktree, as Pier knows it: what it changed (read on a thread), and what the user did with it.
+#[derive(Default)]
+struct Work {
+    changes: Option<Result<AgentChanges, String>>,
+    reading: bool,
+    read_at: Option<Instant>,
+    /// Merging or discarding now.
+    busy: bool,
+    /// What merging or discarding gave: "Merged into main", "Discarded", or git's reason.
+    outcome: Option<Result<String, String>>,
+}
+
+static WORK: Mutex<Option<HashMap<PathBuf, Work>>> = Mutex::new(None);
+
+fn with_work<R>(path: &std::path::Path, f: impl FnOnce(&mut Work) -> R) -> R {
+    let mut all = WORK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(all.get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_default())
+}
+
+/// Reads what the agent changed, again every few seconds while shown (the user may edit there too).
+fn read_changes(ctx: &egui::Context, w: &Worktree) {
+    let due = with_work(&w.path, |s| {
+        let stale = s.read_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+        let due = !s.reading && !s.busy && s.outcome.is_none() && stale;
+        s.reading |= due;
+        due
+    });
+    if !due {
+        return;
+    }
+    let (ctx, w) = (ctx.clone(), w.clone());
+    std::thread::spawn(move || {
+        let changes = pier::git::agent_changes(&w);
+        with_work(&w.path, |s| {
+            s.changes = Some(changes);
+            s.reading = false;
+            s.read_at = Some(Instant::now());
+        });
+        ctx.request_repaint();
+    });
+}
+
+/// Merges or discards on a thread; `merge`: with this commit message.
+fn act(ctx: &egui::Context, w: &Worktree, merge: Option<String>) {
+    with_work(&w.path, |s| s.busy = true);
+    let (ctx, w) = (ctx.clone(), w.clone());
+    std::thread::spawn(move || {
+        let outcome = match merge {
+            Some(message) => pier::git::merge_agent(&w, &message),
+            None => pier::git::discard_agent(&w).map(|()| "Discarded".to_owned()),
+        };
+        with_work(&w.path, |s| {
+            s.busy = false;
+            // A failed merge leaves the worktree as it was: its changes are read again.
+            if outcome.is_err() {
+                s.read_at = None;
+            }
+            s.outcome = Some(outcome);
+        });
+        ctx.request_repaint();
+    });
+}
+
+/// The commit an agent's changes are merged as: its name and the first line of what it was asked.
+fn commit_message(agent: &Agent) -> String {
+    let first = agent.task.lines().find(|l| !l.trim().is_empty()).unwrap_or("its task").trim();
+    let first: String =
+        if first.chars().count() > 72 { format!("{}…", first.chars().take(71).collect::<String>()) } else { first.to_owned() };
+    format!("{}: {first}", agent.name)
+}
+
+/// Its branch, the files it changed, and Changes, Merge, Discard once it is done.
+fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
+    let t = style::theme(ui);
+    let small = |text: &str, color| RichText::new(text).small().color(color);
+    let (outcome, busy) = with_work(&w.path, |s| (s.outcome.clone(), s.busy));
+    let branch_line = |ui: &mut egui::Ui, note: &str| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add(style::image(icons::GIT_BRANCH, 12.0).tint(t.dim));
+            ui.label(small(&w.branch, t.fg));
+            if !note.is_empty() {
+                ui.label(small(note, t.dim));
+            }
+        });
+    };
+    if let Some(Ok(done)) = &outcome {
+        branch_line(ui, "");
+        ui.label(small(done, if done == "Discarded" { t.dim } else { t.green }));
+        return;
+    }
+    if matches!(agent.status, Status::Running | Status::Waiting) {
+        branch_line(ui, "· its own copy of the repository");
+        return;
+    }
+    if !w.path.exists() {
+        branch_line(ui, "· no longer on disk (merged or discarded)");
+        return;
+    }
+    read_changes(ui.ctx(), w);
+    let changes = with_work(&w.path, |s| s.changes.clone());
+    let files = match &changes {
+        Some(Ok(c)) => c.files.len(),
+        _ => 0,
+    };
+    let note = match &changes {
+        None => "· reading its changes…".to_owned(),
+        Some(Err(e)) => format!("· {e}"),
+        Some(Ok(_)) if files == 0 => "· no change".to_owned(),
+        Some(Ok(_)) => format!("· {files} file{} changed", if files == 1 { "" } else { "s" }),
+    };
+    branch_line(ui, &note);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    if let Some(Ok(c)) = &changes {
+        for (status, path) in c.files.iter().take(8) {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                let color = match status.as_str() {
+                    "A" => t.green,
+                    "D" => t.red,
+                    _ => t.yellow,
+                };
+                ui.label(RichText::new(status).small().monospace().color(color));
+                ui.label(small(path, t.fg));
+            });
+        }
+        if c.files.len() > 8 {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.label(small(&format!("and {} more", c.files.len() - 8), t.dim));
+            });
+        }
+    }
+    let shown = egui::Id::NULL.with(("agent diff", &w.path));
+    let armed = egui::Id::NULL.with(("agent discard", &w.path));
+    let show_diff = ui.data(|d| d.get_temp::<bool>(shown)).unwrap_or(false);
+    let discard_armed = ui.data(|d| d.get_temp::<bool>(armed)).unwrap_or(false);
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!busy, |ui| {
+            if files > 0 {
+                if ui
+                    .add(style::primary(ui, "Merge"))
+                    .on_hover_text(format!("Commits its changes as \"{}\" and merges {} into your branch", commit_message(agent), w.branch))
+                    .clicked()
+                {
+                    act(ui.ctx(), w, Some(commit_message(agent)));
+                }
+                if ui.selectable_label(show_diff, "Changes").clicked() {
+                    ui.data_mut(|d| d.insert_temp(shown, !show_diff));
+                }
+            }
+            let label = if discard_armed { "Discard? Click again" } else { "Discard" };
+            let discard =
+                ui.add(egui::Button::new(RichText::new(label).color(if discard_armed { t.red } else { t.dim })).frame_when_inactive(false));
+            if discard.clicked() {
+                if discard_armed {
+                    act(ui.ctx(), w, None);
+                }
+                ui.data_mut(|d| d.insert_temp(armed, !discard_armed));
+            } else if discard_armed && ui.input(|i| i.pointer.any_click()) {
+                ui.data_mut(|d| d.insert_temp(armed, false));
+            }
+            if busy {
+                style::spinning(ui, 12.0, t.dim);
+            }
+        });
+    });
+    if let Some(Err(e)) = &outcome {
+        ui.label(small(e, t.red));
+    }
+    if show_diff && let Some(Ok(c)) = &changes {
+        ui.add_space(4.0);
+        super::diff_view::show(ui, ("agent diff view", &w.path), &c.diff, 360.0);
+    }
 }
 
 /// Details' section: the agents of this conversation, the latest call first, each with its model and cost.
@@ -204,6 +391,9 @@ pub fn section(tab: &Tab, ui: &mut egui::Ui) {
                     ui.label(egui::WidgetText::Galley(g));
                 });
             }
+            if let Some(w) = &agent.worktree {
+                ui.indent(("agent worktree", &w.path), |ui| worktree(ui, agent, w));
+            }
         }
         let earlier: Vec<&Agent> = calls[1..].iter().flat_map(|c| c.agents.iter()).collect();
         if !earlier.is_empty() {
@@ -232,6 +422,7 @@ mod tests {
             doing: String::new(),
             said: String::new(),
             error: None,
+            worktree: None,
         };
         let call = Call { mode: Mode::Parallel, agents: vec![agent("scout", Status::Done), agent("worker", Status::Running)] };
         assert_eq!(title(Some(&call), None), "Pi called 2 agents");
@@ -239,5 +430,7 @@ mod tests {
         assert_eq!(title(None, None), "Pi is calling agents…");
         assert_eq!((money(0.0), money(0.004), money(0.123)), (String::new(), "<$0.01".into(), "$0.12".into()));
         assert_eq!(short_model("anthropic/claude-haiku-4-5"), "claude-haiku-4-5");
+        let asked = Agent { task: "Fix the parser\nthen the tests".into(), ..agent("worker", Status::Done) };
+        assert_eq!(commit_message(&asked), "worker: Fix the parser");
     }
 }

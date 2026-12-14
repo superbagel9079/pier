@@ -1412,19 +1412,35 @@ pub fn paint_icon(ui: &egui::Ui, icon: icons::Icon, rect: egui::Rect, size: f32,
     image(icon, size).tint(color).paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(size, size)));
 }
 
-/// Pi at work: the loader icon turning in `rect` (still when Animations are off), a turn a second, drawn twelve
-/// times a second.
+/// Pi at work: an arc going round a faint ring in `rect`, drawn as lines (sharp at any size and scale) and at the
+/// screen's own rate, so it turns smoothly. Its length breathes as it goes, so it reads as alive rather than as a
+/// turning picture. Still, a quarter arc, when Animations are off.
 pub fn spinner(ui: &egui::Ui, rect: egui::Rect, size: f32, color: Color32) {
-    let turn = if super::motion::reduced() {
-        0.0
+    use std::f32::consts::TAU;
+    let (start, sweep) = if super::motion::reduced() {
+        (-TAU / 4.0, TAU / 4.0)
     } else {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(83));
-        (ui.input(|i| i.time).fract() * std::f64::consts::TAU) as f32
+        ui.ctx().request_repaint();
+        let t = ui.input(|i| i.time) as f32;
+        // A turn in 0.9 s, the arc between a tenth and nearly three quarters of the ring every 1.6 s.
+        let breath = 0.5 - 0.5 * (t * TAU / 1.6).cos();
+        let sweep = TAU * (0.1 + 0.6 * breath);
+        (t * TAU / 0.9 + 0.5 * TAU * breath - TAU / 4.0, sweep)
     };
-    image(icons::LOADER_CIRCLE, size)
-        .tint(color)
-        .rotate(turn, egui::Vec2::splat(0.5))
-        .paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(size, size)));
+    let ppp = ui.ctx().pixels_per_point();
+    let width = ((size / 8.0) * ppp).round().max(1.5) / ppp;
+    let radius = size / 2.0 - width / 2.0 - 0.5;
+    let center = rect.center();
+    let painter = ui.painter();
+    painter.circle_stroke(center, radius, egui::Stroke::new(width, color.gamma_multiply(0.18)));
+    let steps = ((sweep * radius * ppp) / 1.5).ceil().clamp(8.0, 96.0) as usize;
+    let points: Vec<egui::Pos2> =
+        (0..=steps).map(|k| center + radius * egui::Vec2::angled(start + sweep * k as f32 / steps as f32)).collect();
+    painter.add(egui::Shape::line(points.clone(), egui::Stroke::new(width, color)));
+    // Round ends.
+    for p in [points[0], points[points.len() - 1]] {
+        painter.circle_filled(p, width / 2.0, color);
+    }
 }
 
 /// `spinner` as a widget of its own, `size` square.

@@ -40,6 +40,9 @@ struct Envelope {
     /// Pi asks Pier to sign in to a forge (its `pier_connect` tool).
     #[serde(default)]
     connect: Option<Connect>,
+    /// One of Pier's agents asks, not the conversation's Pi: its name.
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 /// What Pi asks to connect to, and why.
@@ -82,6 +85,8 @@ pub struct Approval {
     pub allow_as: Option<String>,
     /// A sign-in Pi asks for: allowing it starts the sign-in in Pier.
     pub connect: Option<Connect>,
+    /// The agent that asks (one Pi called), when it is not the conversation's Pi.
+    pub agent: Option<String>,
 }
 
 fn outside_warning(targets: &[String], guessed: bool) -> String {
@@ -96,6 +101,7 @@ impl Transcript {
         let deadline = timeout.map(|ms| at + Duration::from_millis(ms).saturating_sub(EXPIRY_MARGIN));
         let env = serde_json::from_str::<Envelope>(message).ok().filter(|e| e.pier == ENVELOPE_VERSION);
         let connect = env.as_ref().and_then(|e| e.connect.clone()).filter(|_| env.as_ref().is_some_and(|e| e.tool == "pier_connect"));
+        let agent = env.as_ref().and_then(|e| e.agent.clone()).filter(|a| !a.trim().is_empty());
         let (tool, message, outside, unchecked, path, diff, risks, allow_as) = match env {
             Some(e) => {
                 let outside = e.outside.as_ref().filter(|t| !t.is_empty()).map(|t| outside_warning(t, e.outside_guessed));
@@ -134,6 +140,7 @@ impl Transcript {
             risks,
             allow_as,
             connect,
+            agent,
         });
         // Also outside a run (an extension command can ask): the tab waits on the user either way.
         if !matches!(self.state, State::Blocked | State::Crashed) {

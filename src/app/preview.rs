@@ -92,6 +92,55 @@ fn agents_tab() -> Tab {
     tab
 }
 
+/// A parallel call whose worker is done in a worktree of its own (a real repository in a temp folder, with changes).
+fn agents_worktree_tab(root: &std::path::Path) -> Tab {
+    use pier::git::git;
+    let _ = std::fs::remove_dir_all(root);
+    let repo = root.join("blog");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "p"], &["config", "user.email", "p@p"]] {
+        git(&repo, args).unwrap();
+    }
+    std::fs::write(repo.join("src/config.rs"), "pub fn read() -> String {\n    std::fs::read_to_string(\"blog.toml\").unwrap()\n}\n")
+        .unwrap();
+    git(&repo, &["add", "-A"]).unwrap();
+    git(&repo, &["commit", "-q", "-m", "first"]).unwrap();
+    let base = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+    let wt = root.join("worktrees/worker-m1");
+    git(&repo, &["worktree", "add", "-q", "-b", "pier/worker-m1", &wt.to_string_lossy(), &base]).unwrap();
+    std::fs::write(
+        wt.join("src/config.rs"),
+        "/// The blog's settings, read once.\npub fn read() -> Result<String, std::io::Error> {\n    std::fs::read_to_string(\"blog.toml\")\n}\n",
+    )
+    .unwrap();
+    std::fs::write(wt.join("src/settings.rs"), "pub struct Settings;\n").unwrap();
+    let path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    let mut tab = Tab::offline(&repo.to_string_lossy());
+    let results = format!(
+        r#"[{{"agent":"scout","task":"Find every place that reads the config file.","status":"completed","exitCode":0,"model":"anthropic/claude-haiku-4-5","usage":{{"cost":0.012}},"messages":[{{"role":"assistant","content":[{{"type":"text","text":"Two files read it."}}]}}]}},
+           {{"agent":"worker","task":"Move the config reading into one function.","status":"completed","exitCode":0,"model":"anthropic/claude-sonnet-4-5","usage":{{"cost":0.041,"turns":6}},"messages":[{{"role":"assistant","content":[{{"type":"text","text":"Done: one function, errors returned."}}]}}],
+            "worktree":{{"path":"{}","branch":"pier/worker-m1","base":"{base}","repo":"{}"}}}}]"#,
+        path(&wt),
+        path(&repo)
+    );
+    let update = format!(
+        r#"{{"type":"tool_execution_update","toolCallId":"s1","toolName":"subagent","partialResult":{{"details":{{"mode":"parallel","isError":false,"results":{}}}}}}}"#,
+        results.replace('\n', "")
+    );
+    for line in [
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_start","message":{"role":"user","content":"Clean up how the config is read."}}"#,
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"s1","toolName":"subagent"}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"id":"s1","name":"subagent","arguments":{"tasks":[]}}}}"#,
+        &update,
+    ] {
+        let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
+        tab.t.apply_event(&event);
+    }
+    tab
+}
+
 /// The conversation of a run that failed at once: an extension's notice and statuses (with emoji and em dashes), a
 /// short message, the provider's error as raw JSON.
 fn failed_tab() -> Tab {
@@ -644,6 +693,27 @@ fn preview_features() {
         app.ws.tabs = vec![agents_tab()];
         app.ws.active = 0;
     });
+    // A worker done in its own worktree: its changes, Merge, Changes, Discard; then its diff unfolded.
+    let root = std::env::temp_dir().join(format!("pier-preview-worktree-{}", std::process::id()));
+    let mut h = harness(
+        egui::vec2(1400.0, 860.0),
+        true,
+        |_| {},
+        |app| {
+            app.ws.tabs = vec![agents_worktree_tab(&root)];
+            app.ws.active = 0;
+        },
+    );
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        h.run_steps(2);
+    }
+    save(&mut h, "agents-worktree");
+    h.get_all_by_label("Changes").next().expect("a Changes button").click();
+    h.run_steps(4);
+    save(&mut h, "agents-worktree-diff");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
     // Two conversations side by side.
     shoot("split-narrow", egui::vec2(1100.0, 820.0), true, |app| {
         tabs(true)(app);

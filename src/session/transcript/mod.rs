@@ -700,14 +700,19 @@ impl Transcript {
             tool: String,
             detail: String,
             mode: String,
+            /// One of the agents Pi called decided it, not the conversation's Pi.
+            #[serde(default)]
+            agent: Option<String>,
         }
         match serde_json::from_str::<Auto>(message) {
             Ok(a) if a.pier == approvals::ENVELOPE_VERSION && (a.auto == "allowed" || a.auto == "denied") => {
                 // Allowed: a tag on its step, folded with it. Refused, or no step to put it on: a line of its own.
-                let tagged = a.auto == "allowed" && self.tag_allowed(&a.tool, &a.mode.to_lowercase());
+                // An agent's allowed step is its own business (its card shows it); a refusal is said, with its name.
+                let tagged = a.auto == "allowed" && (a.agent.is_some() || self.tag_allowed(&a.tool, &a.mode.to_lowercase()));
                 if !tagged {
                     let first = a.detail.lines().next().unwrap_or_default();
-                    self.push(Kind::Notice, cap(format!("{} {first} → {} ({})", a.tool, a.auto, a.mode)));
+                    let who = a.agent.as_deref().map(|n| format!("{n}: ")).unwrap_or_default();
+                    self.push(Kind::Notice, cap(format!("{who}{} {first} → {} ({})", a.tool, a.auto, a.mode)));
                 }
                 let decision = if a.auto == "allowed" { "auto-allowed" } else { "auto-denied" };
                 self.journal.push(Record::AutoDecided { tool: a.tool, detail: a.detail, decision, mode: a.mode });
