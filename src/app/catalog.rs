@@ -1,5 +1,5 @@
 //! The models Pi may use, for the pickers that have no conversation to ask (New conversation, Settings › Models):
-//! `pi --list-models`, run on a thread, again when Pi's keys change.
+//! `pi --list-models`, run on a thread, again when Pi's keys or its models.json change.
 
 use eframe::egui;
 use pier::pi::config::{self, Listed};
@@ -11,8 +11,8 @@ struct State {
     list: Option<Arc<Vec<Listed>>>,
     loading: bool,
     checked: Option<Instant>,
-    /// auth.json's modification time when the list was asked for.
-    auth: Option<SystemTime>,
+    /// auth.json's and models.json's modification times when the list was asked for.
+    auth: Option<(Option<SystemTime>, Option<SystemTime>)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State { list: None, loading: false, checked: None, auth: None });
@@ -22,7 +22,8 @@ pub fn models(ctx: &egui::Context) -> Option<Arc<Vec<Listed>>> {
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !s.loading && s.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
         s.checked = Some(Instant::now());
-        let auth = std::fs::metadata(config::auth_path()).and_then(|m| m.modified()).ok();
+        let modified = |p: std::path::PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let auth = Some((modified(config::auth_path()), modified(pier::pi::models::models_path())));
         if s.list.is_none() || auth != s.auth {
             s.auth = auth;
             s.loading = true;

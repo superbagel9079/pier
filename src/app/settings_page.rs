@@ -98,30 +98,41 @@ impl PierApp {
                 let mut group = "";
                 let health = super::health_page::status(ui, &self.ws);
                 let updates = super::updates_page::waiting(ui);
-                for (key, title, icon, in_group, _) in PAGES {
-                    if in_group != group {
-                        group = in_group;
-                        ui.add_space(14.0);
-                        ui.label(RichText::new(group).small().weak());
-                        ui.add_space(4.0);
-                    }
-                    let on = page == key && query.is_empty();
-                    let item = egui::Button::selectable(on, (style::image(icon, 16.0).tint(if on { t.fg } else { t.dim }), title))
-                        .min_size(egui::vec2(ui.available_width(), 32.0));
-                    let item = ui.add(item);
-                    let dot = match key {
-                        "health" => health,
-                        "updates" => updates,
-                        _ => None,
-                    };
-                    if let Some(dot) = dot {
-                        ui.painter().circle_filled(egui::pos2(item.rect.right() - 14.0, item.rect.center().y), 4.0, dot);
-                    }
-                    if item.clicked() {
-                        page = key;
-                        query.clear();
-                    }
-                }
+                // In a short window the pages scroll under the search, with the wheel, as the page beside them does.
+                let mark = style::paint_mark(ui);
+                let list = egui::ScrollArea::vertical()
+                    .id_salt("settings_pages")
+                    .auto_shrink(false)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (key, title, icon, in_group, _) in PAGES {
+                            if in_group != group {
+                                group = in_group;
+                                ui.add_space(14.0);
+                                ui.label(RichText::new(group).small().weak());
+                                ui.add_space(4.0);
+                            }
+                            let on = page == key && query.is_empty();
+                            let item = egui::Button::selectable(on, (style::image(icon, 16.0).tint(if on { t.fg } else { t.dim }), title))
+                                .min_size(egui::vec2(ui.available_width(), 32.0));
+                            let item = ui.add(item);
+                            let dot = match key {
+                                "health" => health,
+                                "updates" => updates,
+                                _ => None,
+                            };
+                            if let Some(dot) = dot {
+                                ui.painter().circle_filled(egui::pos2(item.rect.right() - 14.0, item.rect.center().y), 4.0, dot);
+                            }
+                            if item.clicked() {
+                                page = key;
+                                query.clear();
+                            }
+                        }
+                        ui.add_space(12.0);
+                    });
+                style::fade_scrolled(ui, mark, &list, 24.0);
             });
 
         style::hairline_right(ui, nav.response.rect);
@@ -193,10 +204,7 @@ impl PierApp {
             page = p;
         }
         if let Some(super::projects_page::Action::Remove(folder)) = action {
-            self.ws.forget_folder(&folder);
-            if let Some(projects) = self.history.projects.as_mut() {
-                projects.forget(&folder);
-            }
+            self.remove_project(&folder);
         }
 
         // Escape in a field (the search, a key being typed) leaves the field, not the settings.
@@ -495,6 +503,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
     // Rows shown only while another setting is on.
     let see_through = snapshot.material.see_through() && super::window::transparency_effects();
     let picture = snapshot.backdrop == Backdrop::Picture;
+    let clear_chosen = snapshot.material.see_through();
     let row = |page, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row { page, section: "", wide: false, title, help, control };
     let under = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
         page: "appearance",
@@ -516,6 +525,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         look,
         theme,
         text_size,
+        subpixel_text,
         corners,
         motion,
         fold_runs,
@@ -593,6 +603,16 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             }),
         ),
     ];
+    // A grey wallpaper (black and white, snow): nothing vivid to take, so the theme's colour stays. Said, not left to guess.
+    if snapshot.accent_from_picture && !style::picture_has_accent() {
+        rows.push(under(
+            "Accent colour",
+            "No colour in your wallpaper",
+            "It is grey, or nearly: there is no vivid colour to take, so the theme's accent stays. A colourful wallpaper, \
+             your own picture or Custom changes it.",
+            Box::new(|_| {}),
+        ));
+    }
     if custom_accent && !snapshot.accent_from_picture {
         rows.push(under(
             "Accent colour",
@@ -617,7 +637,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         rows.push(under(
             "Backdrop",
             "Picture",
-            "Windows' wallpaper follows the desktop's; Intensity sets how much of it shows.",
+            "Windows' wallpaper: the part behind the window, as if Pier were frosted glass on the desktop. Intensity sets how much shows.",
             Box::new(move |ui| {
                 let pick = || {
                     rfd::FileDialog::new()
@@ -718,6 +738,21 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         ),
         under(
             "Window",
+            "Sharp text",
+            if *subpixel_text != egui::epaint::text::subpixel_rgb() && !(*subpixel_text && !super::window::subpixel_possible()) {
+                "Restart Pier to see it: the letters already drawn stay as they are."
+            } else if *subpixel_text && !super::window::subpixel_possible() {
+                "This graphics card, or OpenGL, can't blend the three colours apart: the letters stay grey-smoothed."
+            } else {
+                "Letters drawn by Windows itself, with ClearType, as in your browser and Windows' own apps: on the \
+                 screen's red, green and blue sub-pixels, with your ClearType settings."
+            },
+            Box::new(move |ui| {
+                style::switch(ui, subpixel_text, "Sharp text");
+            }),
+        ),
+        under(
+            "Window",
             "Corners",
             "Buttons, menus, cards and fields.",
             Box::new(move |ui| {
@@ -732,34 +767,32 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
                 style::segmented(ui, motion, &[(Motion::System, "Same as Windows"), (Motion::On, "On"), (Motion::Off, "Off")]);
             }),
         ),
-        under(
+    ]);
+    // What lies behind the window: only under a gradient (a picture covers it, and shows the wallpaper itself).
+    if !picture {
+        rows.push(under(
             "Window",
             "Material",
-            if super::window::transparency_effects() {
-                "What shows behind Pier: its own colour, the desktop, or Windows 11's Mica or Acrylic. From Solid, or back to \
-                 it, at the next start; with DirectX 12 only."
-            } else {
+            if !super::window::transparency_effects() {
                 "Windows' transparency effects are off (Settings, Personalisation, Colours): Pier stays opaque. Turn them on, \
-                 then restart Pier, for the desktop, Mica or Acrylic to show behind it."
+                 then restart Pier, for the desktop to show behind it."
+            } else if clear_chosen != super::window::opened_see_through() {
+                "Restart Pier to see it: Windows makes a window see-through, or opaque again, only when it opens."
+            } else if clear_chosen {
+                "The desktop shows through the gradient, as much as Opacity leaves."
+            } else {
+                "The theme's colour, nothing behind. Clear shows the desktop through the gradient, from the next start."
             },
             Box::new(move |ui| {
-                let options =
-                    [(Material::Solid, "Solid"), (Material::Clear, "Clear"), (Material::Mica, "Mica"), (Material::Acrylic, "Acrylic")];
-                let details = [
-                    "The theme's colour, nothing behind.",
-                    "The desktop shows through.",
-                    "Tinted by the wallpaper, quiet.",
-                    "The windows behind, blurred.",
-                ];
-                style::dropdown_described(ui, material, &options, &details);
+                style::segmented(ui, material, &[(Material::Solid, "Solid"), (Material::Clear, "Clear")]);
             }),
-        ),
-    ]);
-    if see_through {
+        ));
+    }
+    if see_through && !picture {
         rows.push(under(
             "Window",
             "Opacity",
-            "How much of Pier's own background stays over the material.",
+            "How much of Pier's own background stays over the desktop.",
             Box::new(move |ui| {
                 style::slider(ui, opacity, 20..=100, "Opacity");
             }),
@@ -992,6 +1025,14 @@ fn model_rows<'a>() -> Vec<Row<'a>> {
     for provider in &PROVIDERS {
         rows.push(row("API keys", provider.name, provider.help, Box::new(move |ui| provider_control(ui, provider))));
     }
+    rows.push(Row {
+        page: "models",
+        section: "Custom and local models",
+        wide: true,
+        title: "Custom and local models",
+        help: "A server on this PC (Ollama, LM Studio, llama.cpp, vLLM) or any compatible endpoint. Saved in Pi's models.json; new conversations can pick them.",
+        control: Box::new(custom_models),
+    });
     rows.push(row(
         "Sign in",
         "Subscriptions",
@@ -1032,6 +1073,231 @@ fn model_rows<'a>() -> Vec<Row<'a>> {
         });
     }
     rows
+}
+
+/// The provider being added or edited in Settings › Models, and the models a server was asked for.
+#[derive(Default)]
+struct CustomEdit {
+    /// The provider in the form, and its id before the edit (`None`: a new one).
+    form: Option<(pier::pi::models::Custom, Option<String>)>,
+    /// Its models, one a line, as typed.
+    models: String,
+    finding: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+    /// The provider whose Remove asks to be clicked again.
+    removing: Option<String>,
+    note: Option<String>,
+}
+
+thread_local! {
+    static CUSTOM: std::cell::RefCell<CustomEdit> = std::cell::RefCell::new(CustomEdit::default());
+}
+
+/// Settings › Models › Custom and local models: the providers of models.json, each with Edit and Remove, then one
+/// button per kind of server to add; or the form of the one being added or edited.
+fn custom_models(ui: &mut egui::Ui) {
+    use pier::pi::models::{self, Custom, PRESETS};
+    let t = style::theme(ui);
+    let customs = models::customs(&pier::pi::config::read_object(&models::models_path()).unwrap_or_default());
+    style::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        if CUSTOM.with_borrow(|c| c.form.is_some()) {
+            custom_form(ui);
+            return;
+        }
+        for c in &customs {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(style::strong(c.shown_name()));
+                    let n = c.models.len();
+                    let what = format!("{} · {n} model{}", c.base_url, if n == 1 { "" } else { "s" });
+                    ui.label(RichText::new(what).small().color(t.dim));
+                    let names = style::faded(
+                        ui,
+                        &c.models.join(", "),
+                        egui::TextStyle::Small.resolve(ui.style()),
+                        t.dim,
+                        ui.available_width().min(420.0),
+                    );
+                    ui.label(egui::WidgetText::Galley(names));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let asked = CUSTOM.with_borrow(|e| e.removing.as_deref() == Some(c.id.as_str()));
+                    if asked {
+                        if ui.button("Cancel").clicked() {
+                            CUSTOM.with_borrow_mut(|e| e.removing = None);
+                        }
+                        if ui.button(RichText::new("Remove it").color(t.red)).tip("Removes it from Pi's models.json").clicked() {
+                            pi_change(models::remove(&models::models_path(), &c.id));
+                            PI_FILES.with_borrow_mut(|p| p.changed = true);
+                            CUSTOM.with_borrow_mut(|e| e.removing = None);
+                        }
+                    } else {
+                        if ui.button("Remove").clicked() {
+                            CUSTOM.with_borrow_mut(|e| e.removing = Some(c.id.clone()));
+                        }
+                        if ui.button("Edit").clicked() {
+                            CUSTOM.with_borrow_mut(|e| {
+                                e.models = c.models.join("\n");
+                                e.form = Some((c.clone(), Some(c.id.clone())));
+                                e.note = None;
+                            });
+                        }
+                    }
+                });
+            });
+            ui.separator();
+        }
+        if customs.is_empty() {
+            ui.label(RichText::new("None yet. Add one:").color(t.dim));
+        } else {
+            ui.label(RichText::new("Add another:").small().color(t.dim));
+        }
+        ui.horizontal_wrapped(|ui| {
+            for preset in &PRESETS {
+                if ui.button(format!("+ {}", preset.name)).tip(preset.base_url).clicked() {
+                    let mut c = Custom::from_preset(preset);
+                    // A second server of the same kind gets its own id.
+                    let mut n = 2;
+                    while customs.iter().any(|o| o.id == c.id) {
+                        c.id = format!("{}-{n}", preset.id);
+                        n += 1;
+                    }
+                    CUSTOM.with_borrow_mut(|e| {
+                        e.models.clear();
+                        e.form = Some((c, None));
+                        e.note = None;
+                    });
+                }
+            }
+        });
+    });
+}
+
+/// For the previews: the form open on a new Ollama server with two models.
+#[cfg(test)]
+pub(super) fn preview_custom_form() {
+    let mut c = pier::pi::models::Custom::from_preset(&pier::pi::models::PRESETS[0]);
+    c.models = vec!["qwen2.5-coder:7b".into(), "llama3.2:3b".into()];
+    CUSTOM.with_borrow_mut(|e| {
+        e.models = c.models.join("\n");
+        e.form = Some((c, None));
+        e.note = Some("Found 2 models. Keep the lines you want.".into());
+    });
+}
+
+/// The form of a provider: name, id, address, API, key, its models (found on the server, or typed), Save.
+fn custom_form(ui: &mut egui::Ui) {
+    use pier::pi::models::{self, APIS};
+    let t = style::theme(ui);
+    let Some((mut c, was)) = CUSTOM.with_borrow(|e| e.form.clone()) else { return };
+    let mut text = CUSTOM.with_borrow(|e| e.models.clone());
+    // The server's answer, once it came.
+    if let Some(found) = CUSTOM.with_borrow(|e| e.finding.as_ref().and_then(|r| r.try_recv().ok())) {
+        CUSTOM.with_borrow_mut(|e| e.finding = None);
+        match found {
+            Ok(ids) if ids.is_empty() => CUSTOM.with_borrow_mut(|e| e.note = Some("The server has no model loaded.".into())),
+            Ok(ids) => {
+                text = ids.join("\n");
+                let n = ids.len();
+                CUSTOM.with_borrow_mut(|e| {
+                    e.note = Some(format!("Found {n} model{}. Keep the lines you want.", if n == 1 { "" } else { "s" }))
+                });
+            }
+            Err(err) => CUSTOM.with_borrow_mut(|e| e.note = Some(err)),
+        }
+    }
+    let finding = CUSTOM.with_borrow(|e| e.finding.is_some());
+    if finding {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    ui.label(style::strong(if was.is_some() { format!("Edit {}", c.shown_name()) } else { format!("Add {}", c.shown_name()) }));
+    let field_width = 320.0;
+    let wash = t.wash(0.06);
+    fn line(text: &mut String, width: f32, wash: Color32) -> egui::TextEdit<'_> {
+        egui::TextEdit::singleline(text).desired_width(width).background_color(wash).margin(egui::vec2(8.0, 6.0))
+    }
+    egui::Grid::new("custom_provider").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+        let l = ui.label("Name");
+        ui.add(line(&mut c.name, field_width, wash).hint_text("What Pier shows")).labelled_by(l.id);
+        ui.end_row();
+        let l = ui.label("Id").tip("How Pi names it: provider/model");
+        ui.add(line(&mut c.id, field_width, wash).font(egui::TextStyle::Monospace)).labelled_by(l.id);
+        ui.end_row();
+        let l = ui.label("Address");
+        ui.add(line(&mut c.base_url, field_width, wash).font(egui::TextStyle::Monospace)).labelled_by(l.id);
+        ui.end_row();
+        ui.label("API");
+        let mut api = APIS.iter().map(|(a, _)| *a).find(|a| *a == c.api).unwrap_or(APIS[0].0);
+        style::dropdown(ui, &mut api, &APIS);
+        c.api = api.to_owned();
+        ui.end_row();
+        let l = ui.label("Key").tip("A local server ignores it, but Pi needs one to list the models");
+        ui.add(line(&mut c.api_key, field_width, wash).password(true).hint_text("A key, $VARIABLE or !command")).labelled_by(l.id);
+        ui.end_row();
+    });
+    // Its models: found on the server, or typed.
+    let label = ui.horizontal(|ui| {
+        let label = ui.label("Models");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let local = c.base_url.starts_with("http://");
+            let button = ui.add_enabled(local && !finding, egui::Button::new(if finding { "Asking the server…" } else { "Find models" }));
+            let button = button.tip(if local { "Asks the server which models it has" } else { "For a local http:// address" });
+            if button.clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (url, key, ctx) = (c.base_url.clone(), c.api_key.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(models::discover(&url, &key));
+                    ctx.request_repaint();
+                });
+                CUSTOM.with_borrow_mut(|e| (e.finding, e.note) = (Some(rx), None));
+            }
+        });
+        label
+    });
+    ui.add(
+        egui::TextEdit::multiline(&mut text)
+            .desired_width(f32::INFINITY)
+            .desired_rows(4)
+            .font(egui::TextStyle::Monospace)
+            .background_color(wash)
+            .margin(egui::vec2(8.0, 6.0))
+            .hint_text("One model id a line: qwen2.5-coder:7b"),
+    )
+    .labelled_by(label.inner.id);
+    c.models = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    if let Some(note) = CUSTOM.with_borrow(|e| e.note.clone()) {
+        ui.label(RichText::new(note).small().color(t.dim));
+    }
+    let problem = c.problem();
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let save = ui.add_enabled(problem.is_none(), egui::Button::new("Save"));
+        if let Some(p) = problem {
+            ui.label(RichText::new(p).small().color(t.dim));
+        }
+        if save.clicked() {
+            match models::save(&models::models_path(), &c, was.as_deref()) {
+                Ok(()) => {
+                    close = true;
+                    PI_FILES.with_borrow_mut(|p| p.changed = true);
+                }
+                Err(e) => CUSTOM.with_borrow_mut(|s| s.note = Some(e)),
+            }
+        }
+        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+    });
+    CUSTOM.with_borrow_mut(|e| {
+        if close {
+            *e = CustomEdit::default();
+        } else {
+            e.form = Some((c, was));
+            e.models = text;
+        }
+    });
 }
 
 /// A provider's row: what it has (a key, a sign-in, the variable), Add key / Replace / Remove, or the key being typed.
