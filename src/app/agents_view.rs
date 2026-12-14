@@ -88,8 +88,12 @@ fn money(cost: f64) -> String {
 
 /// Its state as an icon: a spinner while it runs.
 fn state_icon(ui: &mut egui::Ui, agent: &Agent) {
-    let t = style::theme(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    state_icon_at(ui, rect, agent);
+}
+
+fn state_icon_at(ui: &egui::Ui, rect: egui::Rect, agent: &Agent) {
+    let t = style::theme(ui);
     match agent.status {
         Status::Running => style::spinner(ui, rect, 12.0, t.dim),
         Status::Done => style::paint_icon(ui, icons::CHECK, rect, 14.0, t.green),
@@ -100,7 +104,7 @@ fn state_icon(ui: &mut egui::Ui, agent: &Agent) {
     }
 }
 
-/// What it does, did, or why it failed: one line.
+/// What it does, did, or why it failed: one line, its Markdown marks taken off (`**file.py**` reads file.py).
 fn line(agent: &Agent) -> String {
     let text = match agent.status {
         Status::Failed => agent.error.clone().unwrap_or_else(|| "failed".into()),
@@ -109,7 +113,14 @@ fn line(agent: &Agent) -> String {
         _ if !agent.doing.is_empty() => agent.doing.clone(),
         _ => agent.task.clone(),
     };
-    text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_owned()
+    unmark(text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default())
+}
+
+/// A line of Markdown as plain text: no heading or list mark, no emphasis or code marks.
+fn unmark(line: &str) -> String {
+    let line = line.trim().trim_start_matches('#').trim_start();
+    let line = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).unwrap_or(line);
+    line.replace("**", "").replace("__", "").replace('`', "").trim().to_owned()
 }
 
 /// The model's short name: its id without the provider.
@@ -117,7 +128,8 @@ fn short_model(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
 
-/// One agent: state, name, what it does, its model. A click shows what it was asked and what it said.
+/// One agent: state, name, what it does, its model. A click shows what it was asked and what it said. The name, the
+/// line and the model sit on one baseline, the state icon centred on the name's letters.
 fn row(ui: &mut egui::Ui, agent: &Agent, open: bool) -> egui::Response {
     let t = style::theme(ui);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
@@ -126,17 +138,24 @@ fn row(ui: &mut egui::Ui, agent: &Agent, open: bool) -> egui::Response {
     if lit > 0.0 || open {
         ui.painter().rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), style::radius(ui), t.wash(0.05 * lit.max(f32::from(open))));
     }
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    child.spacing_mut().item_spacing.x = 8.0;
-    state_icon(&mut child, agent);
-    child.label(RichText::new(&agent.name).color(t.fg));
-    let model = agent.model.as_deref().map(short_model).unwrap_or_default().to_owned();
-    let small = egui::TextStyle::Small.resolve(child.style());
-    let right = child.painter().layout_no_wrap(model, small.clone(), t.dim);
-    let room = (rect.right() - child.cursor().left() - right.size().x - 12.0).max(0.0);
-    let text = style::faded(&child, &line(agent), small, t.dim, room);
-    child.label(egui::WidgetText::Galley(text));
-    child.painter().galley(egui::pos2(rect.right() - right.size().x, rect.center().y - right.size().y / 2.0), right, t.dim);
+    let painter = ui.painter();
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let letters = body.size * 0.36;
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let name = painter.layout_no_wrap(agent.name.clone(), body, t.fg);
+    let model = painter.layout_no_wrap(agent.model.as_deref().map(short_model).unwrap_or_default().to_owned(), small.clone(), t.dim);
+    // The name centred in the row; the baseline every text sits on.
+    let top = rect.center().y - name.size().y / 2.0;
+    let base = top + style::baseline(&name);
+    let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 7.0, base - letters), egui::vec2(14.0, 14.0));
+    state_icon_at(ui, icon, agent);
+    let x = icon.right() + 8.0;
+    painter.galley(egui::pos2(x, top), name.clone(), t.fg);
+    let x = x + name.size().x + 8.0;
+    let room = (rect.right() - model.size().x - 12.0 - x).max(0.0);
+    let text = style::faded(ui, &line(agent), small, t.dim, room);
+    painter.galley(egui::pos2(x, base - style::baseline(&text)), text, t.dim);
+    painter.galley(egui::pos2(rect.right() - model.size().x, base - style::baseline(&model)), model, t.dim);
     response
 }
 
@@ -432,5 +451,7 @@ mod tests {
         assert_eq!(short_model("anthropic/claude-haiku-4-5"), "claude-haiku-4-5");
         let asked = Agent { task: "Fix the parser\nthen the tests".into(), ..agent("worker", Status::Done) };
         assert_eq!(commit_message(&asked), "worker: Fix the parser");
+        assert_eq!(unmark("Done! I've created **goodbye.py** with `print`"), "Done! I've created goodbye.py with print");
+        assert_eq!(unmark("## Files changed"), "Files changed");
     }
 }

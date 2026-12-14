@@ -4,6 +4,95 @@
 /// An icon: its URI (egui caches the drawing under it) and its SVG.
 pub type Icon = (&'static str, &'static [u8]);
 
+use eframe::egui::{self, load};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// The thinnest a line of an icon is drawn, in screen pixels. Lucide's 1.5 of 24 is under a pixel below 16 px (0.9 at
+/// 90 % text): such a line falls across two pixels, grey and soft, and the icon reads blurred.
+const MIN_STROKE_PX: f32 = 1.2;
+
+/// Draws Pier's icons (`bytes://icon/…`) at the exact pixel size asked, their lines thickened to `MIN_STROKE_PX` when
+/// they would be thinner, and their edges a little fuller. Every other picture goes to egui's own loaders.
+#[derive(Default)]
+pub struct Loader {
+    drawn: Mutex<HashMap<(String, load::SizeHint), Arc<egui::ColorImage>>>,
+}
+
+impl Loader {
+    fn draw(svg: &[u8], hint: load::SizeHint) -> Result<egui::ColorImage, String> {
+        use resvg::{tiny_skia, usvg};
+        let (w, h) = match hint {
+            load::SizeHint::Size { width, height, .. } => (width, height),
+            load::SizeHint::Width(w) => (w, w),
+            load::SizeHint::Height(h) => (h, h),
+            load::SizeHint::Scale(s) => {
+                let side = (24.0 * s.into_inner()).round() as u32;
+                (side, side)
+            }
+        };
+        let (w, h) = (w.max(1), h.max(1));
+        // Lucide's lines are 1.5 of a 24 box: drawn at `w` px they are 1.5 * w / 24 px wide.
+        let text = String::from_utf8_lossy(svg);
+        let wanted = (MIN_STROKE_PX * 24.0 / w as f32).max(1.5);
+        let text = text.replace("stroke-width=\"1.5\"", &format!("stroke-width=\"{wanted:.3}\""));
+        let tree = usvg::Tree::from_data(text.as_bytes(), &usvg::Options::default()).map_err(|e| e.to_string())?;
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or("empty icon")?;
+        let size = tree.size();
+        resvg::render(&tree, tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height()), &mut pixmap.as_mut());
+        // Fuller edges: an edge pixel half covered shows a little more than half, so a line keeps its weight.
+        let mut rgba = pixmap.take();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let a = f32::from(px[3]) / 255.0;
+            if a > 0.0 && a < 1.0 {
+                let fuller = a.powf(0.8);
+                let k = fuller / a;
+                for c in &mut px[..4] {
+                    *c = (f32::from(*c) * k).round().min(255.0) as u8;
+                }
+            }
+        }
+        Ok(egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba))
+    }
+}
+
+impl load::ImageLoader for Loader {
+    fn id(&self) -> &'static str {
+        "pier::icons::Loader"
+    }
+
+    fn load(&self, ctx: &egui::Context, uri: &str, hint: load::SizeHint) -> load::ImageLoadResult {
+        if !uri.starts_with("bytes://icon/") {
+            return Err(load::LoadError::NotSupported);
+        }
+        let key = (uri.to_owned(), hint);
+        if let Some(image) = self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+            return Ok(load::ImagePoll::Ready { image: image.clone() });
+        }
+        match ctx.try_load_bytes(uri) {
+            Ok(load::BytesPoll::Ready { bytes, .. }) => {
+                let image = Arc::new(Self::draw(&bytes, hint).map_err(load::LoadError::Loading)?);
+                self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, image.clone());
+                Ok(load::ImagePoll::Ready { image })
+            }
+            Ok(load::BytesPoll::Pending { size }) => Ok(load::ImagePoll::Pending { size }),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn forget(&self, uri: &str) {
+        self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(u, _), _| u != uri);
+    }
+
+    fn forget_all(&self) {
+        self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    fn byte_size(&self) -> usize {
+        self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().map(|i| i.pixels.len() * 4).sum()
+    }
+}
+
 pub const SQUARE_PEN: Icon = ("bytes://icon/square-pen.svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></g></svg>"##);
 pub const MESSAGE_SQUARE: Icon = ("bytes://icon/message-square.svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/></svg>"##);
 pub const INBOX: Icon = ("bytes://icon/inbox.svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11"/></g></svg>"##);

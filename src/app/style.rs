@@ -937,6 +937,10 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
 /// Sets Pier's look on `ctx`, for both themes, and what the settings choose: theme, text size, corners.
 pub fn apply(ctx: &egui::Context, settings: &Settings) {
     egui_extras::install_image_loaders(ctx);
+    // Tried before egui's: Pier's icons, drawn for their size.
+    if !ctx.is_loader_installed("pier::icons::Loader") {
+        ctx.add_image_loader(std::sync::Arc::new(super::icons::Loader::default()));
+    }
     ctx.set_fonts(fonts(settings));
     apply_settings(ctx, settings);
     ctx.all_styles_mut(|s| {
@@ -1441,6 +1445,11 @@ pub fn spinner(ui: &egui::Ui, rect: egui::Rect, size: f32, color: Color32) {
     for p in [points[0], points[points.len() - 1]] {
         painter.circle_filled(p, width / 2.0, color);
     }
+}
+
+/// How far down a galley its first line's baseline is.
+pub fn baseline(g: &egui::Galley) -> f32 {
+    g.rows.first().and_then(|r| r.glyphs.first().map(|glyph| r.pos.y + glyph.pos.y)).unwrap_or(g.size().y)
 }
 
 /// `spinner` as a widget of its own, `size` square.

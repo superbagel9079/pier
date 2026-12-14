@@ -205,10 +205,7 @@ fn row(
     (response, closed)
 }
 
-/// How far down a galley its first line's baseline is.
-fn baseline(g: &egui::Galley) -> f32 {
-    g.rows.first().and_then(|r| r.glyphs.first().map(|glyph| r.pos.y + glyph.pos.y)).unwrap_or(g.size().y)
-}
+use style::baseline;
 
 impl PierApp {
     /// The rail: New conversation, Conversations, Search, Waiting for you (with its count); Settings at the bottom.

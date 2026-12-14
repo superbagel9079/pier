@@ -1776,6 +1776,24 @@ impl Tessellator {
             return;
         }
 
+        // Pier: a picture given as a mesh (`Shape::image`, an `Image` painted): an upright textured rectangle is
+        // put on whole pixels, as `tessellate_rect` does for a textured rect.
+        if mesh.texture_id != TextureId::default()
+            && mesh.vertices.len() == 4
+            && mesh.indices.len() == 6
+            && self.options.round_rects_to_pixels
+            && let Some(bounds) = upright_rect(mesh)
+        {
+            let snapped = snap_picture(bounds, self.pixels_per_point);
+            let mut moved = mesh.clone();
+            for v in &mut moved.vertices {
+                v.pos.x = if v.pos.x <= bounds.center().x { snapped.min.x } else { snapped.max.x };
+                v.pos.y = if v.pos.y <= bounds.center().y { snapped.min.y } else { snapped.max.y };
+            }
+            out.append(moved);
+            return;
+        }
+
         out.append_ref(mesh);
     }
 
@@ -2056,6 +2074,13 @@ impl Tessellator {
                     out,
                 );
             }
+        }
+
+        // Pier: a picture (an icon, an image) on whole pixels and exactly as many pixels as it was drawn at: its corner
+        // on a pixel, its size rounded once. Rounding both corners apart could make it a pixel wider than its
+        // texture, and between pixels it is sampled between texels: either way, blurred.
+        if brush.is_some() && angle == 0.0 && round_to_pixels {
+            rect = snap_picture(rect, self.pixels_per_point);
         }
 
         // Important: round to pixels BEFORE modifying/applying stroke_kind
@@ -2947,4 +2972,22 @@ fn tessellate_band_stroke_kind() {
         tessellate(StrokeKind::Outside).calc_bounds().y_range(),
         -2.0..=12.0
     );
+}
+
+/// Pier: `rect` moved to start on a physical pixel and sized a whole number of them.
+fn snap_picture(rect: Rect, pixels_per_point: f32) -> Rect {
+    let min = (rect.min.to_vec2() * pixels_per_point).round() / pixels_per_point;
+    let size = (rect.size() * pixels_per_point).round().max(Vec2::splat(1.0)) / pixels_per_point;
+    Rect::from_min_size(min.to_pos2(), size)
+}
+
+/// Pier: the rectangle a 4-vertex mesh covers when it is upright (each corner on the bounds' corners).
+fn upright_rect(mesh: &Mesh) -> Option<Rect> {
+    let bounds = mesh.calc_bounds();
+    let on_edge = |a: f32, lo: f32, hi: f32| (a - lo).abs() < 1e-3 || (a - hi).abs() < 1e-3;
+    mesh.vertices
+        .iter()
+        .all(|v| on_edge(v.pos.x, bounds.min.x, bounds.max.x) && on_edge(v.pos.y, bounds.min.y, bounds.max.y))
+        .then_some(bounds)
+        .filter(|b| b.width() > 0.0 && b.height() > 0.0)
 }

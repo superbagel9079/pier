@@ -634,6 +634,9 @@ fn preview_short_settings() {
         let mut scaled = harness_at(ppp, egui::vec2(900.0, 600.0), true, page("notifications"), |app| app.settings_open = true);
         save(&mut scaled, name);
     }
+    // Icons at 90 % text (0.9 pixels a point): the settings' pages and the conversation's chrome.
+    let mut icons = harness_at(0.9, egui::vec2(1100.0, 640.0), true, page("appearance"), |app| app.settings_open = true);
+    save(&mut icons, "icons-90");
 }
 
 #[test]

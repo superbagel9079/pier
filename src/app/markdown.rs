@@ -30,6 +30,8 @@ pub enum Block {
 
 /// Splits Markdown into blocks. Works on partial text too (a streamed answer): what is open is closed at the end.
 pub fn blocks(text: &str) -> Vec<Block> {
+    // A byte order mark (Windows PowerShell writes one) is not text: before it, `# Title` would not be a heading.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
     let (mut strong, mut em, mut link, mut quote) = (0, 0, 0, 0);
@@ -458,6 +460,12 @@ mod tests {
 
     fn plain(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_title() {
+        let b = blocks("\u{feff}# Test\r\n");
+        assert!(matches!(&b[0], Block::Heading(1, s) if plain(s) == "Test"));
     }
 
     #[test]
