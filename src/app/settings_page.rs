@@ -942,8 +942,6 @@ struct PiFiles {
     auth: serde_json::Map<String, serde_json::Value>,
     settings: serde_json::Map<String, serde_json::Value>,
     read_at: Option<std::time::Instant>,
-    editing: Option<&'static str>,
-    key: String,
     error: Option<String>,
     /// A key or sign-in changed: open conversations still use what they started with.
     changed: bool,
@@ -978,7 +976,7 @@ fn pi_change(result: Result<(), String>) {
 
 /// Settings › Models: the model and thinking new conversations start with, each provider's key, signing in.
 fn model_rows<'a>() -> Vec<Row<'a>> {
-    use pier::pi::config::{self, PROVIDERS};
+    use pier::pi::config;
     let row = |section, title, help, control: Box<dyn FnMut(&mut egui::Ui) + 'a>| Row {
         page: "models",
         section,
@@ -1025,9 +1023,6 @@ fn model_rows<'a>() -> Vec<Row<'a>> {
     ));
 
     rows.extend(roles::rows());
-    for provider in &PROVIDERS {
-        rows.push(row("API keys", provider.name, provider.help, Box::new(move |ui| provider_control(ui, provider))));
-    }
     rows.push(Row {
         page: "models",
         section: "Custom and local models",
@@ -1036,28 +1031,6 @@ fn model_rows<'a>() -> Vec<Row<'a>> {
         help: "A server on this PC (Ollama, LM Studio, llama.cpp, vLLM) or any compatible endpoint. Saved in Pi's models.json; new conversations can pick them.",
         control: Box::new(custom_models),
     });
-    rows.push(row(
-        "Sign in",
-        "Subscriptions",
-        "Claude Pro or Max, ChatGPT Plus or Pro, GitHub Copilot…: opens Pi in a window, type /login there and follow it.",
-        Box::new(move |ui| {
-            if ui.button("Open Pi to sign in…").clicked() {
-                let opened = pier::pi::process::open_console().map_err(|e| format!("Cannot start Pi: {e}"));
-                if opened.is_ok() {
-                    PI_FILES.with_borrow_mut(|p| p.changed = true);
-                }
-                pi_change(opened);
-            }
-            // Signed in elsewhere: the providers auth.json holds that Pier does not list.
-            let others: Vec<String> = pi_files(|p| config::stored(&p.auth))
-                .into_iter()
-                .filter(|id| PROVIDERS.iter().all(|p| p.id != id) && !id.contains('~')) // accounts show under Accounts
-                .collect();
-            if !others.is_empty() {
-                ui.label(RichText::new(format!("Signed in: {}", others.join(", "))).small().weak());
-            }
-        }),
-    ));
     if pi_files(|p| p.changed) {
         rows.push(Row {
             page: "models",
@@ -1303,66 +1276,6 @@ fn custom_form(ui: &mut egui::Ui) {
             e.models = text;
         }
     });
-}
-
-/// A provider's row: what it has (a key, a sign-in, the variable), Add key / Replace / Remove, or the key being typed.
-fn provider_control(ui: &mut egui::Ui, provider: &'static pier::pi::config::Provider) {
-    use pier::pi::config::{self, Credential};
-    let t = style::theme(ui);
-    let (has, editing) = pi_files(|p| (config::credential(&p.auth, provider), p.editing == Some(provider.id)));
-    // Right to left: the buttons, then what it has.
-    if editing {
-        let mut key = PI_FILES.with_borrow(|p| p.key.clone());
-        let cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
-        let save = ui.add_enabled(!key.trim().is_empty(), egui::Button::new("Save")).clicked();
-        let field = egui::TextEdit::singleline(&mut key).password(true).hint_text("Paste the key").desired_width(220.0);
-        let r = ui.add(field);
-        if !r.has_focus() && !r.lost_focus() && ui.memory(|m| m.focused().is_none()) {
-            r.request_focus();
-        }
-        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (save || enter) && !key.trim().is_empty() {
-            pi_change(config::set_key(&config::auth_path(), provider.id, &key));
-            PI_FILES.with_borrow_mut(|p| {
-                p.editing = None;
-                p.key.clear();
-                p.changed = true;
-            });
-        } else if cancel {
-            PI_FILES.with_borrow_mut(|p| {
-                p.editing = None;
-                p.key.clear();
-            });
-        } else {
-            PI_FILES.with_borrow_mut(|p| p.key = key);
-        }
-        return;
-    }
-    let start_editing = || PI_FILES.with_borrow_mut(|p| (p.editing, p.key) = (Some(provider.id), String::new()));
-    match has {
-        Credential::Key | Credential::SignedIn => {
-            if ui.button("Remove").tip("Removes it from Pi's auth.json").clicked() {
-                pi_change(config::remove(&config::auth_path(), provider.id));
-                PI_FILES.with_borrow_mut(|p| p.changed = true);
-            }
-            if has == Credential::Key && ui.button("Replace").clicked() {
-                start_editing();
-            }
-            let what = if has == Credential::Key { "Key saved" } else { "Signed in" };
-            status(ui, what, t.green);
-        }
-        Credential::Environment => {
-            if ui.button("Save a key").tip("Pi then uses it instead of the variable").clicked() {
-                start_editing();
-            }
-            status(ui, &format!("From {}", provider.env), t.dim);
-        }
-        Credential::None => {
-            if ui.button("Add key").clicked() {
-                start_editing();
-            }
-        }
-    }
 }
 
 /// A dot and a few words, at the left of a row's buttons.

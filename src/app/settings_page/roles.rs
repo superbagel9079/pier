@@ -3,16 +3,40 @@
 
 use super::{PI_FILES, Row, pi_change, pi_files, status};
 use crate::app::style::Tip;
-use crate::app::{catalog, menu, style};
+use crate::app::{catalog, style};
 use eframe::egui::{self, RichText};
 use pier::pi::config::{self, PROVIDERS};
 use pier::roles::{self, ROLES, Roles};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-/// The providers an account can be of: those Pier has a key for, and the subscriptions Pi signs in to.
-fn bases() -> Vec<(&'static str, &'static str)> {
-    PROVIDERS.iter().map(|p| (p.id, p.name)).chain([("openai-codex", "ChatGPT (Codex)"), ("github-copilot", "GitHub Copilot")]).collect()
+/// A provider as the list shows it: Pi's id, its name, what it is, and how Pi gets in (a key, a sign-in).
+struct Base {
+    id: &'static str,
+    name: &'static str,
+    help: &'static str,
+    /// Pier's entry for it, when Pier takes a key for it (and the variable Pi also reads it from).
+    keyed: Option<&'static config::Provider>,
+    /// Pi's /login signs in to it.
+    signs_in: bool,
+}
+
+/// Every provider the list shows: those Pier takes a key for, then the subscriptions Pi signs in to.
+fn bases() -> Vec<Base> {
+    PROVIDERS
+        .iter()
+        .map(|p| Base { id: p.id, name: p.name, help: p.help, keyed: Some(p), signs_in: p.id == "anthropic" })
+        .chain([
+            Base {
+                id: "openai-codex",
+                name: "ChatGPT (Codex)",
+                help: "ChatGPT Plus or Pro: sign in, Pi uses your plan.",
+                keyed: None,
+                signs_in: true,
+            },
+            Base { id: "github-copilot", name: "GitHub Copilot", help: "A Copilot plan: sign in.", keyed: None, signs_in: true },
+        ])
+        .collect()
 }
 
 /// A model a role may run on at most, the first and those that carry on.
@@ -21,8 +45,8 @@ const CHAIN_MAX: usize = 4;
 #[derive(Default)]
 struct Edit {
     read: Option<(Instant, Roles)>,
-    /// The account being added: the provider's index in `bases()`, its name.
-    adding: (usize, String),
+    /// The provider an account is being added to, and its name so far.
+    adding: Option<(&'static str, String)>,
     /// The account whose key is being typed, and the key.
     key_for: Option<String>,
     key: String,
@@ -76,11 +100,12 @@ pub(super) fn rows<'a>() -> Vec<Row<'a>> {
         .collect();
     rows.push(Row {
         page: "models",
-        section: "Provider accounts",
+        section: "Providers and accounts",
         wide: true,
-        title: "Provider accounts",
-        help: "A second key or sign-in for a provider, under a name of its own: its models show apart in the pickers \
-               (Anthropic (work) › claude-sonnet-4-5), and a role can carry on with it when another runs out.",
+        title: "Providers and accounts",
+        help: "A key or a sign-in for each provider Pi may use. + Account adds another one under a name of its own: its \
+               models show apart in the pickers (Anthropic (work) › claude-sonnet-4-5), and a role can carry on with it \
+               when another runs out.",
         control: Box::new(accounts),
     });
     rows
@@ -138,63 +163,100 @@ fn role(ui: &mut egui::Ui, role: &'static str) {
     }
 }
 
-/// The accounts: each with its credential and buttons, then a line to add one.
+/// Every provider: its own account (a key, a sign-in) on its line, the accounts Pier adds under it.
 fn accounts(ui: &mut egui::Ui) {
-    let t = style::theme(ui);
     let list = current().accounts;
-    let bases = bases();
     style::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 8.0;
-        for a in &list {
-            let base = bases.iter().find(|b| b.0 == a.base).map_or(a.base.as_str(), |b| b.1);
-            let has = pi_files(|p| p.auth.get(&a.id).and_then(|v| v.get("type")).and_then(|v| v.as_str()).map(str::to_owned));
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(style::strong(&a.name));
-                    ui.label(RichText::new(format!("An account of {base} · {}", a.id)).small().color(t.dim));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| account(ui, a, has.as_deref()));
-            });
-            ui.separator();
-        }
-        if list.is_empty() {
-            ui.label(RichText::new("None yet. Add one:").color(t.dim));
-        } else {
-            ui.label(RichText::new("Add another:").small().color(t.dim));
-        }
-        ui.horizontal(|ui| {
-            let (mut at, mut name) = EDIT.with_borrow(|e| e.adding.clone());
-            at = at.min(bases.len() - 1);
-            menu::show(ui, egui::Button::new(style::picked(bases[at].1.to_owned(), ui)), |ui| {
-                for (n, b) in bases.iter().enumerate() {
-                    if menu::Item::new(b.1).chosen(n == at).show(ui).clicked() {
-                        at = n;
-                        ui.close();
-                    }
-                }
-            });
-            let field = egui::TextEdit::singleline(&mut name).hint_text("Its name: work, personal…").desired_width(200.0);
-            let r = ui.add(field);
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let ready = !name.trim().is_empty();
-            if (ui.add_enabled(ready, egui::Button::new("Add")).clicked() || enter) && ready {
-                let (base, base_name) = bases[at];
-                change(|r| {
-                    r.add_account(base, base_name, &name);
-                });
-                name.clear();
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (n, base) in bases().iter().enumerate() {
+            if n > 0 {
+                ui.separator();
             }
-            EDIT.with_borrow_mut(|e| e.adding = (at, name));
-        });
+            provider(ui, base, &list);
+        }
+        // Signed in elsewhere, to a provider the list does not show (Google AI Ultra…).
+        let others: Vec<String> = pi_files(|p| config::stored(&p.auth))
+            .into_iter()
+            .filter(|id| !id.contains('~') && bases().iter().all(|b| b.id != id))
+            .collect();
+        if !others.is_empty() {
+            ui.separator();
+            let t = style::theme(ui);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Also signed in: {}", others.join(", "))).small().color(t.dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Open Pi to sign in…").tip("For a provider not listed here: type /login and follow it").clicked() {
+                        sign_in();
+                    }
+                });
+            });
+        }
     });
 }
 
-/// One account's buttons and credential, right to left.
-fn account(ui: &mut egui::Ui, a: &roles::Account, has: Option<&str>) {
+fn sign_in() {
+    let opened = pier::pi::process::open_console().map_err(|e| format!("Cannot start Pi: {e}"));
+    if opened.is_ok() {
+        PI_FILES.with_borrow_mut(|p| p.changed = true);
+    }
+    pi_change(opened);
+}
+
+/// A provider: its name and own account, its added accounts indented under it, then the line adding one.
+fn provider(ui: &mut egui::Ui, base: &Base, list: &[roles::Account]) {
     let t = style::theme(ui);
-    let (typing, removing) = EDIT.with_borrow(|e| (e.key_for.as_deref() == Some(&a.id), e.removing.as_deref() == Some(&a.id)));
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(style::strong(base.name));
+            ui.label(RichText::new(base.help).small().color(t.dim));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let adding = EDIT.with_borrow(|e| e.adding.as_ref().is_some_and(|a| a.0 == base.id));
+            if !adding && ui.button("+ Account").tip(format!("Another {} account, under a name of its own", base.name)).clicked() {
+                EDIT.with_borrow_mut(|e| e.adding = Some((base.id, String::new())));
+            }
+            credential(ui, base, base.id, base.name, false);
+        });
+    });
+    for a in list.iter().filter(|a| a.base == base.id) {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.label(&a.name);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| credential(ui, base, &a.id, &a.name, true));
+        });
+    }
+    let adding = EDIT.with_borrow(|e| e.adding.clone().filter(|a| a.0 == base.id));
+    if let Some((_, mut name)) = adding {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Its name: work, personal…").desired_width(220.0));
+            if !r.has_focus() && !r.lost_focus() && ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ready = !name.trim().is_empty();
+            let add = ui.add_enabled(ready, egui::Button::new("Add")).clicked() || (enter && ready);
+            let cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if add {
+                change(|r| {
+                    r.add_account(base.id, base.name, &name);
+                });
+                EDIT.with_borrow_mut(|e| e.adding = None);
+            } else if cancel {
+                EDIT.with_borrow_mut(|e| e.adding = None);
+            } else {
+                EDIT.with_borrow_mut(|e| e.adding = Some((base.id, name)));
+            }
+        });
+    }
+}
+
+/// An account's credential and buttons, right to left: the provider's own (`added` false) or one Pier added.
+fn credential(ui: &mut egui::Ui, base: &Base, id: &str, name: &str, added: bool) {
+    let t = style::theme(ui);
+    let (typing, removing) = EDIT.with_borrow(|e| (e.key_for.as_deref() == Some(id), e.removing.as_deref() == Some(id)));
     if typing {
         let mut key = EDIT.with_borrow(|e| e.key.clone());
         let cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -205,7 +267,7 @@ fn account(ui: &mut egui::Ui, a: &roles::Account, has: Option<&str>) {
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (save || enter) && !key.trim().is_empty() {
-            pi_change(config::set_key(&config::auth_path(), &a.id, &key));
+            pi_change(config::set_key(&config::auth_path(), id, &key));
             PI_FILES.with_borrow_mut(|p| p.changed = true);
             EDIT.with_borrow_mut(|e| (e.key_for, e.key) = (None, String::new()));
         } else if cancel {
@@ -219,33 +281,43 @@ fn account(ui: &mut egui::Ui, a: &roles::Account, has: Option<&str>) {
         if ui.button("Cancel").clicked() {
             EDIT.with_borrow_mut(|e| e.removing = None);
         }
-        let remove = ui.button(RichText::new("Remove it").color(t.red));
-        if remove.tip("Removes the account, its key or sign-in, and its models from the roles").clicked() {
-            let id = a.id.clone();
-            change(|r| r.remove_account(&id));
-            pi_change(config::remove(&config::auth_path(), &a.id));
+        let what =
+            if added { "Removes the account, its key or sign-in, and its models from the roles" } else { "Removes it from Pi's auth.json" };
+        if ui.button(RichText::new("Remove it").color(t.red)).tip(what).clicked() {
+            if added {
+                let id = id.to_owned();
+                change(|r| r.remove_account(&id));
+            }
+            pi_change(config::remove(&config::auth_path(), id));
+            PI_FILES.with_borrow_mut(|p| p.changed = true);
             EDIT.with_borrow_mut(|e| e.removing = None);
         }
         return;
     }
-    if ui.button("Remove").clicked() {
-        EDIT.with_borrow_mut(|e| e.removing = Some(a.id.clone()));
+    let stored = pi_files(|p| p.auth.get(id).and_then(|v| v.get("type")).and_then(|v| v.as_str()).map(str::to_owned));
+    let from_env = !added && stored.is_none() && base.keyed.is_some_and(|p| std::env::var_os(p.env).is_some_and(|v| !v.is_empty()));
+    if (added || stored.is_some()) && ui.button("Remove").clicked() {
+        EDIT.with_borrow_mut(|e| e.removing = Some(id.to_owned()));
     }
-    let sign_in = ui.button("Sign in…").tip(format!("Opens Pi in a window: type /login there and choose {}", a.name));
-    if sign_in.clicked() {
-        let opened = pier::pi::process::open_console().map_err(|e| format!("Cannot start Pi: {e}"));
-        if opened.is_ok() {
-            PI_FILES.with_borrow_mut(|p| p.changed = true);
+    if base.signs_in && stored.as_deref() != Some("api_key") {
+        let label = if stored.is_some() { "Sign in again…" } else { "Sign in…" };
+        if ui.button(label).tip(format!("Opens Pi in a window: type /login there and choose {name}")).clicked() {
+            sign_in();
         }
-        pi_change(opened);
     }
-    let key_label = if has == Some("api_key") { "Replace key" } else { "Add key" };
-    if ui.button(key_label).clicked() {
-        EDIT.with_borrow_mut(|e| (e.key_for, e.key) = (Some(a.id.clone()), String::new()));
+    if base.keyed.is_some() && stored.as_deref() != Some("oauth") {
+        let label = match stored.as_deref() {
+            Some("api_key") => "Replace key",
+            _ => "Add key",
+        };
+        if ui.button(label).clicked() {
+            EDIT.with_borrow_mut(|e| (e.key_for, e.key) = (Some(id.to_owned()), String::new()));
+        }
     }
-    match has {
+    match stored.as_deref() {
         Some("api_key") => status(ui, "Key saved", t.green),
         Some(_) => status(ui, "Signed in", t.green),
-        None => status(ui, "No key or sign-in yet", t.dim),
+        None if from_env => status(ui, &format!("From {}", base.keyed.map_or("", |p| p.env)), t.dim),
+        None => {}
     }
 }
