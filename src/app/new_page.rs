@@ -17,9 +17,37 @@ pub struct NewPage {
     pub thinking: Option<String>,
     /// The permission mode to start in (a `MODES` key); `None`: Supervised.
     pub mode: Option<&'static str>,
+    /// Pictures pasted, dropped or picked: they go with the first message.
+    pub images: Vec<pier::attach::Image>,
+    /// Files and folders named to Pi with the first message (`@path`).
+    pub attached: Vec<pier::attach::Attached>,
+    /// Why a picture could not be added.
+    pub image_problem: Option<String>,
 }
 
 const WIDTH: f32 = 560.0;
+
+impl NewPage {
+    /// Files picked or dropped, and a folder: pictures go with the message, the rest are named to Pi.
+    fn attach(&mut self, files: Vec<PathBuf>, folder: Option<PathBuf>) {
+        let project = |p: &PathBuf| self.folder.clone().unwrap_or_else(|| p.parent().map(PathBuf::from).unwrap_or_default());
+        for path in files {
+            if super::composer::is_picture(&path) {
+                match pier::attach::Image::from_file(&path) {
+                    Ok(image) => self.images.push(image),
+                    Err(e) => self.image_problem = Some(e),
+                }
+            } else {
+                let a = pier::attach::Attached::new(&path, &project(&path), false);
+                self.attached.push(a);
+            }
+        }
+        if let Some(path) = folder {
+            let a = pier::attach::Attached::new(&path, &project(&path), true);
+            self.attached.push(a);
+        }
+    }
+}
 
 /// The folder picker's button: tinted as the settings' dropdowns are, a project's mark (once one is chosen), its name
 /// and a chevron; lit more under the pointer and while its menu is open.
@@ -254,7 +282,16 @@ impl PierApp {
 
                         // Enter starts, Shift+Enter makes a new line, as in the composer.
                         let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                        let mut dropped = Vec::new();
+                        if let Some(problem) = super::composer::take_images_now(ui, &mut page.images, &mut dropped) {
+                            page.image_problem = Some(problem);
+                        }
+                        page.attach(dropped, None);
                         style::card(ui).inner_margin(egui::Margin { left: 12, right: 10, top: 12, bottom: 8 }).show(ui, |ui| {
+                            super::composer::pending_row(ui, &mut page.images, &mut page.attached);
+                            if let Some(problem) = &page.image_problem {
+                                ui.label(RichText::new(problem).small().color(t.red));
+                            }
                             let edit = egui::TextEdit::multiline(&mut page.text)
                                 .hint_text("What should Pi do? Shift+Enter for a new line")
                                 .frame(egui::Frame::NONE)
@@ -272,6 +309,8 @@ impl PierApp {
                             ui.horizontal(|ui| {
                                 // The model and thinking it starts with, as in a conversation's box.
                                 ui.spacing_mut().item_spacing.x = 2.0;
+                                let (files, folder) = super::composer::plus_menu(ui, page.folder.as_deref());
+                                page.attach(files, folder);
                                 ui.scope(|ui| {
                                     // Quiet buttons in small text, as the conversation's box has them.
                                     style::quiet(ui);
@@ -382,6 +421,14 @@ impl PierApp {
                 && !page.text.trim().is_empty()
             {
                 tab.input = page.text;
+                tab.send_when_ready = true;
+            }
+            // Pictures or files alone make a message too.
+            if let Some(tab) = self.ws.active_tab()
+                && !(page.images.is_empty() && page.attached.is_empty())
+            {
+                tab.images = page.images;
+                tab.attached = page.attached;
                 tab.send_when_ready = true;
             }
             if let Some(tab) = self.ws.active_tab()

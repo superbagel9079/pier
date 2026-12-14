@@ -427,6 +427,12 @@ impl eframe::App for PierApp {
             window::pace();
         }
         self.ws.update(Instant::now());
+        // The file view's Wrap lines toggle: kept in the settings.
+        let wrap = pier::settings::WRAP_FILES.load(std::sync::atomic::Ordering::Relaxed);
+        if wrap != self.settings.wrap_files {
+            self.settings.wrap_files = wrap;
+            self.settings_error = pier::settings::save(&pier::settings::path(), &self.settings).err();
+        }
         if self.ws.any_approval_pending() {
             ctx.request_repaint_after(Duration::from_secs(1)); // countdown and expiry without input
         }

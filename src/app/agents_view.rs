@@ -182,7 +182,7 @@ fn detail(ui: &mut egui::Ui, agent: &Agent) {
             facts.push(format!("{:.1}k tokens of context", agent.context as f64 / 1000.0));
         }
         if let Some(m) = &agent.model {
-            facts.push(m.clone());
+            facts.push(super::catalog::model_label(m)); // "claude-sonnet-5-5 · Anthropic (work)"
         }
         if !facts.is_empty() {
             ui.label(RichText::new(facts.join(" · ")).small().color(t.dim));

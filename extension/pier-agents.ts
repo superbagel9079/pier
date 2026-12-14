@@ -424,7 +424,9 @@ async function runAgent(
 						result.usage.cacheWrite += u.cacheWrite ?? 0;
 						result.usage.cost += u.cost?.total ?? 0;
 						result.usage.contextTokens = u.totalTokens ?? result.usage.contextTokens;
-						result.model ||= msg.model;
+						// The model that wrote it: under a role's model (pier/worker), the one it picked.
+						if (msg.provider && msg.model) result.model = `${msg.provider}/${msg.model}`;
+						else result.model ||= msg.model;
 						result.stopReason = msg.stopReason;
 						result.errorMessage = msg.errorMessage;
 					}

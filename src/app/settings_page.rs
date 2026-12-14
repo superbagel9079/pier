@@ -531,6 +531,7 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         corners,
         motion,
         fold_runs,
+        wrap_files,
         send_with_ctrl_enter,
         flash_when_done,
         flash_when_approval,
@@ -807,6 +808,14 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             "Its steps fold into one line: \"Read 2 files, ran 1 command\".",
             Box::new(move |ui| {
                 style::segmented(ui, fold_runs, &[(true, "Fold them"), (false, "Leave them open")]);
+            }),
+        ),
+        row(
+            "conversations",
+            "Long lines in files",
+            "In a file's Source view; its toolbar switches it too.",
+            Box::new(move |ui| {
+                style::segmented(ui, wrap_files, &[(true, "Wrap them"), (false, "Scroll sideways")]);
             }),
         ),
         row(

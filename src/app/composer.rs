@@ -267,9 +267,109 @@ fn take_images(tab: &mut Tab, ui: &egui::Ui) {
     }
 }
 
+/// Images pasted or dropped while the New conversation page shows, ready at once for its first message; why one
+/// could not be read.
+pub(super) fn take_images_now(ui: &egui::Ui, images: &mut Vec<Image>, others: &mut Vec<std::path::PathBuf>) -> Option<String> {
+    let (pasted, dropped) = ui.input(|i| {
+        let pasted: Vec<_> = i
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::PasteImage(img) => Some(img.clone()),
+                _ => None,
+            })
+            .collect();
+        (pasted, i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>())
+    });
+    let mut problem = None;
+    let made = pasted
+        .into_iter()
+        .map(|img| {
+            let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+            Image::from_rgba(img.size[0] as u32, img.size[1] as u32, &rgba)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .chain(dropped.iter().filter(|p| is_picture(p)).map(|path| Image::from_file(path)));
+    others.extend(dropped.iter().filter(|p| !is_picture(p)).cloned());
+    for image in made {
+        match image {
+            Ok(image) => images.push(image),
+            Err(e) => problem = Some(e),
+        }
+    }
+    problem
+}
+
+/// What waits to go with a first message: its pictures (opened full size on a click) and the files and folders named
+/// to Pi, each removable.
+pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: &mut Vec<pier::attach::Attached>) {
+    if images.is_empty() && attached.is_empty() {
+        return;
+    }
+    let t = style::theme(ui);
+    let mut remove = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        for (i, img) in images.iter().enumerate() {
+            let kb = img.bytes.div_ceil(1024);
+            let size = if kb >= 1024 { format!("{:.1} MB", kb as f32 / 1024.0) } else { format!("{kb} KB") };
+            let gone = match img.thumb.as_ref().and_then(|th| thumb_texture(ui, img, th)) {
+                Some(texture) => {
+                    let caption = format!("{} · {size}", img.name);
+                    let (gone, opened) = thumbnail(ui, &texture, THUMB_SIDE, &caption, true);
+                    if opened {
+                        super::viewer::open(ui.ctx(), &img.content.data, caption);
+                    }
+                    gone
+                }
+                None => chip(ui, icons::FILE, t.dim, &format!("{}  {size}", img.name), "Remove this image", true),
+            };
+            if gone {
+                remove = Some(i);
+            }
+        }
+        let mut remove_file = None;
+        for (i, a) in attached.iter().enumerate() {
+            let (icon, color) = kind_look(std::path::Path::new(&a.name), a.folder, &t);
+            if chip(ui, icon, color, a.short(), &format!("{}: Pi gets it as {} (click to remove)", a.name, a.mention()), true) {
+                remove_file = Some(i);
+            }
+        }
+        if let Some(i) = remove_file {
+            attached.remove(i);
+        }
+    });
+    if let Some(i) = remove {
+        images.remove(i);
+    }
+    ui.add_space(4.0);
+}
+
 /// The + menu: files or images (pictures go with the message, other files and folders show as chips and are named
 /// to Pi as `@path` when it is sent).
 fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui) {
+    let (files, folder) = plus_menu(ui, Some(&tab.folder));
+    for path in files {
+        if is_picture(&path) {
+            tab.attach_later(move || Image::from_file(&path));
+        } else {
+            tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, false));
+        }
+    }
+    if let Some(path) = folder {
+        tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, true));
+    }
+}
+
+/// A picture Pi can be sent (by its extension).
+pub(super) fn is_picture(path: &std::path::Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str())
+}
+
+/// The + and its menu (files or images, a folder), its dialogs opened in `dir`: the files and the folder picked.
+pub(super) fn plus_menu(ui: &mut egui::Ui, dir: Option<&std::path::Path>) -> (Vec<std::path::PathBuf>, Option<std::path::PathBuf>) {
     let t = style::theme(ui);
     // A square the send button's size, its tint only under the pointer: the + is the only thing in it.
     let (rect, plus) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
@@ -296,21 +396,17 @@ fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui) {
         (files, folder)
     });
     let (files, folder) = picked.unwrap_or_default();
-    // shortcut: the dialogs block the window while open, like the folder picker.
-    if files {
-        let images = ["png", "jpg", "jpeg", "gif", "webp"];
-        for path in rfd::FileDialog::new().set_directory(&tab.folder).pick_files().unwrap_or_default() {
-            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if images.contains(&ext.as_str()) {
-                tab.attach_later(move || Image::from_file(&path));
-            } else {
-                tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, false));
-            }
+    let dialog = || {
+        let d = rfd::FileDialog::new();
+        match dir {
+            Some(dir) => d.set_directory(dir),
+            None => d,
         }
-    }
-    if folder && let Some(path) = rfd::FileDialog::new().set_directory(&tab.folder).pick_folder() {
-        tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, true));
-    }
+    };
+    // shortcut: the dialogs block the window while open, like the folder picker.
+    let files = if files { dialog().pick_files().unwrap_or_default() } else { Vec::new() };
+    let folder = if folder { dialog().pick_folder() } else { None };
+    (files, folder)
 }
 
 /// The square send button: the place's main button (the accent's 38% tint) with an arrow.
@@ -450,13 +546,14 @@ pub(super) fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, side: 
         big_on_hover(r, texture, caption, radius);
         return (false, clicked);
     }
-    // The × in the corner, on a disc of the card's colour so it reads on any picture.
+    // The × in the corner, on a patch of the card's colour so it reads on any picture: square, slightly rounded or
+    // round, as the Corners setting draws every box.
     let x = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-11.0, 11.0), egui::vec2(18.0, 18.0));
     let xr = ui.interact(x, r.id.with("remove"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let shown = ui.ctx().animate_bool_with_time(r.id.with("x"), hovered || xr.hovered(), 0.12);
     if shown > 0.0 {
         let fill = if xr.hovered() { t.tint(t.red, 0.5) } else { t.card };
-        ui.painter().circle_filled(x.center(), 9.0, fill.gamma_multiply(shown));
+        ui.painter().rect_filled(x, style::radius(ui).min(9), fill.gamma_multiply(shown));
         style::paint_icon(ui, icons::X, x, 12.0, t.fg.gamma_multiply(shown));
     }
     if hovered && !xr.hovered() {

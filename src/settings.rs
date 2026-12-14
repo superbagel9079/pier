@@ -142,6 +142,8 @@ pub struct Settings {
     pub motion: Motion,
     /// A finished run's steps fold into one line.
     pub fold_runs: bool,
+    /// A file's long lines wrap at the pane's edge, rather than scroll sideways.
+    pub wrap_files: bool,
     /// Ctrl+Enter sends and Enter makes a new line (instead of the other way round).
     pub send_with_ctrl_enter: bool,
     pub flash_when_done: bool,
@@ -198,6 +200,7 @@ impl Default for Settings {
             corners: Corners::Square,
             motion: Motion::System,
             fold_runs: true,
+            wrap_files: true,
             send_with_ctrl_enter: false,
             flash_when_done: true,
             flash_when_approval: true,
@@ -236,10 +239,14 @@ pub const LOG_DAYS: [u64; 3] = [1, 7, 30];
 /// The auto-deny delay new Pi processes get (they read it from `PIER_APPROVAL_TIMEOUT_MS`); set from the settings.
 pub static APPROVAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
 
+/// `wrap_files`, where the file view reads it and its toggle changes it (the app saves the change).
+pub static WRAP_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Settings {
     /// Pushes what the core reads to where it reads it.
     pub fn publish(&self) {
         APPROVAL_TIMEOUT_MS.store(self.auto_deny_secs.saturating_mul(1000), Ordering::Relaxed);
+        WRAP_FILES.store(self.wrap_files, Ordering::Relaxed);
         crate::diag::set_level(self.log_level);
     }
 }

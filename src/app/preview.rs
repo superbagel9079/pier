@@ -1007,6 +1007,20 @@ fn preview_features() {
         clicked.run_steps(4);
         save(&mut clicked, "image-viewer-clicked");
     }
+    // The New conversation page with a picture and a file for its first message.
+    shoot("new-attached", egui::vec2(1100.0, 700.0), true, |app| {
+        let picture = sunset();
+        let (w, h) = picture.dimensions();
+        let image = pier::attach::Image::from_rgba(w, h, picture.as_raw()).unwrap();
+        let file = pier::attach::Attached::new(std::path::Path::new("C:/work/blog/notes.md"), std::path::Path::new("C:/work/blog"), false);
+        app.ws.recent = vec!["C:/work/blog".into()];
+        app.new_page = Some(super::new_page::NewPage {
+            folder: Some("C:/work/blog".into()),
+            images: vec![image],
+            attached: vec![file],
+            ..Default::default()
+        });
+    });
     // A pasted picture as a thumbnail, a file and a folder as chips, over the editor.
     shoot("composer-attached", egui::vec2(1100.0, 700.0), true, |app| {
         tabs(true)(app);

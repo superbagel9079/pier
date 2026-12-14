@@ -397,6 +397,15 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[String], named: 
                 if style::icon_button(ui, icons::REFRESH, "Read it again from disk (your unsaved edits are lost)", false).clicked() {
                     page.read();
                 }
+                if page.mode == Mode::Source {
+                    use std::sync::atomic::Ordering;
+                    let wrap = pier::settings::WRAP_FILES.load(Ordering::Relaxed);
+                    let hint =
+                        if wrap { "Wrap lines: on (long lines go on at the edge)" } else { "Wrap lines: off (long lines scroll sideways)" };
+                    if style::icon_button(ui, icons::WRAP_TEXT, hint, wrap).clicked() {
+                        pier::settings::WRAP_FILES.store(!wrap, Ordering::Relaxed);
+                    }
+                }
                 ui.add_space(4.0);
                 let dirty = page.dirty();
                 let just_saved = page.saved_at.is_some_and(|at| now - at < 1.5);
@@ -512,8 +521,10 @@ fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
     let t = style::theme(ui);
     let lang = language(&page.path);
     let markdown = is_markdown(&page.path);
+    let wrap = pier::settings::WRAP_FILES.load(std::sync::atomic::Ordering::Relaxed);
+    let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
     body.show(ui, |ui| {
-        super::style::scrolled(ui, egui::ScrollArea::both().id_salt(("file_source", &page.path)).auto_shrink(false), [true, true], |ui| {
+        super::style::scrolled(ui, scroll.id_salt(("file_source", &page.path)).auto_shrink(false), [!wrap, true], |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 14, top: 10, bottom: 10 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let mono = egui::TextStyle::Monospace.resolve(ui.style());
@@ -522,7 +533,7 @@ fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
                 let lines = page.buffer.lines().count().max(1) + usize::from(page.buffer.ends_with('\n'));
                 let digit = ui.fonts_mut(|f| f.glyph_width(&mono, '0'));
                 let gutter_w = digit * lines.to_string().len().max(2) as f32;
-                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
                     let mut job = if markdown {
                         markdown_job(text.as_str(), mono.clone(), &t)
                     } else if let Some(lang) = lang {
@@ -531,7 +542,7 @@ fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
                     } else {
                         LayoutJob::simple(text.as_str().to_owned(), mono.clone(), t.fg, f32::INFINITY)
                     };
-                    job.wrap.max_width = f32::INFINITY;
+                    job.wrap.max_width = if wrap { width } else { f32::INFINITY };
                     ui.painter().layout_job(job)
                 };
                 ui.horizontal_top(|ui| {
