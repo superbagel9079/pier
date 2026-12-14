@@ -117,6 +117,7 @@ pub fn merge_agent(w: &crate::session::agents::Worktree, message: &str) -> Resul
     }
     let _ = git(&w.repo, &["worktree", "remove", "--force", &w.path.to_string_lossy()]);
     let _ = git(&w.repo, &["branch", "-d", &w.branch]);
+    remove_if_empty(&w.path);
     Ok(if into.is_empty() { "Merged".into() } else { format!("Merged into {into}") })
 }
 
@@ -126,7 +127,15 @@ pub fn discard_agent(w: &crate::session::agents::Worktree) -> Result<(), String>
         git(&w.repo, &["worktree", "remove", "--force", &w.path.to_string_lossy()])?;
     }
     let _ = git(&w.repo, &["worktree", "prune"]);
+    remove_if_empty(&w.path);
     git(&w.repo, &["branch", "-D", &w.branch]).map(|_| ())
+}
+
+/// The folder Pier's worktrees of a repository go in, once its last one is gone.
+fn remove_if_empty(worktree: &Path) {
+    if let Some(parent) = worktree.parent() {
+        let _ = std::fs::remove_dir(parent); // fails, and stays, while it holds anything
+    }
 }
 
 /// What git said went wrong, in a line: its first `fatal:` or `error:` (the cause; the last one is often only
