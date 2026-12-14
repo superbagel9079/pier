@@ -304,6 +304,29 @@ impl Tab {
         }
     }
 
+    /// Sends the last message again, its text and images, after it failed. What the editor holds stays there.
+    pub fn retry(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let Some(last) = self.t.entries.iter().rev().find(|e| e.kind == Kind::User) else { return };
+        let text = last.text.clone();
+        let images: Vec<Image> = last
+            .images
+            .iter()
+            .map(|data| Image {
+                name: "image".into(),
+                bytes: data.len() / 4 * 3,
+                content: crate::pi::protocol::ImageContent { kind: "image", data: data.to_string(), mime_type: image_type(data).into() },
+                thumb: None,
+            })
+            .collect();
+        let draft =
+            (std::mem::replace(&mut self.input, text), std::mem::take(&mut self.attached), std::mem::replace(&mut self.images, images));
+        self.send_input(false);
+        (self.input, self.attached, self.images) = draft;
+    }
+
     /// Sends the editor text: a prompt, or a steer while a run is going.
     /// Refused until Pier's approval extension has reported in: without it, tools would run unasked.
     pub fn submit(&mut self) {
@@ -575,3 +598,13 @@ impl Drop for Tab {
 
 #[cfg(test)]
 mod tests;
+
+/// An image's type from its first bytes, in base64: PNG, JPEG, GIF, WebP.
+fn image_type(base64: &str) -> &'static str {
+    match base64.get(..4) {
+        Some("/9j/") => "image/jpeg",
+        Some("R0lG") => "image/gif",
+        Some("UklG") => "image/webp",
+        _ => "image/png",
+    }
+}

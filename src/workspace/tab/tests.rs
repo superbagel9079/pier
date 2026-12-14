@@ -290,3 +290,23 @@ fn checkpoints_pair_with_their_message_by_text_even_after_stop() {
     drop(tab);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn retry_sends_the_last_message_again_and_keeps_the_draft() {
+    use crate::pi::process::parse_line;
+    let mut tab = Tab::offline("a");
+    let feed = |tab: &mut Tab, line: &str| tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+    feed(
+        &mut tab,
+        r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"TEST"},{"type":"image","data":"/9j/AAAA","mimeType":"image/jpeg"}]}}"#,
+    );
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    tab.input = "half written".into();
+    tab.retry();
+    // Tried (an offline tab has no Pi): the retried message is what came back, with its image; the draft is kept.
+    assert_eq!(tab.input, "half written");
+    assert!(tab.t.entries.iter().any(|e| e.text.starts_with("Cannot send")), "the retry was sent");
+    tab.update(Instant::now());
+    assert!(tab.input.starts_with("TEST"), "the retried text, given back: {:?}", tab.input);
+    assert_eq!(tab.images.last().map(|i| i.content.mime_type.as_str()), Some("image/jpeg"));
+}

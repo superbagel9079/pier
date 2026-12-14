@@ -110,13 +110,16 @@ function roleFor(model: string, request: any): string {
 }
 
 export default function (pi: any) {
-	// Accounts: Pi's provider again, under the account's id and name, with models of its own.
-	const accounts = config().accounts ?? [];
-	if (accounts.length) {
-		const providers = builtinProviders() as any[];
-		for (const account of accounts) {
+	// Accounts: Pi's provider again, under the account's id and name, with models of its own. Read again before each
+	// request: an account added while this Pi runs is known at once.
+	const registered = new Set<string>();
+	let providers: any[] | undefined;
+	const syncAccounts = () => {
+		for (const account of config().accounts ?? []) {
+			if (registered.has(account.id) || !/^[a-z0-9-]+~[a-z0-9-]+$/.test(account.id)) continue;
+			providers ??= builtinProviders() as any[];
 			const base = providers.find((p) => p.id === account.base);
-			if (!base || !/^[a-z0-9-]+~[a-z0-9-]+$/.test(account.id)) continue;
+			if (!base) continue;
 			const id = account.id;
 			const mine = (list: readonly any[]) => list.map((m) => ({ ...m, provider: id }));
 			pi.registerProvider({
@@ -129,8 +132,10 @@ export default function (pi: any) {
 				filterAllModels: (list: any, credential: any) =>
 					mine(base.filterAllModels ? base.filterAllModels(list, credential) : list),
 			});
+			registered.add(id);
 		}
-	}
+	};
+	syncAccounts();
 
 	// Roles: a model for each role set, routing to its models in order.
 	const roles = config().roles ?? {};
@@ -145,6 +150,7 @@ export default function (pi: any) {
 			name: model === "auto" ? "Auto (Pier's roles)" : `Pier's ${model}`,
 			thinkingLevels: LEVELS,
 			async route(request: any, ctx: any) {
+				syncAccounts();
 				const registry = ctx.modelRegistry;
 				const level = request.thinkingLevel;
 				const role = roleFor(model, request);

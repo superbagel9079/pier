@@ -162,6 +162,12 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             ends: std::collections::HashMap::new(),
             review: None,
             target: None,
+            retry_at: (!tab.busy())
+                .then(|| tab.t.entries().iter().rposition(|e| e.kind == Kind::Error))
+                .flatten()
+                .filter(|&i| tab.t.entries()[i..].iter().all(|e| e.kind != Kind::User))
+                .filter(|_| tab.t.entries().iter().any(|e| e.kind == Kind::User)),
+            retry: false,
         };
 
         let heights_id = ui.make_persistent_id(("transcript_heights", tab.id));
@@ -308,12 +314,16 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             let nth = entries[..i].iter().filter(|e| e.kind == Kind::User && e.text.trim() == text).count();
             (text, nth, with_files)
         });
+        let retry = act.retry;
         drop(checkpoints);
         if let Some(id) = restore {
             tab.restore(&id);
         }
         if let Some((text, nth, with_files)) = edit {
             tab.edit_message(&text, nth, with_files);
+        }
+        if retry {
+            tab.retry();
         }
     });
 }
@@ -669,6 +679,9 @@ struct Actions<'a> {
     review: Option<RunEnd>,
     /// The search's current match.
     target: Option<usize>,
+    /// The error Retry goes under: the last one, after the last message, while nothing runs.
+    retry_at: Option<usize>,
+    retry: bool,
 }
 
 /// Where a step's open state is kept: the same from its line and from the search.
@@ -1046,7 +1059,11 @@ The folder's files as they were before this message."),
                 ui.add(egui::Label::new(RichText::new(text).small().weak()).wrap());
             });
         }
-        Kind::Error => error(ui, i, &e.text),
+        Kind::Error => {
+            if error(ui, i, &e.text, act.retry_at == Some(i)) {
+                act.retry = true;
+            }
+        }
         // Offered under the message it was taken before (Restore files…).
         Kind::Checkpoint => {}
     }
@@ -1088,8 +1105,10 @@ fn error_parts(text: &str) -> (String, Option<String>) {
     }
 }
 
-/// An error as a card: its icon, what it says in a sentence, the provider's code, the raw text behind Details.
-fn error(ui: &mut egui::Ui, i: usize, text: &str) {
+/// An error as a card: its icon, what it says in a sentence, the provider's code, the raw text behind Details; Retry
+/// when `retry` (the last message failed). True when Retry was clicked.
+fn error(ui: &mut egui::Ui, i: usize, text: &str, retry: bool) -> bool {
+    let mut clicked = false;
     let t = style::theme(ui);
     let (message, code) = error_parts(text);
     ui.add_space(4.0);
@@ -1104,6 +1123,11 @@ fn error(ui: &mut egui::Ui, i: usize, text: &str) {
                 if let Some(code) = &code {
                     ui.label(RichText::new(format!("Error {code}")).small().color(t.red));
                 }
+                if retry {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        clicked = ui.button("Retry").on_hover_text("Sends your last message again").clicked();
+                    });
+                }
             });
             if message != text.trim() {
                 fold(ui, ui.make_persistent_id((i, "error")), RichText::new("Details").small().weak(), None, |ui| {
@@ -1113,6 +1137,7 @@ fn error(ui: &mut egui::Ui, i: usize, text: &str) {
         },
     );
     ui.add_space(4.0);
+    clicked
 }
 
 #[cfg(test)]
