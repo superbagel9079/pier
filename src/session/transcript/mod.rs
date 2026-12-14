@@ -57,6 +57,15 @@ pub struct Entry {
     /// For a message of the user's: the images sent with it; for a tool's result: the pictures it gave Pi (a
     /// screenshot). Base64, shared, so copies of the entry stay cheap.
     pub images: Vec<std::sync::Arc<str>>,
+    /// For a call of the agents Pi runs (`subagent`): them, as last reported. Shared, so copies stay cheap.
+    pub agents: Option<std::sync::Arc<crate::session::agents::Call>>,
+}
+
+impl Entry {
+    /// A call of the agents Pi runs: a card of its own, shown even in a folded run.
+    pub fn is_agents(&self) -> bool {
+        self.kind == Kind::Tool && self.text.split(' ').next() == Some(crate::session::agents::TOOL)
+    }
 }
 
 impl Entry {
@@ -72,6 +81,7 @@ impl Entry {
             before: None,
             allowed: None,
             images: vec![],
+            agents: None,
         }
     }
 }
@@ -320,6 +330,9 @@ pub fn runs(entries: &[Entry]) -> Vec<Run> {
         }
         let Some(run) = runs.last_mut() else { continue };
         run.end = i + 1;
+        if e.is_agents() {
+            continue; // a card of its own, not a step under the run's summary
+        }
         if is_step(e.kind) && e.kind != Kind::ToolResult {
             run.first_step.get_or_insert(i);
         }
@@ -520,7 +533,17 @@ impl Transcript {
                 let err = message.error_message.as_deref().unwrap_or("provider error");
                 self.push(Kind::Error, err);
             }
+            Event::ToolExecutionUpdate { tool_call_id, tool_name, partial_result: Some(r) }
+                if tool_name == crate::session::agents::TOOL =>
+            {
+                self.set_agents(tool_call_id.as_deref(), &r.details);
+            }
             Event::ToolExecutionEnd { tool_call_id, tool_name, is_error, result } => {
+                if tool_name == crate::session::agents::TOOL
+                    && let Some(r) = result
+                {
+                    self.set_agents(tool_call_id.as_deref(), &r.details);
+                }
                 let patch = result.as_ref().and_then(|r| patch_of(&r.details));
                 let images = result.as_ref().map(|r| r.content.images()).unwrap_or_default();
                 self.tool_result(tool_call_id.as_deref(), tool_name, *is_error, patch, images);
@@ -649,6 +672,9 @@ impl Transcript {
                     }
                 }
                 Ok(HistoryMessage::ToolResult { tool_call_id, tool_name, is_error, details, content }) => {
+                    if tool_name == crate::session::agents::TOOL {
+                        self.set_agents(tool_call_id.as_deref(), &details);
+                    }
                     self.tool_result(tool_call_id.as_deref(), &tool_name, is_error, patch_of(&details), content.images());
                 }
                 Ok(HistoryMessage::Other) => {}
@@ -736,6 +762,14 @@ impl Transcript {
 
     /// A tool finished: marks its call entry and adds a result line tagged with the call id.
     /// An edit's exact patch goes on the result line, where the transcript shows it.
+    /// The agents of a `subagent` call, onto its step.
+    fn set_agents(&mut self, id: Option<&str>, details: &serde_json::Value) {
+        let Some(call) = crate::session::agents::Call::from_details(details) else { return };
+        if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool && id.is_some() && e.tool_id.as_deref() == id) {
+            e.agents = Some(std::sync::Arc::new(call));
+        }
+    }
+
     fn tool_result(&mut self, id: Option<&str>, tool_name: &str, is_error: bool, patch: Option<String>, images: Vec<std::sync::Arc<str>>) {
         if let Some(id) = id
             && let Some(call) = self.entries.iter_mut().rev().find(|e| e.tool_id.as_deref() == Some(id) && e.ok.is_none())

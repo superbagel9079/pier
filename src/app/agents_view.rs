@@ -1,0 +1,243 @@
+//! The agents Pi calls (the `subagent` tool): a card where Pi calls them in the conversation, and a section of their
+//! own in Details, each agent with what it does now, its model and what it cost.
+
+use super::{icons, style};
+use eframe::egui::{self, RichText};
+use pier::session::agents::{Agent, Call, Mode, Status};
+use pier::session::transcript::Entry;
+use pier::workspace::Tab;
+
+/// Height of one agent's row.
+const ROW: f32 = 26.0;
+
+/// A first guess of the card's height, before it is drawn.
+pub fn estimate(e: &Entry) -> f32 {
+    let n = e.agents.as_ref().map_or(1, |c| c.agents.len().max(1));
+    16.0 * 2.0 + 24.0 + 8.0 + ROW * n as f32 + 12.0
+}
+
+/// The card in the conversation: what Pi asked of each agent, where each one is, and its answer once done.
+pub fn card(ui: &mut egui::Ui, tab_id: u64, i: usize, e: &Entry) {
+    let t = style::theme(ui);
+    style::card(ui).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let call = e.agents.as_deref();
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+            style::paint_icon(ui, icons::BOT, rect, 16.0, t.fg);
+            ui.label(style::strong(title(call, e.ok)));
+            if let Some(call) = call {
+                ui.label(RichText::new(note(call)).small().color(t.dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(money(call.cost())).small().color(t.dim));
+                });
+            }
+        });
+        let Some(call) = call else { return };
+        for (k, agent) in call.agents.iter().enumerate() {
+            let id = egui::Id::NULL.with(("agent", tab_id, i, k));
+            let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+            if row(ui, agent, open).clicked() {
+                ui.data_mut(|d| d.insert_temp(id, !open));
+            }
+            if open {
+                detail(ui, agent);
+            }
+        }
+    });
+}
+
+/// "Pi called 3 agents", or while Pi is still writing the call.
+fn title(call: Option<&Call>, ok: Option<bool>) -> String {
+    match call {
+        Some(c) if c.agents.len() == 1 => format!("Pi called {}", c.agents[0].name),
+        Some(c) => format!("Pi called {} agents", c.agents.len()),
+        None if ok == Some(false) => "Pi's call of agents failed".into(),
+        None => "Pi is calling agents…".into(),
+    }
+}
+
+/// How they run, and how many still do.
+fn note(call: &Call) -> String {
+    let how = match call.mode {
+        Mode::Single => "",
+        Mode::Parallel => "in parallel",
+        Mode::Chain => "one after the other",
+    };
+    let running = call.running();
+    let state = if running > 0 { format!("{running} running") } else { String::new() };
+    [how, state.as_str()].iter().filter(|s| !s.is_empty()).map(|s| format!("· {s}")).collect::<Vec<_>>().join(" ")
+}
+
+fn money(cost: f64) -> String {
+    if cost <= 0.0 {
+        String::new()
+    } else if cost < 0.01 {
+        "<$0.01".into()
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
+/// Its state as an icon: a spinner while it runs.
+fn state_icon(ui: &mut egui::Ui, agent: &Agent) {
+    let t = style::theme(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    match agent.status {
+        Status::Running => style::spinner(ui, rect, 12.0, t.dim),
+        Status::Done => style::paint_icon(ui, icons::CHECK, rect, 14.0, t.green),
+        Status::Failed => style::paint_icon(ui, icons::CIRCLE_X, rect, 14.0, t.red),
+        Status::Waiting => {
+            ui.painter().circle_stroke(rect.center(), 4.0, egui::Stroke::new(1.0, t.dim));
+        }
+    }
+}
+
+/// What it does, did, or why it failed: one line.
+fn line(agent: &Agent) -> String {
+    let text = match agent.status {
+        Status::Failed => agent.error.clone().unwrap_or_else(|| "failed".into()),
+        Status::Done if !agent.said.is_empty() => agent.said.clone(),
+        Status::Waiting => "waiting for the one before".into(),
+        _ if !agent.doing.is_empty() => agent.doing.clone(),
+        _ => agent.task.clone(),
+    };
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_owned()
+}
+
+/// The model's short name: its id without the provider.
+fn short_model(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
+}
+
+/// One agent: state, name, what it does, its model. A click shows what it was asked and what it said.
+fn row(ui: &mut egui::Ui, agent: &Agent, open: bool) -> egui::Response {
+    let t = style::theme(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let lit = style::hover_fade(ui, &response, response.hovered());
+    if lit > 0.0 || open {
+        ui.painter().rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), style::radius(ui), t.wash(0.05 * lit.max(f32::from(open))));
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.spacing_mut().item_spacing.x = 8.0;
+    state_icon(&mut child, agent);
+    child.label(RichText::new(&agent.name).color(t.fg));
+    let model = agent.model.as_deref().map(short_model).unwrap_or_default().to_owned();
+    let small = egui::TextStyle::Small.resolve(child.style());
+    let right = child.painter().layout_no_wrap(model, small.clone(), t.dim);
+    let room = (rect.right() - child.cursor().left() - right.size().x - 12.0).max(0.0);
+    let text = style::faded(&child, &line(agent), small, t.dim, room);
+    child.label(egui::WidgetText::Galley(text));
+    child.painter().galley(egui::pos2(rect.right() - right.size().x, rect.center().y - right.size().y / 2.0), right, t.dim);
+    response
+}
+
+/// Unfolded: what it was asked, then its answer.
+fn detail(ui: &mut egui::Ui, agent: &Agent) {
+    let t = style::theme(ui);
+    ui.indent("agent detail", |ui| {
+        ui.add_space(2.0);
+        if !agent.task.is_empty() {
+            ui.label(RichText::new("Asked").small().color(t.dim));
+            ui.label(&agent.task);
+        }
+        let answer = if agent.said.is_empty() { agent.error.clone().unwrap_or_default() } else { agent.said.clone() };
+        if !answer.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(if agent.status == Status::Done { "Answered" } else { "Said last" }).small().color(t.dim));
+            ui.label(answer);
+        }
+        let mut facts = vec![];
+        if agent.turns > 0 {
+            facts.push(format!("{} turn{}", agent.turns, if agent.turns == 1 { "" } else { "s" }));
+        }
+        if agent.context > 0 {
+            facts.push(format!("{:.1}k tokens of context", agent.context as f64 / 1000.0));
+        }
+        if let Some(m) = &agent.model {
+            facts.push(m.clone());
+        }
+        if !facts.is_empty() {
+            ui.label(RichText::new(facts.join(" · ")).small().color(t.dim));
+        }
+        ui.add_space(4.0);
+    });
+}
+
+/// Details' section: the agents of this conversation, the latest call first, each with its model and cost.
+pub fn section(tab: &Tab, ui: &mut egui::Ui) {
+    let calls: Vec<&Call> = tab.t.entries().iter().rev().filter_map(|e| e.agents.as_deref()).collect();
+    if calls.is_empty() {
+        return;
+    }
+    let t = style::theme(ui);
+    let all: Vec<&Agent> = calls.iter().flat_map(|c| c.agents.iter()).collect();
+    let running = all.iter().filter(|a| a.status == Status::Running).count();
+    let note = if running > 0 { format!("{} · {running} running", all.len()) } else { all.len().to_string() };
+    super::info::section(ui, "Agents", &note, |ui| {
+        // The latest call's agents, then a line for the earlier ones.
+        let latest = calls[0];
+        for agent in &latest.agents {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                state_icon(ui, agent);
+                ui.label(RichText::new(&agent.name).color(t.fg));
+                if let Some(m) = &agent.model {
+                    let small = egui::TextStyle::Small.resolve(ui.style());
+                    let tag = egui::TextFormat { background: t.wash(0.07), ..egui::TextFormat::simple(small, t.dim) };
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&format!(" {} ", short_model(m)), 0.0, tag);
+                    ui.label(job);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(money(agent.cost)).small().color(t.dim));
+                });
+            });
+            let doing = line(agent);
+            if agent.status == Status::Running && !doing.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    let small = egui::TextStyle::Small.resolve(ui.style());
+                    let g = style::faded(ui, &doing, small, t.dim, ui.available_width());
+                    ui.label(egui::WidgetText::Galley(g));
+                });
+            }
+        }
+        let earlier: Vec<&Agent> = calls[1..].iter().flat_map(|c| c.agents.iter()).collect();
+        if !earlier.is_empty() {
+            let cost: f64 = earlier.iter().map(|a| a.cost).sum();
+            let cost = money(cost);
+            let cost = if cost.is_empty() { String::new() } else { format!(" · {cost}") };
+            ui.label(RichText::new(format!("{} earlier in this conversation{cost}", earlier.len())).small().color(t.dim));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_is_titled_and_noted() {
+        let agent = |name: &str, status| Agent {
+            name: name.into(),
+            task: String::new(),
+            status,
+            model: None,
+            cost: 0.0,
+            context: 0,
+            turns: 0,
+            doing: String::new(),
+            said: String::new(),
+            error: None,
+        };
+        let call = Call { mode: Mode::Parallel, agents: vec![agent("scout", Status::Done), agent("worker", Status::Running)] };
+        assert_eq!(title(Some(&call), None), "Pi called 2 agents");
+        assert_eq!(note(&call), "· in parallel · 1 running");
+        assert_eq!(title(None, None), "Pi is calling agents…");
+        assert_eq!((money(0.0), money(0.004), money(0.123)), (String::new(), "<$0.01".into(), "$0.12".into()));
+        assert_eq!(short_model("anthropic/claude-haiku-4-5"), "claude-haiku-4-5");
+    }
+}

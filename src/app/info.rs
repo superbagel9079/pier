@@ -157,6 +157,7 @@ pub fn show(ws: &mut Workspace, ui: &mut egui::Ui, new_page: bool, current: Opti
                 let pending = ws.any_approval_pending();
                 match tab.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
                     Some(tab) => {
+                        super::agents_view::section(tab, ui);
                         files(tab, ui);
                         context(tab, ui);
                         extensions(tab, ui);

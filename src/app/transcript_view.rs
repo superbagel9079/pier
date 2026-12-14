@@ -28,6 +28,7 @@ struct Heights {
 fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
     let lines: usize = e.text.lines().map(|l| l.chars().count().div_ceil(chars_per_line).max(1)).sum::<usize>().max(1);
     match e.kind {
+        Kind::Tool if e.is_agents() => super::agents_view::estimate(e),
         Kind::ToolResult if !e.images.is_empty() => SHOT_H + 8.0,
         Kind::Thinking | Kind::Tool | Kind::ToolResult => row,
         // Shown under its message, not as a line of its own.
@@ -61,7 +62,9 @@ fn places(ui: &egui::Ui, tab_id: u64, entries: &[Entry], runs: &[Run], live: boo
         let working = live && r == runs.len() - 1;
         let open = working || ui.data(|d| d.get_temp::<bool>(run_id(tab_id, run.user))).unwrap_or(!fold);
         for (i, e) in entries.iter().enumerate().take(run.end).skip(run.user + 1) {
-            places[i] = if Some(i) == run.first_step && !working {
+            places[i] = if e.is_agents() {
+                Place::Shown // the agents Pi called: a card that stays, folded run or not
+            } else if Some(i) == run.first_step && !working {
                 Place::Summary { run: r, open }
             } else if (is_step(e.kind) && !open) || (e.kind == Kind::ToolResult && e.diff.is_none() && e.images.is_empty()) {
                 Place::Hidden
@@ -78,16 +81,65 @@ pub(super) fn confirm_id(tab_id: u64) -> egui::Id {
     egui::Id::NULL.with(("restore_confirm", tab_id))
 }
 
-/// A spinner and a line in the middle of the conversation, while there is nothing to show yet.
-fn waiting_for_pi(ui: &mut egui::Ui, what: &str) {
+/// While there is nothing to show yet, a card in the middle: the project's mark, what opens (the conversation's
+/// title, or a new one), where and how old, and a thin bar running under it.
+fn waiting_for_pi(ui: &mut egui::Ui, tab: &Tab) {
     let t = style::theme(ui);
     let rect = ui.max_rect();
-    let at = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.4);
-    let text = ui.painter().layout_no_wrap(what.to_owned(), egui::TextStyle::Body.resolve(ui.style()), t.dim);
-    let total = 16.0 + 8.0 + text.size().x;
-    let spin = egui::Rect::from_center_size(egui::pos2(at.x - total / 2.0 + 8.0, at.y), egui::vec2(16.0, 16.0));
-    style::spinner(ui, spin, 14.0, t.dim);
-    ui.painter().galley(egui::pos2(spin.right() + 8.0, at.y - text.size().y / 2.0), text, t.dim);
+    let painter = ui.painter();
+    // A size up from the conversation's text: it is the only thing on the page.
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let heading = egui::FontId::new(body.size * 1.3, body.family.clone());
+    let folder = super::folder_name(&tab.folder);
+    let (title, detail) = match &tab.opening {
+        Some((title, modified, bytes)) => {
+            let when = modified.elapsed().map(|d| super::ago(d.as_secs())).unwrap_or_default();
+            (title.clone(), format!("{folder}  ·  {when}  ·  {} KB  ·  opening", bytes.div_ceil(1024)))
+        }
+        None => ("New conversation".to_owned(), format!("{folder}  ·  starting Pi")),
+    };
+    let room = (rect.width() - 48.0).clamp(120.0, 520.0);
+    let mut job = egui::text::LayoutJob::single_section(title, egui::TextFormat::simple(heading, t.fg));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    job.halign = egui::Align::Center;
+    let title = painter.layout_job(job);
+    let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat::simple(body, t.dim));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    job.halign = egui::Align::Center;
+    let detail = painter.layout_job(job);
+
+    const MARK: f32 = 48.0;
+    const BAR: f32 = 4.0;
+    let height = MARK + 16.0 + title.size().y + 6.0 + detail.size().y + 20.0 + BAR;
+    let x = rect.center().x;
+    // In the middle of the conversation's room, composer left out.
+    let mut y = rect.top() + ((rect.height() - height) / 2.0).max(16.0);
+    let mark = egui::Rect::from_center_size(egui::pos2(x, y + MARK / 2.0), egui::vec2(MARK, MARK));
+    if pier::recent::is_no_folder(&tab.folder) {
+        style::paint_icon(ui, icons::MESSAGE_SQUARE, mark, 32.0, t.dim);
+    } else {
+        style::paint_folder_mark(painter, mark, &tab.folder, 9);
+    }
+    y += MARK + 16.0;
+    painter.galley(egui::pos2(x, y), title.clone(), t.fg);
+    y += title.size().y + 6.0;
+    painter.galley(egui::pos2(x, y), detail.clone(), t.dim);
+    y += detail.size().y + 20.0;
+    // The bar: a track, and a third of it running across, eased at both ends.
+    let track = egui::Rect::from_center_size(egui::pos2(x, y + BAR / 2.0), egui::vec2(220.0, BAR));
+    painter.rect_filled(track, 2, t.wash(0.08));
+    let time = ui.input(|i| i.time);
+    let k = ((time % 1.3) / 1.3) as f32;
+    let k = k * k * (3.0 - 2.0 * k);
+    let run = track.width() / 3.0;
+    let left = track.left() - run + (track.width() + run) * k;
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(left.max(track.left()), track.top()),
+        egui::pos2((left + run).min(track.right()), track.bottom()),
+    );
+    if bar.width() > 0.0 {
+        painter.rect_filled(bar, 2, t.accent);
+    }
     ui.ctx().request_repaint();
 }
 
@@ -122,8 +174,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
         // Pi starting, or a conversation's history on its way: said in the middle, not an empty page.
         let starting = tab.mode().is_none() && tab.t.state() != pier::session::state::State::Crashed;
         if entries.is_empty() && (starting || tab.t.awaiting_history) {
-            let what = if tab.t.awaiting_history { "Opening the conversation…" } else { "Starting Pi…" };
-            waiting_for_pi(ui, what);
+            waiting_for_pi(ui, tab);
             ui.data_mut(|d| d.insert_temp(heights_id, heights));
             return;
         }
@@ -277,6 +328,14 @@ pub(super) fn current_step(entries: &[Entry]) -> Option<String> {
     let e = entries.iter().rev().find(|e| e.kind == Kind::Tool)?;
     if e.ok.is_some() {
         return None;
+    }
+    if e.is_agents() {
+        let running = e.agents.as_ref().map_or(0, |c| c.running());
+        return Some(match running {
+            0 => "Calling agents".into(),
+            1 => "1 agent working".into(),
+            n => format!("{n} agents working"),
+        });
     }
     let (name, target) = tool_summary(&e.text);
     Some(format!("{} {target}", verb_now(name)).trim().to_owned())
@@ -923,6 +982,7 @@ The folder's files as they were before this message."),
             let id = step_id(act.tab_id, i);
             step(ui, id, (icons::LIGHTBULB, false), header, None, !e.text.trim().is_empty(), |ui| thought(ui, id, &e.text));
         }
+        Kind::Tool if e.is_agents() => super::agents_view::card(ui, act.tab_id, i, e),
         Kind::Tool => {
             let (name, target) = tool_summary(&e.text);
             // Running: normal text; done: grey; failed or denied: red.

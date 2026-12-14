@@ -1,0 +1,185 @@
+//! The agents Pi calls: each one a separate `pi` run (the `subagent` extension, from Pi's examples), reported in the
+//! tool's details as it goes (`tool_execution_update`) and when it ends. Only what Pier shows of them.
+
+use serde_json::Value;
+
+/// The tool whose details carry the agents.
+pub const TOOL: &str = "subagent";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+}
+
+/// One agent of a call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Agent {
+    /// Its definition's name: scout, planner, worker…
+    pub name: String,
+    /// What it was asked.
+    pub task: String,
+    pub status: Status,
+    /// `provider/id`, or the id alone.
+    pub model: Option<String>,
+    /// US dollars, so far.
+    pub cost: f64,
+    /// Tokens in its context at its last answer.
+    pub context: u64,
+    pub turns: u64,
+    /// What it does now (`read src/config.rs`), or did last.
+    pub doing: String,
+    /// The last thing it said: its answer, once done.
+    pub said: String,
+    /// Why it failed, when it did.
+    pub error: Option<String>,
+}
+
+/// How the agents of one call were run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Single,
+    Parallel,
+    /// One after the other, each given the last one's answer.
+    Chain,
+}
+
+/// The agents of one `subagent` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub mode: Mode,
+    pub agents: Vec<Agent>,
+}
+
+impl Call {
+    /// From the tool's details: `{ mode, results: [...] }`. `None` when they are not that.
+    pub fn from_details(details: &Value) -> Option<Self> {
+        let results = details.get("results")?.as_array()?;
+        let mode = match details.get("mode").and_then(Value::as_str) {
+            Some("parallel") => Mode::Parallel,
+            Some("chain") => Mode::Chain,
+            _ => Mode::Single,
+        };
+        Some(Self { mode, agents: results.iter().map(agent).collect() })
+    }
+
+    pub fn running(&self) -> usize {
+        self.agents.iter().filter(|a| a.status == Status::Running).count()
+    }
+
+    pub fn cost(&self) -> f64 {
+        self.agents.iter().map(|a| a.cost).sum()
+    }
+}
+
+fn agent(r: &Value) -> Agent {
+    let text = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let usage = |k: &str| r.get("usage").and_then(|u| u.get(k));
+    let failed = r.get("exitCode").and_then(Value::as_i64).is_some_and(|c| c != 0)
+        || matches!(r.get("stopReason").and_then(Value::as_str), Some("error" | "aborted"));
+    let status = match r.get("status").and_then(Value::as_str) {
+        Some("pending") => Status::Waiting,
+        Some("running") => Status::Running,
+        Some("failed" | "aborted") => Status::Failed,
+        Some("completed") => Status::Done,
+        // Older versions: no status; still running until it has an exit code.
+        _ if failed => Status::Failed,
+        _ if r.get("exitCode").is_some_and(|c| !c.is_null()) => Status::Done,
+        _ => Status::Running,
+    };
+    let messages = r.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let error = r.get("errorMessage").and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_owned);
+    Agent {
+        name: Some(text("agent")).filter(|n| !n.is_empty()).unwrap_or_else(|| "agent".into()),
+        task: text("task"),
+        status,
+        model: r.get("model").and_then(Value::as_str).map(str::to_owned),
+        cost: usage("cost").and_then(Value::as_f64).unwrap_or(0.0),
+        context: usage("contextTokens").and_then(Value::as_u64).unwrap_or(0),
+        turns: usage("turns").and_then(Value::as_u64).unwrap_or(0),
+        doing: doing(messages),
+        said: said(messages),
+        error,
+    }
+}
+
+/// Its last tool call, as a step line says it (`read src/config.rs`).
+fn doing(messages: &[Value]) -> String {
+    for m in messages.iter().rev().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+        let parts = m.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        if let Some(call) = parts.iter().rev().find(|p| p.get("type").and_then(Value::as_str) == Some("toolCall")) {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
+            let args = call.get("arguments").map(Value::to_string).unwrap_or_default();
+            let line = format!("{name} {args}");
+            let (verb, target) = super::transcript::tool_summary(&line);
+            return format!("{verb} {target}").trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+/// The text of its last answer.
+fn said(messages: &[Value]) -> String {
+    for m in messages.iter().rev().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+        let parts = m.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        if let Some(t) = parts
+            .iter()
+            .rev()
+            .find_map(|p| (p.get("type").and_then(Value::as_str) == Some("text")).then(|| p.get("text")?.as_str()).flatten())
+            && !t.trim().is_empty()
+        {
+            return t.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_parallel_call_says_each_agent() {
+        let details = json!({
+            "mode": "parallel",
+            "isError": false,
+            "results": [
+                {
+                    "agent": "scout", "task": "find the config readers", "status": "completed", "exitCode": 0,
+                    "model": "anthropic/claude-haiku-4-5",
+                    "usage": { "cost": 0.012, "contextTokens": 8000, "turns": 3 },
+                    "messages": [
+                        { "role": "assistant", "content": [{ "type": "toolCall", "name": "read", "arguments": { "path": "src/config.rs" } }] },
+                        { "role": "assistant", "content": [{ "type": "text", "text": "Four files read it." }] }
+                    ]
+                },
+                {
+                    "agent": "worker", "task": "fix it", "status": "running", "exitCode": null,
+                    "usage": { "cost": 0.02 },
+                    "messages": [{ "role": "assistant", "content": [{ "type": "toolCall", "name": "bash", "arguments": { "command": "cargo check" } }] }]
+                }
+            ]
+        });
+        let call = Call::from_details(&details).unwrap();
+        assert_eq!(call.mode, Mode::Parallel);
+        assert_eq!(call.running(), 1);
+        assert!((call.cost() - 0.032).abs() < 1e-9);
+        let [scout, worker] = &call.agents[..] else { panic!("two agents") };
+        assert_eq!((scout.name.as_str(), scout.status, scout.turns), ("scout", Status::Done, 3));
+        assert_eq!(scout.doing, "read src/config.rs");
+        assert_eq!(scout.said, "Four files read it.");
+        assert_eq!((worker.status, worker.doing.as_str()), (Status::Running, "bash cargo check"));
+    }
+
+    #[test]
+    fn a_failed_agent_and_other_details() {
+        let failed = json!({ "results": [{ "agent": "worker", "exitCode": 1, "errorMessage": "no key" }] });
+        let call = Call::from_details(&failed).unwrap();
+        assert_eq!((call.mode, call.agents[0].status), (Mode::Single, Status::Failed));
+        assert_eq!(call.agents[0].error.as_deref(), Some("no key"));
+        assert_eq!(Call::from_details(&json!({ "patch": "…" })), None);
+    }
+}

@@ -109,6 +109,14 @@ pub enum Event {
     MessageEnd {
         message: Message,
     },
+    /// A tool's progress while it runs (the agents Pi called report theirs).
+    ToolExecutionUpdate {
+        #[serde(default)]
+        tool_call_id: Option<String>,
+        tool_name: String,
+        #[serde(default)]
+        partial_result: Option<ToolOutcome>,
+    },
     ToolExecutionEnd {
         #[serde(default)]
         tool_call_id: Option<String>,
