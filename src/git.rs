@@ -60,6 +60,7 @@ pub struct GraphRow {
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.envs(crate::pi::process::git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -502,6 +503,17 @@ error: failed to push some refs"
         assert_eq!(forge("https://codeberg.org/o/r"), Some("Forgejo"));
         assert_eq!(forge("https://github.com/o/r"), Some("GitHub"));
         assert!(valid_branch("feat/cafe") && !valid_branch("a b") && !valid_branch("-x") && !valid_branch("a..b"));
+    }
+
+    #[test]
+    fn a_bare_repository_in_the_folder_is_not_used() {
+        // A folder made a bare repository (its `config` could name an fsmonitor script): Pier's git refuses it.
+        let dir = std::env::temp_dir().join(format!("pier-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "--bare", "."]).unwrap();
+        assert!(git(&dir, &["rev-parse", "--git-dir"]).is_err(), "safe.bareRepository=explicit");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

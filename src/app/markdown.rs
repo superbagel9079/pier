@@ -223,7 +223,9 @@ pub(super) fn file_named(ui: &egui::Ui, code: &str) -> Option<std::path::PathBuf
         return found;
     }
     let path = root.join(name);
-    let found = (path.is_file() && super::files_view::inside(&root, &path)).then_some(path);
+    // Inside first: it reads the name before the disk, and touching `\\host\share\x` would send the user's
+    // credentials to that host just for showing the answer.
+    let found = (super::files_view::inside(&root, &path) && path.is_file()).then_some(path);
     ui.data_mut(|d| d.insert_temp(key, (now, found.clone())));
     found
 }

@@ -111,6 +111,10 @@ const cases = [
   ["powershell", { command: "Get-ChildItem . > $null" }, "in"],
   ["mcp__github__create_issue", { title: "x" }, "unchecked"],
   ["mcp__fs__run", { path: ".", script: "rm -rf ~" }, "unchecked"],
+  ["subagent", { agent: "worker", task: "x" }, "in"],
+  ["subagent", { agent: "worker", task: "x", cwd: "sub" }, "in"],
+  ["subagent", { tasks: [{ agent: "worker", task: "x", cwd: String.raw`C:\Users\x\Startup` }] }, "out"],
+  ["subagent", { chain: [{ agent: "worker", task: "x", cwd: ".." }] }, "out"],
 ];
 for (const [tool, input, expect] of cases) {
   const { env, result } = await call(tool, input);
@@ -437,6 +441,7 @@ for (const [command, offer] of [
   ["cargo test --release", "cargo test"],
   ["git log HEAD", "git log"],
   ["git diff -- .git/config", null],
+  ["git grep foo", null],
 ]) {
   r = await call("bash", { command });
   check(r.env?.allowAs === offer, `always allow ${JSON.stringify(command)} -> ${JSON.stringify(offer)} (got ${JSON.stringify(r.env?.allowAs)})`);
@@ -452,6 +457,29 @@ for (const command of ["git log HEAD", "git diff --stat", "cp a.txt b.txt"]) {
   m = await modeCall("bash", { command });
   check(!m.asked, `allowlist: ${JSON.stringify(command)} still passes`);
 }
+// An option that names a program to run asks, whatever the list says; the same commands without it still pass.
+writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: ["git grep", "go build", "go vet", "go test", "cargo metadata", "npm test", "find"] }));
+for (const command of [
+  "git grep -Onode console",
+  "git grep -iOnode x",
+  "git grep --open-files-in-pager=node x",
+  "git grep --op=node x",
+  "git grep --untracked -Obash RAN",
+  "go build -toolexec=./x.bat",
+  "go vet -vettool=./x.exe",
+  "go test -exec ./x",
+  "cargo metadata --config evil.toml",
+  "npm test --script-shell=./x.bat",
+  "find . -exec rm",
+]) {
+  m = await modeCall("bash", { command });
+  check(m.asked, `allowlist: ${JSON.stringify(command)} asks`);
+}
+for (const command of ["git grep foo", "git grep -o foo", "go build ./...", "npm test"]) {
+  m = await modeCall("bash", { command });
+  check(!m.asked, `allowlist: ${JSON.stringify(command)} still passes`);
+}
+writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: ["cp", "git diff", "git log"] }));
 // Allowed by "git diff" without a dialog: a risky command never would be.
 m = await modeCall("bash", { command: "git diff --outline" });
 check(!m.asked, "--outline is not mistaken for --output");

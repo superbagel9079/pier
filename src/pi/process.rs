@@ -133,7 +133,8 @@ fn extension_file(name: &str, source: &str) -> std::io::Result<PathBuf> {
 const GIT_HARDENING: [(&str, &str); 2] = [("safe.bareRepository", "explicit"), ("core.fsmonitor", "false")];
 
 /// The `GIT_CONFIG_*` variables that add `GIT_HARDENING` after the `count` entries the user's environment may set.
-fn git_hardening_env(count: Option<&str>) -> Vec<(String, String)> {
+/// Pier's own git takes them too: the branch chip runs `git status` in any folder opened, before Pi does anything.
+pub(crate) fn git_hardening_env(count: Option<&str>) -> Vec<(String, String)> {
     let first = count.and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0);
     let mut vars = vec![("GIT_CONFIG_COUNT".to_owned(), (first + GIT_HARDENING.len()).to_string())];
     for (i, (key, value)) in GIT_HARDENING.iter().enumerate() {

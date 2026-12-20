@@ -54,6 +54,10 @@ const RISKS: [RegExp, string][] = [
 	// git takes any unambiguous start of a long option: `--outp=x` is `--output=x`.
 	[/--output\b|(?:^|\s)--ou(?:t(?:p(?:ut?)?)?)?(?=[=\s]|$)|\bdd\s+[^\n]*\bof=|\b(mkfs|format)\b/i, "writes to a file or a disk"],
 	[/\b(shutdown|Restart-Computer|Stop-Computer|reboot)\b/i, "stops the machine"],
+	// An option naming a program to run: `git grep -O<prog>` (grouped as `-iO<prog>`, or `--op…`, git's abbreviation
+	// of --open-files-in-pager) runs it on the files found; go's -toolexec, -vettool and -exec, cargo's --config (a
+	// runner or a wrapper), npm's --script-shell and find's -exec run what they name.
+	[/\b[gG][iI][tT]\b[^\n]*\sgrep\b[^\n]*\s(-[a-zA-Z]*O|--op)|\s--?(toolexec|vettool|exec|execdir|script-shell)\b|\s--config\b/, "runs a program its arguments name"],
 ];
 // Same set as Pi's own path normalization.
 const UNICODE_SPACES = /[  -​  　﻿]/g;
@@ -156,6 +160,11 @@ function outsideTargets(toolName: string, input: Record<string, unknown>, cwd: s
 	if ((toolName === "write" || toolName === "edit") && typeof input.path === "string") {
 		return isOutside(cwd, input.path) ? [input.path] : [];
 	}
+	// Pier's agents: each agent judges "inside" by its own folder, so a folder the model picks moves that line.
+	if (toolName === "subagent") {
+		const steps = [input, ...(Array.isArray(input.tasks) ? input.tasks : []), ...(Array.isArray(input.chain) ? input.chain : [])];
+		return steps.map((s: any) => s?.cwd).filter((d): d is string => typeof d === "string" && isOutside(cwd, d));
+	}
 	return null;
 }
 
@@ -254,7 +263,8 @@ const LISTERS = new Set(["ls", "dir", "pwd", "get-childitem", "gci", "get-locati
 // any script of package.json): those are not offered, the user can still add them to the list by hand.
 // Building and testing run the project's own code: offering them is the user's choice of trust in that code.
 const SUBCOMMANDS: Record<string, string[]> = {
-	git: ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog", "grep"],
+	// Not `grep`: `git grep -O<program>` runs that program.
+	git: ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"],
 	cargo: ["build", "check", "test", "clippy", "fmt", "doc", "bench", "tree", "metadata"],
 	npm: ["test", "ls", "outdated"],
 	pnpm: ["test", "ls", "outdated"],

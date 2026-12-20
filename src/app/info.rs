@@ -344,15 +344,35 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
     }
     let mut go = None;
     let mut answer = None;
+    // When a row goes, the next one slides under the pointer: every row waits ARM_DELAY again before taking a click.
+    let now = Instant::now();
+    let rows: Vec<&str> = ws.tabs.iter().filter_map(|tab| tab.t.approvals().front().map(|a| a.id.as_str())).collect();
+    let rows_id = egui::Id::NULL.with("waiting rows");
+    let key = egui::Id::NULL.with(&rows);
+    let since = match ui.data(|d| d.get_temp::<(egui::Id, Instant)>(rows_id)) {
+        Some((k, since)) if k == key => since,
+        _ => {
+            ui.data_mut(|d| d.insert_temp(rows_id, (key, now)));
+            now
+        }
+    };
+    let settled = now >= since + pier::session::transcript::ARM_DELAY;
+    if !settled {
+        ui.ctx().request_repaint_after(since + pier::session::transcript::ARM_DELAY - now);
+    }
     section(ui, "Waiting for you", &count.to_string(), |ui| {
         let t = style::theme(ui);
         for (i, tab) in ws.tabs.iter().enumerate() {
             let Some(a) = tab.t.approvals().front() else { continue };
-            let armed = tab.t.can_answer(Instant::now());
+            // Allowed from here only when the row shows all there is to read: one short line, no red warning.
+            let whole = !a.message.contains('\n') && a.message.chars().count() <= 60;
+            let plain = whole && a.risks.is_empty() && a.outside.is_none() && !a.unchecked && a.connect.is_none();
+            let armed = settled && tab.t.can_answer(now);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if answer_button(ui, icons::CHECK, t.fg, "Allow", armed) {
+                    let allow_hint = if plain { "Allow" } else { "Open the conversation to allow: there is more to read" };
+                    if answer_button(ui, icons::CHECK, t.fg, allow_hint, armed && plain) {
                         answer = Some((i, a.id.clone(), true));
                     }
                     if answer_button(ui, icons::X, t.red, "Deny", armed) {
@@ -366,6 +386,10 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             let title = ui.add(egui::Label::new(super::approvals::heading(a)).wrap().sense(egui::Sense::click()));
+                            if !a.message.is_empty() {
+                                let line = a.message.lines().next().unwrap_or_default();
+                                ui.add(egui::Label::new(RichText::new(line).small().monospace().color(t.link)).truncate());
+                            }
                             let left = a
                                 .deadline
                                 .map(|d| format!(" · {} s", d.saturating_duration_since(Instant::now()).as_secs()))

@@ -199,8 +199,9 @@ fn quiet(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Pier's own git runner: never a credential prompt in a check that runs by itself in the background.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    quiet(Path::new("git"), dir, args)
+    crate::git::git(dir, args)
 }
 
 /// Cargo: on PATH, or where rustup puts it.

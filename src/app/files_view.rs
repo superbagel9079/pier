@@ -891,6 +891,9 @@ mod tests {
         assert!(!inside_by_name(f, Path::new("src/../../app2/x.rs")));
         assert!(!inside_by_name(f, Path::new("C:/work/app2/x.rs")));
         assert!(!inside_by_name(f, Path::new("C:/Windows/System32/drivers/etc/hosts")));
+        // A network path is refused by its name alone, before anything asks the disk (and so the host).
+        assert!(!inside_by_name(f, Path::new(r"\\evil.example\s\a.md")));
+        assert!(!inside_by_name(f, Path::new("//evil.example/s/a.md")));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! of them.
 
 use serde_json::Value;
+use std::path::Path;
 
 /// The tool whose details carry the agents.
 pub const TOOL: &str = "subagent";
@@ -148,9 +149,16 @@ fn files(messages: &[Value]) -> Vec<String> {
     out
 }
 
+/// Only what Pier's agents extension makes: Merge and Discard pass these to git (`branch -D`, `worktree remove
+/// --force`), and a session file or another extension must not make them name the user's own branch or folder.
 fn worktree(w: &Value) -> Option<Worktree> {
     let text = |k: &str| w.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    Some(Worktree { path: text("path")?.into(), branch: text("branch")?, base: text("base")?, repo: text("repo")?.into() })
+    let w = Worktree { path: text("path")?.into(), branch: text("branch")?, base: text("base")?, repo: text("repo")?.into() };
+    let ours = w.branch.starts_with("pier/")
+        && crate::git::valid_branch(&w.branch)
+        && w.base.bytes().all(|b| b.is_ascii_hexdigit())
+        && w.path.parent().and_then(Path::parent).is_some_and(|p| p.ends_with(Path::new("pier").join("worktrees")));
+    ours.then_some(w)
 }
 
 /// Its last tool call, as a step line says it (`read src/config.rs`).
@@ -206,7 +214,7 @@ mod tests {
                 },
                 {
                     "agent": "worker", "task": "fix it", "status": "running", "exitCode": null,
-                    "worktree": { "path": "C:/wt/worker-1", "branch": "pier/worker-1", "base": "abc", "repo": "C:/repo" },
+                    "worktree": { "path": "C:/x/pier/worktrees/repo-1/worker-1", "branch": "pier/worker-1", "base": "abc", "repo": "C:/repo" },
                     "usage": { "cost": 0.02 },
                     "messages": [{ "role": "assistant", "content": [{ "type": "toolCall", "name": "bash", "arguments": { "command": "cargo check" } }] }]
                 }
@@ -218,6 +226,12 @@ mod tests {
         assert!((call.cost() - 0.032).abs() < 1e-9);
         assert_eq!(call.agents[1].worktree.as_ref().map(|w| w.branch.as_str()), Some("pier/worker-1"));
         assert_eq!(call.agents[0].worktree, None);
+        // Not one Pier's extension made: Discard would delete the user's own branch.
+        for (k, v) in [("branch", "release"), ("base", "HEAD~3"), ("path", "C:/Users/x/project")] {
+            let mut w = details["results"][1]["worktree"].clone();
+            w[k] = json!(v);
+            assert_eq!(worktree(&w), None, "{k} = {v}");
+        }
         let [scout, worker] = &call.agents[..] else { panic!("two agents") };
         assert_eq!((scout.name.as_str(), scout.status, scout.turns), ("scout", Status::Done, 3));
         assert_eq!(scout.doing, "read src/config.rs");
