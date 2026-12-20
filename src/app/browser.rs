@@ -90,13 +90,13 @@ fn free_port() -> u16 {
 /// Whether Pi is driving the browser in this conversation: running, its last step one of the browser's tools.
 pub fn driving(tab: &pier::workspace::Tab) -> bool {
     use pier::session::state::State;
-    use pier::session::transcript::{Kind, tool_summary};
+    use pier::session::transcript::{Kind, tool_name};
     // Running, or waiting for the user's answer to one of its steps.
     if !matches!(tab.t.state(), State::Running | State::Blocked) {
         return false;
     }
     let Some(step) = tab.t.entries().iter().rev().find(|e| e.kind == Kind::Tool) else { return false };
-    let name = tool_summary(&step.text).0;
+    let name = tool_name(&step.text);
     name.starts_with("mcp__pier_browser__") || name.starts_with("mcp__pier-browser__")
 }
 

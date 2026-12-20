@@ -412,6 +412,10 @@ fn diff_line(ui: &mut egui::Ui, line: &Line, noted: bool) -> bool {
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
     let height = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
+    // A long change set: only the lines in sight are painted (three texts each).
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
     let clickable = !matches!(line.kind, LineKind::Hunk | LineKind::Note);
     let fill = match line.kind {
         LineKind::Added => Some(t.tint(t.green, 0.12)),

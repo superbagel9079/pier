@@ -534,6 +534,29 @@ fn tool_calls_read_as_one_short_line() {
 }
 
 #[test]
+fn a_whole_call_keeps_its_target_and_a_streaming_one_reads_it_live() {
+    let mut t = Transcript::default();
+    feed(
+        &mut t,
+        &[
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"edit"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":0,"delta":"{\"path\": \"src/a"}}"#,
+        ],
+    );
+    assert_eq!(t.entries[0].target, None, "still being written");
+    assert_eq!(t.entries[0].tool_summary(), ("edit", "src/a".into()));
+    feed(
+        &mut t,
+        &[
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"id":"c1","name":"edit","arguments":{"path":"src/a.rs"}}}}"#,
+        ],
+    );
+    assert_eq!(t.entries[0].target.as_deref(), Some("src/a.rs"));
+    let (name, target) = tool_summary(&t.entries[0].text);
+    assert_eq!(t.entries[0].tool_summary(), (name, target.into()), "the same as reading it again");
+}
+
+#[test]
 fn runs_group_steps_and_say_what_they_did() {
     let tool = |text: &str, ok| Entry { ok, ..Entry::new(Kind::Tool, text) };
     let entries = vec![

@@ -158,6 +158,12 @@ pub enum Event {
     Unknown,
 }
 
+/// A streamed token's line (`message_update`): it also carries the whole partial message, which is never worth reading.
+pub fn is_update(line: &[u8]) -> bool {
+    const UPDATE: &[u8] = br#""type":"message_update""#;
+    line.windows(UPDATE.len()).any(|w| w == UPDATE)
+}
+
 /// One line from Pi. A `message_update` line also carries the whole partial message: only its delta is read, so
 /// streaming an answer does not cost a copy of the answer so far for every token.
 pub fn read_event(line: &[u8]) -> serde_json::Result<Event> {
@@ -166,8 +172,7 @@ pub fn read_event(line: &[u8]) -> serde_json::Result<Event> {
     struct Update {
         assistant_message_event: StreamEvent,
     }
-    const UPDATE: &[u8] = br#""type":"message_update""#;
-    if line.windows(UPDATE.len()).any(|w| w == UPDATE)
+    if is_update(line)
         && let Ok(u) = serde_json::from_slice::<Update>(line)
     {
         return Ok(Event::MessageUpdate { assistant_message_event: u.assistant_message_event });

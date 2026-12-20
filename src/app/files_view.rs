@@ -360,7 +360,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The open file, in place of the conversation; returns true on Escape (back to the conversation). `named`: its name
 /// in its head (a pane's head says it already).
-pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[String], named: bool) -> bool {
+pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bool) -> bool {
     let t = style::theme(ui);
     let now = ui.input(|i| i.time);
     let mut close = false;
@@ -587,7 +587,7 @@ fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
 }
 
 /// Pi's changes to the file in this conversation, then yours not saved yet.
-fn changes(ui: &mut egui::Ui, page: &mut FilePage, pi_diffs: &[String], body: egui::Frame) {
+fn changes(ui: &mut egui::Ui, page: &mut FilePage, pi_diffs: &[&str], body: egui::Frame) {
     let t = style::theme(ui);
     super::style::scrolled(
         ui,
@@ -628,7 +628,7 @@ fn changes(ui: &mut egui::Ui, page: &mut FilePage, pi_diffs: &[String], body: eg
 }
 
 /// Pi's diffs of `path` in the conversation's entries.
-pub fn pi_diffs(entries: &[Entry], folder: &Path, path: &Path) -> Vec<String> {
+pub fn pi_diffs<'a>(entries: &'a [Entry], folder: &Path, path: &Path) -> Vec<&'a str> {
     let key = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
     let want = key(path);
     super::info::touched(entries).into_iter().filter(|f| key(&folder.join(&f.path)) == want).flat_map(|f| f.diffs).collect()
@@ -757,6 +757,10 @@ pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize)
     let row_h = 26.0;
     let mut row = |ui: &mut egui::Ui, depth: usize, path: &Path, name: &str, is_dir: bool, open: bool| -> egui::Response {
         let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+        // Scrolled out of sight (an unfolded node_modules): its place kept, nothing laid out.
+        if !ui.is_rect_visible(rect) {
+            return r;
+        }
         let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
         let lit = style::hover_fade(ui, &r, r.hovered());
         let selected = current.is_some_and(|c| c == path);

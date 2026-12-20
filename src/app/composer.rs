@@ -221,7 +221,14 @@ fn run_line(tab: &Tab, ui: &mut egui::Ui) {
     egui::Frame::new().outer_margin(egui::Margin { left: 12, right: 0, top: 0, bottom: 6 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            style::spinning(ui, 12.0, t.accent);
+            if tab.t.state() == State::Blocked {
+                // Waiting for you, as everywhere (the tab, the rail): a still yellow dot. A spinner would repaint the
+                // window at the screen's rate for as long as the approval waits.
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, t.yellow);
+            } else {
+                style::spinning(ui, 12.0, t.accent);
+            }
             let what = super::transcript_view::current_step(entries).unwrap_or_else(|| "Thinking".to_owned());
             let mut job = egui::text::LayoutJob::default();
             let font = egui::TextStyle::Small.resolve(ui.style());

@@ -1066,3 +1066,106 @@ fn own_wallpaper() {
         app.settings.gradient_intensity = 30;
     });
 }
+
+/// A long conversation: `turns` questions, each answered with a read, a command and a Markdown answer (a list, a table,
+/// code), so twice as many messages.
+fn long_tab(turns: usize) -> Tab {
+    let mut tab = Tab::offline("C:/work/blog");
+    let feed = |tab: &mut Tab, line: &str| {
+        let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
+        tab.t.apply_event(&event);
+    };
+    feed(
+        &mut tab,
+        r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"pier-supervision","statusText":"Supervised"}"#,
+    );
+    let answer = "The notes are in `RELEASE-NOTES.md`:\\n\\n- **New**: the Resume window and the queue editor.\\n- **Changed**: checkpoints are shared by the tabs of a folder.\\n\\n| File | Lines |\\n|---|---|\\n| src/main.rs | 82 |\\n| src/lib.rs | 23 |\\n\\n```rust\\nfn main() {\\n    println!(\\\"hello\\\");\\n}\\n```\\n\\nA last paragraph long enough to wrap over two lines in the reading column, so the layout has some work to do.";
+    for i in 0..turns {
+        feed(&mut tab, r#"{"type":"agent_start"}"#);
+        feed(
+            &mut tab,
+            &format!(
+                r#"{{"type":"message_start","message":{{"role":"user","content":"Question number {i}: write the release notes from the changelog, short."}}}}"#
+            ),
+        );
+        feed(&mut tab, r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#);
+        for (n, (tool, args)) in
+            [("read", r#"{"path":"CHANGELOG.md"}"#), ("bash", r#"{"command":"git log --oneline v1.9..HEAD"}"#)].iter().enumerate()
+        {
+            let id = format!("c{i}-{n}");
+            feed(
+                &mut tab,
+                &format!(
+                    r#"{{"type":"message_update","assistantMessageEvent":{{"type":"toolcall_start","contentIndex":{n},"id":"{id}","toolName":"{tool}"}}}}"#
+                ),
+            );
+            feed(
+                &mut tab,
+                &format!(
+                    r#"{{"type":"message_update","assistantMessageEvent":{{"type":"toolcall_end","contentIndex":{n},"toolCall":{{"id":"{id}","name":"{tool}","arguments":{args}}}}}}}"#
+                ),
+            );
+            feed(&mut tab, &format!(r#"{{"type":"tool_execution_end","toolCallId":"{id}","toolName":"{tool}","isError":false}}"#));
+        }
+        feed(&mut tab, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":2}}"#);
+        feed(
+            &mut tab,
+            &format!(r#"{{"type":"message_update","assistantMessageEvent":{{"type":"text_end","contentIndex":2,"content":"{answer}"}}}}"#),
+        );
+        feed(&mut tab, r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}"#);
+        feed(&mut tab, r#"{"type":"agent_settled"}"#);
+    }
+    tab
+}
+
+/// What building a frame costs Pier (layout and shapes, no GPU) in the big cases, the wheel turning all along:
+/// `cargo test --release --bin pier frame_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "measures frames: cargo test --release --bin pier frame_cost -- --ignored --nocapture"]
+fn frame_cost() {
+    type Setup = Box<dyn FnOnce(&mut PierApp)>;
+    let _gpu = gpu();
+    let cases: Vec<(&str, Setup)> = vec![
+        ("short conversation", Box::new(tabs(false))),
+        ("2,000 messages", Box::new(|app: &mut PierApp| app.ws.tabs = vec![long_tab(1000)])),
+        (
+            "10 tabs, 3 panes",
+            Box::new(|app: &mut PierApp| {
+                app.ws.tabs = (0..10).map(|_| long_tab(50)).collect();
+                let ids: Vec<u64> = app.ws.tabs.iter().map(|t| t.id).collect();
+                app.panes = Some(super::panes::Preset::OneAndTwo.build(&[ids[0], ids[1], ids[2]]));
+            }),
+        ),
+    ];
+    let resizing: Setup = Box::new(|app: &mut PierApp| app.ws.tabs = vec![long_tab(1000)]);
+    for (name, setup) in cases.into_iter().chain([("resizing, 2,000", resizing)]) {
+        let resize = name.starts_with("resizing");
+        let mut h = harness(egui::vec2(1600.0, 1000.0), true, |_| {}, setup);
+        let over = egui::pos2(800.0, 500.0);
+        let mut times = Vec::new();
+        for frame in 0..400 {
+            if resize {
+                // A window edge dragged back and forth, 4 points a frame.
+                let w = 1200.0 + 4.0 * (frame % 100) as f32 * if (frame / 100) % 2 == 0 { 1.0 } else { -1.0 };
+                h.set_size(egui::vec2(w.max(900.0), 1000.0));
+            } else {
+                h.event(egui::Event::PointerMoved(over));
+                // Up and down in bursts, as a fast wheel does.
+                let down = (frame / 50) % 2 == 0;
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, if down { -120.0 } else { 120.0 }),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                });
+            }
+            let start = std::time::Instant::now();
+            h.step();
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        println!("{name:>20}: median {:.2} ms, p95 {:.2} ms, max {:.2} ms", at(0.5), at(0.95), at(1.0));
+    }
+}

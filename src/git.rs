@@ -61,6 +61,8 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     cmd.envs(crate::pi::process::git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
+    // The branch chip's `git status` every few seconds must not take index.lock and make Pi's own `git add` fail.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

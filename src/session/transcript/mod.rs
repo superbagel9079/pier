@@ -61,6 +61,9 @@ pub struct Entry {
     pub agents: Option<std::sync::Arc<crate::session::agents::Call>>,
     /// The model that wrote an answer (`provider/id`), as Pi reports it.
     pub model: Option<String>,
+    /// For a tool call once it is whole: what it acts on (`tool_summary`'s target), read once, so the views that go
+    /// over every call at every frame do not parse its arguments again.
+    pub target: Option<String>,
 }
 
 impl Entry {
@@ -85,7 +88,25 @@ impl Entry {
             images: vec![],
             agents: None,
             model: None,
+            target: None,
         }
+    }
+
+    /// A tool call's name and target, as `tool_summary` reads them: kept from when the call was whole, else read now.
+    pub fn tool_summary(&self) -> (&str, std::borrow::Cow<'_, str>) {
+        match &self.target {
+            Some(target) => (tool_name(&self.text), target.as_str().into()),
+            None => {
+                let (name, target) = tool_summary(&self.text);
+                (name, target.into())
+            }
+        }
+    }
+
+    /// A tool call made whole: its text, and the target read from it once.
+    fn set_call(&mut self, text: String) {
+        self.target = Some(tool_summary(&text).1);
+        self.text = text;
     }
 }
 
@@ -256,6 +277,11 @@ impl Transcript {
     }
 }
 
+/// A tool call entry's tool name, its arguments left unread: cheap enough to ask of every call at every frame.
+pub fn tool_name(text: &str) -> &str {
+    text.split_once(' ').map_or(text, |(name, _)| name)
+}
+
 /// A tool call entry (`name {arguments}`, possibly cut) as one short line: the name, and what the call acts on (the
 /// command, the path, the pattern), else its arguments on one line.
 pub fn tool_summary(text: &str) -> (&str, String) {
@@ -345,7 +371,7 @@ pub fn runs(entries: &[Entry]) -> Vec<Run> {
         match e.kind {
             Kind::Thinking => s.thought += 1,
             Kind::Tool => {
-                match tool_summary(&e.text).0 {
+                match tool_name(&e.text) {
                     "read" => s.read += 1,
                     "edit" => s.edited += 1,
                     "write" => s.wrote += 1,
@@ -673,7 +699,8 @@ impl Transcript {
                             AssistantPart::Text { text } => self.push(Kind::Assistant, text),
                             AssistantPart::Thinking { thinking } => self.push(Kind::Thinking, thinking),
                             AssistantPart::ToolCall { id, name, arguments } => {
-                                let i = self.push(Kind::Tool, cap(format!("{name} {arguments}")));
+                                let i = self.push(Kind::Tool, String::new());
+                                self.entries[i].set_call(cap(format!("{name} {arguments}")));
                                 self.entries[i].tool_id = id;
                                 i
                             }
@@ -838,7 +865,7 @@ impl Transcript {
             }
             StreamEvent::ToolcallEnd { content_index, tool_call } => {
                 if let Some(&i) = self.blocks.get(content_index) {
-                    self.entries[i].text = cap(format!("{} {}", tool_call.name, tool_call.arguments));
+                    self.entries[i].set_call(cap(format!("{} {}", tool_call.name, tool_call.arguments)));
                 }
             }
             StreamEvent::Other => {}

@@ -463,7 +463,8 @@ fn card<'r, 'a: 'r>(ui: &mut egui::Ui, rows: impl Iterator<Item = &'r mut Row<'a
             ui.horizontal(|ui| {
                 ui.set_min_height(60.0);
                 // The text keeps clear of the control: 220 points, more for a wide one (as wide as last frame).
-                let id = egui::Id::NULL.with(("settings control", row.title));
+                // By page too: a search shows both "When Pi finishes", and one id would make their widths fight every frame.
+                let id = egui::Id::NULL.with(("settings control", row.page, row.title));
                 let control = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
                 let room = (ui.available_width() - (control + 32.0).max(220.0)).max(160.0);
                 ui.vertical(|ui| {

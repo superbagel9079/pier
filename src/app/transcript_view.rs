@@ -5,7 +5,7 @@
 use super::style::Tip;
 use super::{diff_view, icons, style};
 use eframe::egui::{self, RichText};
-use pier::session::transcript::{Entry, Kind, Run, is_step, runs, step_verb, tool_summary};
+use pier::session::transcript::{Entry, Kind, Run, is_step, runs, step_verb};
 use pier::workspace::Tab;
 
 /// Width of the reading column, shared with the message card.
@@ -17,10 +17,9 @@ const TOP: f32 = 16.0;
 /// Space under the last line, above the composer.
 const BOTTOM: f32 = 28.0;
 
-/// Height of each entry as last drawn at `width`; entries not drawn yet are estimated.
+/// Height of each entry as last drawn (at whatever width it was then); entries not drawn yet are estimated.
 #[derive(Clone, Default)]
 struct Heights {
-    width: f32,
     rows: Vec<f32>,
 }
 
@@ -173,10 +172,9 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
 
         let heights_id = ui.make_persistent_id(("transcript_heights", tab.id));
         let mut heights: Heights = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Heights>(heights_id)));
+        // Not reset when the width changes: the heights measured at the last width stay as guesses until each row is
+        // drawn again. Nearer than estimates, and free: estimating every entry at each frame of a resize cost ms.
         let width = ui.available_width();
-        if (heights.width - width).abs() > 0.5 {
-            heights = Heights { width, rows: Vec::new() }; // wrapping changed: every height is stale
-        }
         let entries = tab.t.entries();
         // Pi starting, or a conversation's history on its way: said in the middle, not an empty page.
         let starting = tab.mode().is_none() && tab.t.state() != pier::session::state::State::Crashed;
@@ -214,15 +212,15 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             .filter(|(r, _)| !(live && *r == runs.len() - 1))
             .filter_map(|(_, run)| (run.user + 1..run.end).rev().find(|&i| entries[i].kind == Kind::Assistant))
             .collect();
-        // What each finished run did, for the line under its last answer.
-        for run in &runs {
-            if let Some(&last) = act.answer_ends.iter().find(|&&i| i > run.user && i < run.end) {
-                let mut end = run_end(entries, run);
-                end.took = tab.t.run_time(run.user, run.end);
-                end.checkpoint = act.checkpoints.get(entries[run.user].text.trim()).map(|c| (*c).to_owned());
-                act.ends.insert(last, end);
-            }
-        }
+        // What a finished run did, for the line under its last answer: worked out only for the answers drawn (reading
+        // every run's calls at every frame cost milliseconds in a long conversation).
+        let end_of = |last: usize| {
+            let run = &runs[runs.partition_point(|r| r.user < last).checked_sub(1)?];
+            let mut end = run_end(entries, run);
+            end.took = tab.t.run_time(run.user, run.end);
+            end.checkpoint = checkpoints.get(entries[run.user].text.trim()).map(|c| (*c).to_owned());
+            Some(end)
+        };
         for (h, p) in heights.rows.iter_mut().zip(&places) {
             if *p == Place::Hidden {
                 *h = 0.0;
@@ -254,6 +252,11 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                     ui.add_space(y);
                     while i < entries.len() && y < viewport.max.y {
                         if places[i] != Place::Hidden {
+                            if act.answer_ends.binary_search(&i).is_ok()
+                                && let Some(end) = end_of(i)
+                            {
+                                act.ends.insert(i, end);
+                            }
                             let top = ui.cursor().top();
                             ui.push_id((tab.id, i), |ui| {
                                 if let Place::Summary { run, open } = places[i] {
@@ -348,7 +351,7 @@ pub(super) fn current_step(entries: &[Entry]) -> Option<String> {
             n => format!("{n} agents working"),
         });
     }
-    let (name, target) = tool_summary(&e.text);
+    let (name, target) = e.tool_summary();
     Some(format!("{} {target}", verb_now(name)).trim().to_owned())
 }
 
@@ -671,10 +674,10 @@ struct Actions<'a> {
     restore: Option<String>,
     /// Edit on entry i, with the files put back or not.
     edit: Option<(usize, bool)>,
-    /// The last answer of each finished run: Copy goes under it.
+    /// The last answer of each finished run, in order (searched by halves): Copy goes under it.
     answer_ends: Vec<usize>,
     tab_id: u64,
-    /// By last answer: what its run did (files, lines, time), said under it.
+    /// By last answer drawn this frame: what its run did (files, lines, time), said under it.
     ends: std::collections::HashMap<usize, RunEnd>,
     /// The run whose Review was clicked.
     review: Option<RunEnd>,
@@ -712,9 +715,9 @@ fn run_end(entries: &[Entry], run: &Run) -> RunEnd {
     for (i, e) in entries.iter().enumerate().take(run.end).skip(run.user + 1) {
         match e.kind {
             Kind::Tool if e.ok == Some(true) => {
-                let (name, target) = tool_summary(&e.text);
-                if matches!(name, "write" | "edit") && !target.is_empty() && !end.files.contains(&target) {
-                    end.files.push(target);
+                let (name, target) = e.tool_summary();
+                if matches!(name, "write" | "edit") && !target.is_empty() && !end.files.iter().any(|f| *f == target) {
+                    end.files.push(target.into_owned());
                 }
             }
             Kind::ToolResult if e.diff.is_some() => {
@@ -983,7 +986,7 @@ The folder's files as they were before this message."),
         Kind::Assistant => {
             ui.add_space(2.0);
             super::markdown::show(ui, &e.text);
-            if act.answer_ends.contains(&i) {
+            if act.answer_ends.binary_search(&i).is_ok() {
                 let by = e.model.as_deref().filter(|_| act.routed);
                 answer_footer(ui, i, &e.text, by);
                 if let Some(end) = act.ends.get(&i).filter(|e| !e.files.is_empty()).cloned() {
@@ -1005,7 +1008,7 @@ The folder's files as they were before this message."),
         }
         Kind::Tool if e.is_agents() => super::agents_view::card(ui, act.tab_id, i, e),
         Kind::Tool => {
-            let (name, target) = tool_summary(&e.text);
+            let (name, target) = e.tool_summary();
             // Running: normal text; done: grey; failed or denied: red.
             let (color, state) = match e.ok {
                 None => (v.text_color(), "running"),

@@ -203,10 +203,11 @@ impl Process {
                 match reader.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        if let Some(line) = frame(&buf) {
+                        let line = frame(&buf);
+                        if let Some(line) = line {
                             crate::diag::pi_event(line);
                         }
-                        let msg = match frame(&buf).map(read_event) {
+                        let msg = match line.map(read_event) {
                             None => continue,
                             Some(Ok(v)) => Incoming::Event(v, Instant::now()),
                             // Not silent: a shape Pier misreads shows up in the status bar.

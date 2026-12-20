@@ -306,6 +306,28 @@ impl Theme {
 
     /// The settings' theme, as it will be once a change has finished.
     pub fn settled(dark: bool) -> Self {
+        // Asked a few hundred times a frame (every row, every tip) for the same answer: worked out once per change.
+        type Key = (u8, u32, bool, bool, u32);
+        thread_local! {
+            static SETTLED: std::cell::RefCell<[Option<(Key, Theme)>; 2]> = const { std::cell::RefCell::new([None, None]) };
+        }
+        let key: Key = (
+            LOOK.load(Ordering::Relaxed),
+            ACCENT.load(Ordering::Relaxed),
+            FROM_PICTURE.load(Ordering::Relaxed),
+            ON_PICTURE.load(Ordering::Relaxed),
+            PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed),
+        );
+        SETTLED.with_borrow_mut(|kept| {
+            let slot = &mut kept[usize::from(dark)];
+            match slot {
+                Some((k, t)) if *k == key => t.clone(),
+                _ => slot.insert((key, Self::settled_now(dark))).1.clone(),
+            }
+        })
+    }
+
+    fn settled_now(dark: bool) -> Self {
         let mut t = Self::of_look(look(), dark);
         let chosen = if FROM_PICTURE.load(Ordering::Relaxed) {
             unpacked(PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed)).map(|c| picture_accent(c, dark))
@@ -1029,7 +1051,7 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
         None => vec![(s, keep)],
     };
     let ctx = ui.ctx();
-    for (s, share) in layers {
+    for (layer, (s, share)) in layers.into_iter().enumerate() {
         // The picture once read; the gradient meanwhile.
         if s.backdrop == Backdrop::Picture
             && let Some(texture) = super::picture::texture(ctx, s.backdrop_image.as_deref())
@@ -1054,21 +1076,52 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
         }
         let drifting = s.gradient_drift && s.gradient != Gradient::Off && !super::motion::reduced();
         let time = drifting.then(|| {
-            // A tenth of a second is under a pixel of the light's way.
+            // A tenth of a second is under a pixel of the light's way: the light moves in tenths.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            ctx.input(|i| i.time)
+            ctx.input(|i| (i.time * 10.0).floor() / 10.0)
         });
-        // Cells of a dozen pixels or so: the bends between their straight blends stay under what the eye catches.
-        let mut gradient = gradient_mesh_at(&t, s, lit, 128, 0.0, time);
-        for v in &mut gradient.vertices {
-            v.color = v.color.gamma_multiply(share);
-        }
-        if s.dither && s.gradient != Gradient::Off {
-            dither(ctx, &mut gradient, &t);
-        }
+        let dithered = s.dither && s.gradient != Gradient::Off;
+        // 129 × 129 points: built again only when something it shows changes, not at each frame of a scroll.
+        let key = GradientKey {
+            lit,
+            time,
+            share,
+            ppp: ctx.pixels_per_point(),
+            colors: [t.bg, t.accent, t.link, t.fg],
+            gradient: (s.gradient, s.gradient_intensity, s.gradient_colors, dithered),
+        };
+        let id = egui::Id::NULL.with(("gradient mesh", layer));
+        let kept = ctx.data(|d| d.get_temp::<(GradientKey, Arc<egui::Mesh>)>(id)).filter(|(k, _)| *k == key);
+        let gradient = kept.map_or_else(
+            || {
+                // Cells of a dozen pixels or so: the bends between their straight blends stay under what the eye catches.
+                let mut gradient = gradient_mesh_at(&t, s, lit, 128, 0.0, time);
+                for v in &mut gradient.vertices {
+                    v.color = v.color.gamma_multiply(share);
+                }
+                if dithered {
+                    dither(ctx, &mut gradient, &t);
+                }
+                let gradient = Arc::new(gradient);
+                ctx.data_mut(|d| d.insert_temp(id, (key, gradient.clone())));
+                gradient
+            },
+            |(_, gradient)| gradient,
+        );
         shapes.push(gradient.into());
     }
     ctx.layer_painter(egui::LayerId::background()).set(at, egui::Shape::Vec(shapes));
+}
+
+/// Everything the window's gradient mesh is made from.
+#[derive(Clone, PartialEq)]
+struct GradientKey {
+    lit: egui::Rect,
+    time: Option<f64>,
+    share: f32,
+    ppp: f32,
+    colors: [Color32; 4],
+    gradient: (Gradient, u8, Option<[[u8; 3]; 2]>, bool),
 }
 
 /// How much of the picture shows through the theme's veil: from the Intensity setting, less over a light background
@@ -2134,6 +2187,11 @@ fn show_tip(response: &egui::Response, text: &str) {
                 node.set_label(text);
             }
         });
+    }
+    // Asked by every widget with help at every frame: only one under the pointer (or whose tip is open) can show it,
+    // as egui's own Tooltip decides; the rest stop here, before the theme, the frame and the text are worked out.
+    if !(response.contains_pointer() || response.is_tooltip_open() || ctx.memory(|m| m.everything_is_visible())) {
+        return;
     }
     // It comes in from 4 px further out (with egui's fade); from one icon to the next it is simply there.
     let now = ctx.input(|i| i.time);

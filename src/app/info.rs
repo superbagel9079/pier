@@ -4,7 +4,7 @@
 use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, RichText};
-use pier::session::transcript::{Kind, SUPERVISION_KEY, tool_summary};
+use pier::session::transcript::{Kind, SUPERVISION_KEY};
 use pier::workspace::{Tab, Workspace};
 use std::time::Instant;
 
@@ -417,13 +417,14 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
 /// Files this conversation wrote or edited, with how many times; a click opens one.
 /// A file Pi changed in the session.
 #[derive(Default)]
-pub(super) struct Touched {
+pub(super) struct Touched<'a> {
     /// As Pi wrote it: relative to the folder, or whole.
     pub path: String,
     pub edits: usize,
     pub added: usize,
     pub removed: usize,
-    pub diffs: Vec<String>,
+    /// Borrowed from the transcript: this is worked out at every frame, and a session's patches can weigh megabytes.
+    pub diffs: Vec<&'a str>,
     /// Pi created it (its first change starts from nothing).
     pub new: bool,
     /// The agents that wrote it, each once.
@@ -432,7 +433,7 @@ pub(super) struct Touched {
 
 /// Each file the conversation wrote or edited, once: how many edits, lines added and removed, and the edits' diffs
 /// (a result's diff goes with the call just before it).
-pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touched> {
+pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touched<'_>> {
     let mut touched: Vec<Touched> = Vec::new();
     let mut last: Option<usize> = None;
     for e in entries {
@@ -455,12 +456,12 @@ pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touch
             }
             Kind::Tool => {
                 last = None;
-                let (name, target) = tool_summary(&e.text);
+                let (name, target) = e.tool_summary();
                 if e.ok != Some(true) || !matches!(name, "edit" | "write") || target.is_empty() {
                     continue;
                 }
                 let at = touched.iter().position(|f| f.path == target).unwrap_or_else(|| {
-                    touched.push(Touched { path: target, ..Default::default() });
+                    touched.push(Touched { path: target.into_owned(), ..Default::default() });
                     touched.len() - 1
                 });
                 touched[at].edits += 1;
@@ -472,7 +473,7 @@ pub(super) fn touched(entries: &[pier::session::transcript::Entry]) -> Vec<Touch
                     f.new |= f.diffs.is_empty() && f.removed == 0 && diff.contains("@@ -0,0 ");
                     f.added += e.diff_counts.0;
                     f.removed += e.diff_counts.1;
-                    f.diffs.push(diff.clone());
+                    f.diffs.push(diff);
                 }
             }
             _ => {}
