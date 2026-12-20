@@ -68,7 +68,6 @@ fn pick_folder() -> Option<PathBuf> {
     rfd::FileDialog::new().set_title("Choose the project folder").pick_folder()
 }
 
-/// Repaints the window when a tab's Pi sends something.
 /// The tab whose × asks to stop a run: kept in egui's memory until answered.
 fn closing_id() -> egui::Id {
     egui::Id::NULL.with("close_confirm")
@@ -152,6 +151,7 @@ fn preset_summary(p: &Preset) -> String {
     parts.join("  ·  ")
 }
 
+/// Repaints the window when a tab's Pi sends something.
 fn waker(ctx: &egui::Context) -> impl Fn() + Send + Clone + 'static {
     let ctx = ctx.clone();
     move || ctx.request_repaint()
@@ -275,7 +275,7 @@ pub struct PierApp {
 impl PierApp {
     pub fn new(pi_args: Vec<String>, settings: Settings, settings_error: Option<String>, see_through: bool) -> Self {
         window::set_opened_see_through(see_through);
-        let kept = Duration::from_secs(settings.restore_points_days.max(1) * 24 * 3600);
+        let kept = Duration::from_secs(settings.restore_points_days.max(1).saturating_mul(24 * 3600));
         // Pier's browser for Pi: its address known before any Pi starts, its server among Pi's.
         if let Some(endpoint) = browser::serve() {
             let _ = pier::pi::process::BROWSER.set(endpoint);
@@ -490,7 +490,7 @@ impl eframe::App for PierApp {
 
 /// A frame Pier took long to draw goes to the log. With the Frame meter setting (or `PIER_FRAMES`): what each
 /// frame costs, in the window's top right corner; with `PIER_FRAMES`, also one line per frame in
-/// `%LOCALAPPDATA%\Pierrames.csv` (written each second): when, the time Pier took to draw it, the time since the
+/// `%LOCALAPPDATA%\Pier\frames.csv` (written each second): when, the time Pier took to draw it, the time since the
 /// last one, what the wheel gave and what went on. The worst of the last second leaves out the first frame after a
 /// pause (its gap is the pause).
 fn frame_meter(ctx: &egui::Context, drew: std::time::Duration, shown: bool) {
@@ -527,14 +527,7 @@ fn frame_meter(ctx: &egui::Context, drew: std::time::Duration, shown: bool) {
         let path = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Pier");
         let _ = std::fs::create_dir_all(&path);
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path.join("frames.csv")) {
-            let _ = writeln!(
-                f,
-                "{}",
-                log.join(
-                    "
-"
-                )
-            );
+            let _ = writeln!(f, "{}", log.join("\n"));
         }
         log.clear();
     }
@@ -694,7 +687,6 @@ impl PierApp {
         self.file_tab = self.ws.active_tab().map(|t| t.id);
     }
 
-    /// Closes file tab `i`; with unsaved edits, asks first.
     /// Takes a project out of Pier's lists (its files and Pi's conversations stay): the sidebar, the projects, and the
     /// New conversation page, which goes to the next project rather than keep the one removed.
     pub(super) fn remove_project(&mut self, folder: &std::path::Path) {
@@ -709,6 +701,7 @@ impl PierApp {
         }
     }
 
+    /// Closes file tab `i`; with unsaved edits, asks first.
     pub(super) fn close_file(&mut self, i: usize, ask: bool) {
         if ask && self.files[i].dirty() {
             self.closing_file = Some(i);

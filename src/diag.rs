@@ -172,7 +172,7 @@ pub fn folder() -> PathBuf {
 /// Deletes the files older than `days`; returns the size of those left, in bytes.
 pub fn prune(days: u64) -> u64 {
     let Ok(entries) = std::fs::read_dir(folder()) else { return 0 };
-    let limit = std::time::Duration::from_secs(days.max(1) * 24 * 3600);
+    let limit = std::time::Duration::from_secs(days.max(1).saturating_mul(24 * 3600)); // any number from settings.json
     let mut left = 0;
     for e in entries.flatten() {
         let Ok(meta) = e.metadata() else { continue };

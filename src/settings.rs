@@ -255,10 +255,12 @@ pub fn path() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("settings.json")
 }
 
-/// No file: the defaults. A broken file: the defaults and the error to show (the file is left as it is).
+/// No file: the defaults. A broken file: the defaults and the error to show; the file is copied aside first, as the
+/// next save writes over it.
 pub fn load(path: &Path) -> (Settings, Option<String>) {
     match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Settings>(&text) {
+        // A file saved by PowerShell 5.1 or Notepad may start with a byte order mark.
+        Ok(text) => match serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')) {
             Ok(mut s) => {
                 // Mica and Acrylic are no longer offered: Solid, as they now draw.
                 if matches!(s.material, Material::Mica | Material::Acrylic) {
@@ -266,7 +268,14 @@ pub fn load(path: &Path) -> (Settings, Option<String>) {
                 }
                 (s, None)
             }
-            Err(e) => (Settings::default(), Some(format!("{} is invalid, defaults used: {e}", path.display()))),
+            Err(e) => {
+                let kept = path.with_extension("invalid.json");
+                let note = match std::fs::copy(path, &kept) {
+                    Ok(_) => format!("; it was kept as {}", kept.display()),
+                    Err(_) => String::new(),
+                };
+                (Settings::default(), Some(format!("{} is invalid, defaults used: {e}{note}", path.display())))
+            }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
         Err(e) => (Settings::default(), Some(format!("cannot read {}: {e}", path.display()))),
@@ -301,10 +310,15 @@ mod tests {
         std::fs::write(&p, r#"{"textSize":125,"fromANewerPier":true}"#).unwrap();
         assert_eq!(load(&p).0, Settings { text_size: 125, ..Default::default() });
 
+        std::fs::write(&p, "\u{feff}{\"textSize\":110}").unwrap();
+        assert_eq!(load(&p).0.text_size, 110, "a byte order mark first (PowerShell 5.1) is read");
+
         std::fs::write(&p, "{ not json").unwrap();
         let (s, err) = load(&p);
         assert_eq!(s, Settings::default());
         assert!(err.unwrap().contains("invalid"));
+        let kept = std::fs::read_to_string(dir.join("settings.invalid.json")).unwrap();
+        assert_eq!(kept, "{ not json", "copied aside before the next save writes over it");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

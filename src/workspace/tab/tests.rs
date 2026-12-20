@@ -310,3 +310,29 @@ fn retry_sends_the_last_message_again_and_keeps_the_draft() {
     assert!(tab.input.starts_with("TEST"), "the retried text, given back: {:?}", tab.input);
     assert_eq!(tab.images.last().map(|i| i.content.mime_type.as_str()), Some("image/jpeg"));
 }
+
+#[test]
+fn stop_gives_back_a_waiting_message_with_its_images() {
+    let mut tab = Tab::offline("a");
+    let image = crate::pi::protocol::ImageContent { kind: "image", data: "/9j/AAAA".into(), mime_type: "image/jpeg".into() };
+    tab.waiting.push_back(Command::Prompt { message: "look".into(), streaming_behavior: None, images: vec![image] });
+    tab.stop();
+    tab.update(Instant::now());
+    assert_eq!(tab.input, "look");
+    assert_eq!(tab.images.len(), 1, "the screenshot comes back with its text");
+}
+
+#[test]
+fn an_image_that_cannot_be_prepared_still_lets_messages_go() {
+    let mut tab = Tab::offline("a");
+    tab.attach_later(|| panic!("a broken picture"));
+    for _ in 0..100 {
+        tab.update(Instant::now());
+        if tab.preparing_images() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(tab.preparing_images(), 0, "the count comes down");
+    assert!(tab.t.entries.iter().any(|e| e.text.contains("cannot read the image")));
+}

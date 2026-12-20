@@ -31,8 +31,12 @@ pub fn commands<'a>(commands: &'a [PiCommand], input: &str) -> Vec<&'a PiCommand
 // shortcut: only a mention at the end of the text is completed, track the cursor if mid-text completion is missed.
 /// The partial path after a trailing `@`, if the editor ends with one (`fix @src/ma` → `src/ma`).
 pub fn mention_query(input: &str) -> Option<&str> {
-    let start = input.rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + 1);
-    input[start..].strip_prefix('@')
+    input[last_word(input)..].strip_prefix('@')
+}
+
+/// Where the text's last word starts: after its last space, which can be longer than a byte (a no-break space).
+fn last_word(input: &str) -> usize {
+    input.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8())
 }
 
 /// Project files matching `query`: file names starting with it first, then paths containing it.
@@ -42,7 +46,7 @@ pub fn files<'a>(files: &'a [String], query: &str) -> Vec<&'a String> {
 
 /// `input` with its trailing `@partial` replaced by the picked path (quoted if it has spaces) and a space.
 pub fn insert_mention(input: &str, path: &str) -> String {
-    let start = input.rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + 1);
+    let start = last_word(input);
     let mention = if path.contains(char::is_whitespace) { format!("@\"{path}\"") } else { format!("@{path}") };
     format!("{}{mention} ", &input[..start])
 }
@@ -58,6 +62,10 @@ mod tests {
         assert_eq!(mention_query("fix @src/main.rs "), None, "finished: a space follows");
         assert_eq!(mention_query("mail me@home"), None, "not a mention");
         assert_eq!(mention_query("line one\n@RE"), Some("RE"));
+        // French typography puts a no-break space before a colon: two bytes, never cut in the middle.
+        assert_eq!(mention_query("Corrige ceci\u{a0}:"), None);
+        assert_eq!(mention_query("voir\u{3000}@a"), Some("a"));
+        assert_eq!(mention_query("a\u{a0}"), None);
     }
 
     #[test]
@@ -73,5 +81,6 @@ mod tests {
     fn inserting_replaces_the_partial_path() {
         assert_eq!(insert_mention("fix @src/ma", "src/main.rs"), "fix @src/main.rs ");
         assert_eq!(insert_mention("@", "my notes.md"), "@\"my notes.md\" ");
+        assert_eq!(insert_mention("voir\u{a0}@ma", "main.rs"), "voir\u{a0}@main.rs ");
     }
 }

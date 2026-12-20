@@ -468,7 +468,10 @@ impl Tab {
         self.preparing_images += 1;
         let ready = self.image_tx.clone();
         std::thread::spawn(move || {
-            let _ = ready.send(prepare());
+            // Always an answer, even if preparing panics: the count would stay up, refusing every send and repainting.
+            let prepared =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare)).unwrap_or_else(|_| Err("cannot read the image".into()));
+            let _ = ready.send(prepared);
         });
     }
 
@@ -532,15 +535,15 @@ impl Tab {
     /// Like Pi's Esc: take queued messages back (they return to the editor), then abort.
     pub fn stop(&mut self) {
         self.t.journal.push(Record::StopRequested);
-        // Messages still waiting for a checkpoint come back to the editor too, or they would start a new run after Stop.
-        let held: Vec<String> = self
-            .waiting
-            .drain(..)
-            .filter_map(|c| match c {
-                Command::Prompt { message, .. } => Some(message),
-                _ => None,
-            })
-            .collect();
+        // Messages still waiting for a checkpoint come back to the editor too, or they would start a new run after Stop;
+        // their images with them.
+        let mut held = Vec::new();
+        for c in self.waiting.drain(..) {
+            if let Command::Prompt { message, images, .. } = c {
+                self.t.restored_images.extend(images);
+                held.push(message);
+            }
+        }
         // Their checkpoints still come back, in order: they must not take the next message's place.
         self.orphan_snapshots += held.len();
         self.t.restored.extend(held);

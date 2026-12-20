@@ -25,7 +25,9 @@ pub fn load(file: &Path) -> Result<Vec<String>, String> {
     match std::fs::read(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DEFAULTS.map(String::from).to_vec()),
         Err(e) => Err(e.to_string()),
-        Ok(bytes) => serde_json::from_slice::<File>(&bytes).map(|f| f.commands).map_err(|e| format!("{}: {e}", file.display())),
+        Ok(bytes) => serde_json::from_slice::<File>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
+            .map(|f| f.commands)
+            .map_err(|e| format!("{}: {e}", file.display())),
     }
 }
 

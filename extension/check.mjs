@@ -479,6 +479,10 @@ for (const command of ["git grep foo", "git grep -o foo", "go build ./...", "npm
   m = await modeCall("bash", { command });
   check(!m.asked, `allowlist: ${JSON.stringify(command)} still passes`);
 }
+// Written by PowerShell 5.1: a byte order mark first, read as Pier reads it.
+writeFileSync(process.env.PIER_ALLOWLIST, "\uFEFF" + JSON.stringify({ commands: ["git log"] }));
+m = await modeCall("bash", { command: "git log HEAD" });
+check(!m.asked, "allowlist: a file with a byte order mark is read");
 writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: ["cp", "git diff", "git log"] }));
 // Allowed by "git diff" without a dialog: a risky command never would be.
 m = await modeCall("bash", { command: "git diff --outline" });

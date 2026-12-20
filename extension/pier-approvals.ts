@@ -215,7 +215,8 @@ function allowlist(): string[] {
 	const file = allowlistPath();
 	if (!existsSync(file)) return DEFAULT_ALLOWED;
 	try {
-		const list = JSON.parse(readFileSync(file, "utf8")).commands;
+		// A file saved by PowerShell 5.1 or Notepad may start with a byte order mark: Pier reads it the same way.
+		const list = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")).commands;
 		return Array.isArray(list) ? list.filter((c: unknown) => typeof c === "string" && c.trim() !== "") : [];
 	} catch {
 		return [];

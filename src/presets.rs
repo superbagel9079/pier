@@ -85,7 +85,8 @@ pub fn load(path: &Path) -> Result<Vec<Preset>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let presets: Vec<Preset> = serde_json::from_str(&text).map_err(|e| format!("{} is invalid: {e}", path.display()))?;
+    let presets: Vec<Preset> =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{} is invalid: {e}", path.display()))?;
     presets.iter().try_for_each(Preset::check)?;
     Ok(presets)
 }
