@@ -243,7 +243,7 @@ fn clone_offer(ws: &mut Workspace, ui: &mut egui::Ui) {
     }
     let mut choice = None;
     section(ui, &format!("Pi cloned {name}"), "", |ui| {
-        ui.add(egui::Label::new(RichText::new(path.display().to_string()).small().monospace().color(t.dim)).wrap());
+        ui.add(egui::Label::new(RichText::new(path.display().to_string()).small().color(t.dim)).wrap());
         ui.label(RichText::new("Work in it as this conversation's project? Its Git view, files and restore points follow.").small());
         ui.horizontal_wrapped(|ui| {
             if session.is_some() {

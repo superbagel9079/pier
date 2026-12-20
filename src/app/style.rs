@@ -858,24 +858,57 @@ const UI_FONTS: [(&str, &str, &str); 6] = [
     ("Trebuchet MS", "trebuc.ttf", "trebucbd.ttf"),
 ];
 /// The code fonts Pier offers: name, file.
-const CODE_FONTS: [(&str, &str); 5] = [
+const CODE_FONTS: [(&str, &str); 7] = [
     ("Cascadia Mono", "CascadiaMono.ttf"),
+    // No file of its own: the interface's.
+    (SAME_AS_UI, ""),
+    ("JetBrains Mono", "JetBrainsMono-Regular.ttf"),
     ("Cascadia Code", "CascadiaCode.ttf"),
     ("Consolas", "consola.ttf"),
     ("Lucida Console", "lucon.ttf"),
     ("Courier New", "cour.ttf"),
 ];
 
+/// The code font that is the interface font: code in the same letters as the rest.
+const SAME_AS_UI: &str = "Interface font";
+
+/// JetBrains Mono comes with Pier (SIL Open Font License, assets/fonts/JetBrainsMono-OFL.txt).
+const JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+
 fn fonts_folder() -> std::path::PathBuf {
     std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_default().join("Fonts")
+}
+
+/// A font file in Windows' Fonts folder, or in the user's own (fonts installed "for me only", as JetBrains Mono often is).
+fn font_file(file: &str) -> std::path::PathBuf {
+    let system = fonts_folder().join(file);
+    let mine = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Microsoft/Windows/Fonts").join(file));
+    if let Some(mine) = mine.filter(|p| !system.is_file() && p.is_file()) {
+        return mine;
+    }
+    // Not installed: the copy Pier brings, written once to its own folder (DirectWrite reads fonts from files).
+    if file == "JetBrainsMono-Regular.ttf" && !system.is_file() {
+        let ours =
+            std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Pier/fonts").join(file);
+        if !ours.is_file() {
+            let _ = std::fs::create_dir_all(ours.with_file_name("")).and_then(|()| pier::files::write_atomic(&ours, JETBRAINS_MONO));
+        }
+        if ours.is_file() {
+            return ours;
+        }
+    }
+    system
 }
 
 /// The fonts of each list this PC has (interface, code); looked up once.
 pub fn installed_fonts() -> &'static (Vec<&'static str>, Vec<&'static str>) {
     static FOUND: std::sync::OnceLock<(Vec<&str>, Vec<&str>)> = std::sync::OnceLock::new();
     FOUND.get_or_init(|| {
-        let has = |file: &str| fonts_folder().join(file).is_file();
-        (UI_FONTS.iter().filter(|f| has(f.1)).map(|f| f.0).collect(), CODE_FONTS.iter().filter(|f| has(f.1)).map(|f| f.0).collect())
+        let has = |file: &str| font_file(file).is_file();
+        (
+            UI_FONTS.iter().filter(|f| has(f.1)).map(|f| f.0).collect(),
+            CODE_FONTS.iter().filter(|f| f.0 == SAME_AS_UI || has(f.1)).map(|f| f.0).collect(),
+        )
     })
 }
 
@@ -906,16 +939,16 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
         ("ui", ui.1, FontFamily::Proportional),
         ("ui", ui.1, bold()),
         ("ui-semibold", ui.2, bold()),
-        ("code", code.1, FontFamily::Monospace),
+        ("code", if code.0 == SAME_AS_UI { ui.1 } else { code.1 }, FontFamily::Monospace),
     ] {
         if !fonts.font_data.contains_key(name)
-            && let Ok(bytes) = std::fs::read(windows.join(file))
+            && let Ok(bytes) = std::fs::read(font_file(file))
         {
             fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes).tweak(crisp())));
         }
         if fonts.font_data.contains_key(name) {
             fonts.families.entry(family).or_default().insert(0, name.into());
-            files.push((name.to_owned(), windows.join(file)));
+            files.push((name.to_owned(), font_file(file)));
         }
     }
     // Windows draws these (sub-pixel text): the same files, under the same names.

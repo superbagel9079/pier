@@ -757,7 +757,7 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
     ui.add_space(4.0);
     style::card(ui).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let mono = |s: &str| RichText::new(s).monospace().small();
+        let mono = |s: &str| RichText::new(s).small();
         match found {
             Found::Skill(s) => {
                 let prefix = if s.path.is_empty() { 0 } else { s.path.len() + 1 };
@@ -802,7 +802,7 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
                     // The name at the left of a fixed column, so the fields line up.
                     ui.allocate_ui_with_layout(egui::vec2(180.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(180.0);
-                        ui.add(egui::Label::new(RichText::new(name.as_str()).monospace().small()).truncate());
+                        ui.add(egui::Label::new(RichText::new(name.as_str()).small()).truncate());
                     });
                     let field = egui::TextEdit::singleline(value)
                         .password(var.is_some_and(|e| e.secret))

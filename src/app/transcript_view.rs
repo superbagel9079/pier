@@ -608,7 +608,7 @@ fn tool_args(ui: &mut egui::Ui, rows: Vec<(Option<String>, String)>) {
                 let size = egui::TextStyle::Small.resolve(ui.style()).size;
                 let mut job = egui::text::LayoutJob::default();
                 job.append(&key, 0.0, egui::TextFormat::simple(egui::FontId::proportional(size), t.dim));
-                let value = egui::TextFormat::simple(egui::FontId::monospace(size), style::mix(t.dim, t.fg, 0.45));
+                let value = egui::TextFormat::simple(egui::FontId::proportional(size), style::mix(t.dim, t.fg, 0.45));
                 job.append(&text, 8.0, value);
                 ui.add(egui::Label::new(job).wrap());
             }),
@@ -1014,12 +1014,10 @@ The folder's files as they were before this message."),
             };
             let mut header = egui::text::LayoutJob::default();
             let body = egui::TextStyle::Body.resolve(ui.style());
-            let mono = egui::TextStyle::Monospace.resolve(ui.style());
             let verb = if e.ok.is_none() { verb_now(name) } else { step_verb(name) };
-            // The two fonts centred on one line: on their baselines, the monospace one sat lower than the verb.
             let centred = |font, color| egui::TextFormat { valign: egui::Align::Center, ..egui::TextFormat::simple(font, color) };
-            header.append(verb, 0.0, centred(body, color));
-            header.append(&target, 6.0, centred(mono, color));
+            header.append(verb, 0.0, centred(body.clone(), color));
+            header.append(&target, 6.0, centred(body, color));
             let icon = match name {
                 "bash" | "powershell" => icons::TERMINAL,
                 "read" => icons::FILE_TEXT,

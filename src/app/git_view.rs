@@ -126,7 +126,7 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
         let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
         super::info::section(ui, "Not a git repository", "", |ui| {
             ui.label(RichText::new(format!("This conversation's project, {name}, is not under git:")).small().weak());
-            ui.add(egui::Label::new(RichText::new(folder.display().to_string()).small().monospace()).wrap());
+            ui.add(egui::Label::new(RichText::new(folder.display().to_string()).small()).wrap());
             ui.label(
                 RichText::new(
                     "Start a repository here, or open the conversation in the project of a repository to see its branches and history.",

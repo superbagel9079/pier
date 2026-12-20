@@ -344,7 +344,7 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
                     "D" => t.red,
                     _ => t.yellow,
                 };
-                ui.label(RichText::new(status).small().monospace().color(color));
+                ui.label(RichText::new(status).small().strong().color(color));
                 ui.label(small(path, t.fg));
             });
         }

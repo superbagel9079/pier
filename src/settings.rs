@@ -221,7 +221,7 @@ impl Default for Settings {
             opacity: 80,
             gradient_around: true,
             ui_font: "Segoe UI".into(),
-            code_font: "Cascadia Mono".into(),
+            code_font: "JetBrains Mono".into(),
             log_level: crate::diag::Level::Normal,
             log_days: 7,
             frame_meter: false,

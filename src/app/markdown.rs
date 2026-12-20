@@ -1,4 +1,4 @@
-//! Pi's answers as Markdown, in Pier's own style: inline code in the link colour, blocks of code on a card, links as colored text (not
+//! Pi's answers as Markdown, in Pier's own style: inline code in the code font and the link colour, on its own faint tint, blocks of code on a card, links as colored text (not
 //! clickable: a model's answer cannot send anyone to a web page with one click). Parsing is pure and tested; drawing
 //! only lays the pieces out.
 
@@ -279,9 +279,11 @@ fn job(
     let mut files = Vec::new();
     let mut chars = 0;
     for s in spans {
+        // A file name in code opens on a click.
+        let path = if s.code || s.link { file_named(ui, &s.text) } else { None };
         let font = if s.code {
-            // pier-interface's file names and code words: the text's own font, a size smaller.
-            FontId::proportional(size * 0.86)
+            // Code words in the code font, a little smaller so they sit with the text.
+            FontId::monospace(size * 0.88)
         } else if s.strong {
             FontId::new(size, super::style::bold())
         } else {
@@ -294,24 +296,30 @@ fn job(
         } else {
             base
         };
-        // Inline code as pier-interface shows it: the link colour on its own faint tint.
+        // On its faint tint, with spaces inside it so it does not touch the letters: no-break ones (egui breaks at any other space), or a long path
+        // wrapped would leave its first space alone on the line above.
         let background = if s.code { v.hyperlink_color.gamma_multiply(0.10) } else { Color32::TRANSPARENT };
-        // Spaces inside the tint, so it does not touch the letters.
         let text = if s.code {
-            format!("\u{2009}{}\u{2009}", s.text)
+            format!("\u{A0}{}\u{A0}", s.text)
         } else if strip {
             undecorated(&s.text)
         } else {
             s.text.clone()
         };
         let n = text.chars().count();
-        if s.code
-            && let Some(path) = file_named(ui, &s.text)
-        {
+        if let Some(path) = path {
             files.push((chars..chars + n, path));
         }
         chars += n;
-        job.append(&text, 0.0, TextFormat { font_id: font, color, italics: s.em, background, ..Default::default() });
+        // Answers read with air between their lines. Code keeps its font's own height, centred on the line: its tint
+        // then hugs the letters (a tint as tall as the line sat off them).
+        let (line_height, valign, expand_bg) =
+            if s.code { (None, egui::Align::Center, 1.5) } else { (Some((size * 1.5).round()), egui::Align::BOTTOM, 0.0) };
+        job.append(
+            &text,
+            0.0,
+            TextFormat { font_id: font, color, italics: s.em, background, line_height, valign, expand_bg, ..Default::default() },
+        );
     }
     job.wrap.max_width = ui.available_width();
     super::search::mark(ui, &mut job);
@@ -426,58 +434,110 @@ fn draw(ui: &mut egui::Ui, block: &Block, strip: bool) {
     }
 }
 
-/// A table as a grid: the header in bold over a line, each cell wrapped at its share of the width; sideways scrolling
-/// when it is wider still.
+/// A table: cells split by faint lines (rows and columns), the header in bold on a faint fill, each column as wide as
+/// its widest cell on one line, the widest giving way first when they do not fit (none under 80 px).
 fn table_block(ui: &mut egui::Ui, rows: &[Vec<Vec<Span>>], strip: bool) {
+    const PAD: egui::Vec2 = egui::vec2(10.0, 6.0);
     let t = super::style::theme(ui);
     let size = egui::TextStyle::Body.resolve(ui.style()).size * 0.94;
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
-    let header = |r: usize, spans: &[Span]| -> Vec<Span> {
-        if r == 0 { spans.iter().map(|s| Span { strong: true, ..s.clone() }).collect() } else { spans.to_vec() }
-    };
-    // Each column as wide as its widest cell on one line; too wide together, the widest give way first (none under 80).
+    let cell_spans =
+        |r: usize, spans: &[Span]| -> Vec<Span> { spans.iter().map(|s| Span { strong: s.strong || r == 0, ..s.clone() }).collect() };
     let mut natural = vec![0.0f32; columns];
     for (r, cells) in rows.iter().enumerate() {
         for (c, spans) in cells.iter().enumerate() {
-            let mut one = job(ui, &header(r, spans), size, t.fg, strip).0;
+            let mut one = job(ui, &cell_spans(r, spans), size, t.fg, strip).0;
             one.wrap.max_width = f32::INFINITY;
             natural[c] = natural[c].max(ui.painter().layout_job(one).size().x.ceil());
         }
     }
-    let room = ui.available_width() - 20.0 - 16.0 * (columns - 1) as f32;
+    let room = ui.available_width() - 2.0 * PAD.x * columns as f32 - 2.0;
     let mut widths = natural.clone();
     while widths.iter().sum::<f32>() > room {
         let (widest, w) = widths.iter().copied().enumerate().fold((0, 0.0), |m, (i, w)| if w > m.1 { (i, w) } else { m });
-        let others: f32 = widths.iter().sum::<f32>() - w;
-        let fit = (room - others).max(80.0);
+        let fit = (room - (widths.iter().sum::<f32>() - w)).max(80.0);
         if fit >= w || w <= 80.0 {
             break;
         }
-        // Down to the next widest, or to what fits.
         let next = widths.iter().copied().filter(|x| *x < w).fold(0.0, f32::max);
         widths[widest] = fit.max(next).max(80.0);
     }
-    egui::Frame::new()
-        .stroke(egui::Stroke::new(1.0, t.wash(0.10)))
-        .corner_radius(super::style::radius(ui).min(8))
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            egui::ScrollArea::horizontal().id_salt(ui.next_auto_id()).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new(ui.next_auto_id()).spacing(egui::vec2(16.0, 6.0)).show(ui, |ui| {
-                    for (r, cells) in rows.iter().enumerate() {
-                        for (c, width) in widths.iter().enumerate() {
-                            let spans = cells.get(c).map(Vec::as_slice).unwrap_or_default();
-                            let cell = job(ui, &header(r, spans), size, ui.visuals().text_color(), strip);
-                            ui.allocate_ui_with_layout(egui::vec2(*width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.set_width(*width);
-                                label(ui, cell);
-                            });
-                        }
-                        ui.end_row();
-                    }
-                });
-            });
-        });
+    // Laid out first, so each row is as tall as its tallest cell.
+    let mut files = Vec::new();
+    let galleys: Vec<Vec<std::sync::Arc<egui::Galley>>> = rows
+        .iter()
+        .enumerate()
+        .map(|(r, cells)| {
+            widths
+                .iter()
+                .enumerate()
+                .map(|(c, w)| {
+                    let spans = cells.get(c).map(Vec::as_slice).unwrap_or_default();
+                    let (mut cell, named) = job(ui, &cell_spans(r, spans), size, ui.visuals().text_color(), strip);
+                    cell.wrap.max_width = *w;
+                    files.extend(named.into_iter().map(|(range, path)| ((r, c), range, path)));
+                    ui.painter().layout_job(cell)
+                })
+                .collect()
+        })
+        .collect();
+    let heights: Vec<f32> = galleys.iter().map(|row| row.iter().map(|g| g.size().y).fold(0.0, f32::max) + 2.0 * PAD.y).collect();
+    let width: f32 = widths.iter().map(|w| w + 2.0 * PAD.x).sum();
+    egui::ScrollArea::horizontal().id_salt(ui.next_auto_id()).auto_shrink([false, true]).show(ui, |ui| {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, heights.iter().sum()), egui::Sense::click());
+        let painter = ui.painter();
+        // Where each cell's text starts, to find the file name under the pointer.
+        let origin = |r: usize, c: usize| {
+            let x: f32 = widths[..c].iter().map(|w| w + 2.0 * PAD.x).sum();
+            rect.min + egui::vec2(x, heights[..r].iter().sum()) + PAD
+        };
+        if let Some(pointer) = response.hover_pos() {
+            for ((r, c), range, path) in &files {
+                let g = &galleys[*r][*c];
+                let at = origin(*r, *c);
+                if !g.rect.translate(at.to_vec2()).contains(pointer) {
+                    continue;
+                }
+                let index = g.cursor_from_pos(pointer - at).index.0;
+                if !range.contains(&index) {
+                    continue;
+                }
+                let (from, to) =
+                    (g.pos_from_cursor(egui::text::CCursor::new(range.start)), g.pos_from_cursor(egui::text::CCursor::new(range.end)));
+                if (from.top() - to.top()).abs() < 1.0 {
+                    painter.hline(at.x + from.left()..=at.x + to.left(), at.y + from.bottom() - 1.0, egui::Stroke::new(1.0, t.link));
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    super::files_view::request(ui.ctx(), path.clone(), None);
+                }
+            }
+        }
+        let line = egui::Stroke::new(1.0, t.wash(0.10));
+        let r = super::style::radius(ui).min(8);
+        if let Some(h) = heights.first() {
+            let top = egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 };
+            painter.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(width, *h)), top, t.wash(0.04));
+        }
+        let mut y = rect.top();
+        for (row, h) in galleys.iter().zip(&heights) {
+            let mut x = rect.left();
+            for (g, w) in row.iter().zip(&widths) {
+                painter.galley(egui::pos2(x, y) + PAD, g.clone(), t.fg);
+                x += w + 2.0 * PAD.x;
+            }
+            y += h;
+            if y < rect.bottom() - 0.5 {
+                painter.hline(rect.x_range(), y, line);
+            }
+        }
+        let mut x = rect.left();
+        for w in &widths[..widths.len() - 1] {
+            x += w + 2.0 * PAD.x;
+            painter.vline(x, rect.y_range(), line);
+        }
+        painter.rect_stroke(rect, r, line, egui::StrokeKind::Inside);
+    });
 }
 
 /// A block of code on a card: its language and a Copy button on a bar above it, its text coloured by kind of word for

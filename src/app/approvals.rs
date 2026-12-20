@@ -91,7 +91,7 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
                         if one_line {
                             let mono = egui::TextStyle::Monospace.resolve(ui.style());
                             let format = egui::TextFormat { background: t.tint(t.link, 0.10), ..egui::TextFormat::simple(mono, t.link) };
-                            job.append(&format!("\u{2009}{}\u{2009}", a.message), 8.0, format);
+                            job.append(&format!("\u{A0}{}\u{A0}", a.message), 8.0, format);
                         }
                         ui.add(egui::Label::new(job).truncate()).on_hover_text(a.tool.clone().unwrap_or(title));
                     });

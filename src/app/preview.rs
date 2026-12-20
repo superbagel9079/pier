@@ -704,7 +704,7 @@ fn sample_project() -> std::path::PathBuf {
     let _ = std::fs::create_dir_all(dir.join("docs"));
     let _ = std::fs::write(
         dir.join("README.md"),
-        "# Blog\n\nA small blog, built with **Pier**.\n\n## Run\n\n```sh\ncargo run\n```\n\n- Write posts in `posts/`\n- Publish with `make deploy`\n\n> Drafts are not published.\n\n| File | Branch | Worktree |\n|---|---|---|\n| `hello2.txt` | `pier/worker-mxnw02ki0` | C:/Users/me/AppData/Local/Pier/worktrees/blog/worker-mxnw02ki0 |\n| `hello3.txt` | `pier/worker-mxnw02qn1` | C:/Users/me/AppData/Local/Pier/worktrees/blog/worker-mxnw02qn1 |\n",
+        "# Blog\n\nA small blog, built with **Pier**.\n\n## Run\n\n```sh\ncargo run\n```\n\n- Write posts in `posts/`\n- Publish with `make deploy`\n\n> Drafts are not published.\n\n| File | Branch | Worktree |\n|---|---|---|\n| `hello2.txt` | `pier/worker-mxnw02ki0` | `C:/Users/me/AppData/Local/Pier/worktrees/test-agents-e54351c7/worker-mxnw02ki0` |\n| `hello3.txt` | `pier/worker-mxnw02qn1` | `C:/Users/me/AppData/Local/Pier/worktrees/test-agents-e54351c7/worker-mxnw02qn1` |\n",
     );
     let _ = std::fs::write(
         dir.join("src/main.rs"),
