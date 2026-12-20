@@ -197,7 +197,7 @@ impl PierApp {
                             groups(ui, rows.iter_mut().filter(|r| r.page == key && matches(r)));
                         }
                     }
-                    ui.add_space(32.0);
+                    ui.add_space(style::space::XXXL);
                 });
             style::fade_scrolled(ui, mark, &area, 40.0);
         });

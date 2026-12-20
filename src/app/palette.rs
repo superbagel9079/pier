@@ -169,8 +169,8 @@ impl PierApp {
                 ui.add_space(10.0);
                 let edit = egui::TextEdit::singleline(&mut query)
                     .id(field_id())
-                    .hint_text(RichText::new("Search tabs, conversations, folders, settings").size(16.0).color(t.dim))
-                    .font(egui::FontId::proportional(16.0))
+                    .hint_text(RichText::new("Search tabs, conversations, folders, settings").size(style::text::LARGE).color(t.dim))
+                    .font(egui::FontId::proportional(style::text::LARGE))
                     .align(egui::Align2::LEFT_CENTER)
                     .frame(egui::Frame::NONE)
                     .desired_width(ui.available_width() - 16.0);

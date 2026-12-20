@@ -762,6 +762,8 @@ pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize)
             return r;
         }
         let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, name));
+        style::focus_ring(ui, &r, rect);
         let lit = style::hover_fade(ui, &r, r.hovered());
         let selected = current.is_some_and(|c| c == path);
         if selected {

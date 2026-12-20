@@ -320,6 +320,7 @@ fn inspector_tab(ui: &mut egui::Ui, name: &str, chosen: bool) -> egui::Response 
         ui.painter().rect_filled(rect, style::radius(ui).min(6), t.wash(0.05 * lit));
     }
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    style::focus_ring(ui, &r, rect);
     r
 }
 
@@ -332,6 +333,7 @@ fn answer_button(ui: &mut egui::Ui, icon: icons::Icon, color: egui::Color32, hin
     let fill = t.tint(color, 0.16 + 0.14 * lit);
     ui.painter().rect_filled(rect, style::radius(ui), fill);
     style::paint_icon(ui, icon, rect, 14.0, if enabled { color } else { t.dim });
+    style::focus_ring(ui, &r, rect);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
     enabled && r.tip(hint).clicked()
 }

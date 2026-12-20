@@ -1128,15 +1128,19 @@ fn error(ui: &mut egui::Ui, i: usize, text: &str, retry: bool) -> bool {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add(style::image(icons::CIRCLE_ALERT, 16.0).tint(t.red));
-                ui.add(egui::Label::new(RichText::new(&message).color(t.fg)).wrap());
-                if let Some(code) = &code {
-                    ui.label(RichText::new(format!("Error {code}")).small().color(t.red));
-                }
-                if retry {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        clicked = ui.button("Retry").on_hover_text("Sends your last message again").clicked();
+                // Retry and the code placed first, at the right: the message wraps in what is left, so a long one (or
+                // a large text size) never pushes them out of the card.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if retry {
+                        clicked = ui.button("Retry").tip("Sends your last message again").clicked();
+                    }
+                    if let Some(code) = &code {
+                        ui.label(RichText::new(format!("Error {code}")).small().color(t.red));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&message).color(t.fg)).wrap());
                     });
-                }
+                });
             });
             if message != text.trim() {
                 fold(ui, ui.make_persistent_id((i, "error")), RichText::new("Details").small().weak(), None, |ui| {

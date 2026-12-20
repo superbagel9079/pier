@@ -1169,3 +1169,28 @@ fn frame_cost() {
         println!("{name:>20}: median {:.2} ms, p95 {:.2} ms, max {:.2} ms", at(0.5), at(0.95), at(1.0));
     }
 }
+
+/// A long error with its code and Retry, in a narrow window at 150 %: the code and Retry stay inside the card.
+#[test]
+#[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
+fn preview_error_card() {
+    let _gpu = gpu();
+    let error_tab = || {
+        let mut tab = Tab::offline("C:/work/blog");
+        let event = parse_line(br#"{"type":"message_start","message":{"role":"user","content":"Write the release notes."}}"#)
+            .expect("a line")
+            .expect("an event");
+        tab.t.apply_event(&event);
+        tab.t.error(
+            r#"429 {"error":{"message":"You have sent too many requests in the last minute for this model on your plan; wait a little and send your message again, or pick another model in the menu below."}}"#,
+        );
+        tab
+    };
+    for (name, width, size) in [("error-card", 1100.0, 90), ("error-card-narrow-150", 640.0, 150)] {
+        shoot(name, egui::vec2(width, 600.0), true, |app| {
+            app.settings.text_size = size;
+            app.ws.tabs = vec![error_tab()];
+            app.ws.active = 0;
+        });
+    }
+}

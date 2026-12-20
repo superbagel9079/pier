@@ -258,8 +258,11 @@ impl<'a> Item<'a> {
         let text = ui.painter().layout_job(highlighted(self.text, self.found.clone(), body, ink, t.accent));
         let detail = self.detail.map(|d| ui.painter().layout(d.to_owned(), small.clone(), t.dim, 280.0));
         let note = self.note.map(|n| ui.painter().layout_no_wrap(n.to_owned(), small.clone(), t.dim));
-        let caps: Vec<_> =
-            self.keys.iter().map(|k| ui.painter().layout_no_wrap((*k).to_owned(), egui::FontId::proportional(11.0), t.dim)).collect();
+        let caps: Vec<_> = self
+            .keys
+            .iter()
+            .map(|k| ui.painter().layout_no_wrap((*k).to_owned(), egui::FontId::proportional(style::text::MICRO), t.dim))
+            .collect();
         let caps_width: f32 = caps.iter().map(|g| cap_width(g) + 3.0).sum();
 
         // Left to right: the check's column, the mark or icon, the text; at the right the note or the keys.

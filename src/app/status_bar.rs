@@ -354,6 +354,7 @@ fn tab_item(
     let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(18.0, 18.0));
     let close = closable.then(|| ui.interact(close_rect, ui.make_persistent_id(("tab_close", id)), egui::Sense::click()));
     if ui.is_rect_visible(rect) {
+        style::focus_ring(ui, &response, rect);
         let r = style::radius(ui);
         let lit = style::hover_fade(ui, &response, response.hovered());
         if active {

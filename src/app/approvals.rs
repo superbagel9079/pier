@@ -30,7 +30,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
     }
     let mut answer = None;
     egui::Panel::bottom(("approval", tab.id))
-        .frame(style::clear(egui::Margin { left: 24, right: 24, top: 8, bottom: 8 }))
+        .frame(style::clear(egui::Margin { left: style::space::XXL as i8, right: style::space::XXL as i8, top: 8, bottom: 8 }))
         .show_separator_line(false)
         .show(ui, |ui| answer = card(tab, ui));
     if let Some(a) = answer {

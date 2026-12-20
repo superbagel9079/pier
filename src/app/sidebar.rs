@@ -134,6 +134,7 @@ fn row(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, title));
+    style::focus_ring(ui, &response, rect);
     let hovered = ui.rect_contains_pointer(rect);
     let lit = style::hover_fade(ui, &response, hovered);
     let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(22.0, 22.0));
@@ -153,6 +154,7 @@ fn row(
         let on_base = |g: &egui::Galley| base - baseline(g);
         let mut right = rect.right() - 10.0;
         if let Some(close) = &close {
+            close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
             if close.hovered() {
                 ui.painter().rect_filled(close_rect, r, t.wash(0.10));
             }
@@ -452,7 +454,7 @@ impl PierApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (lit, pressed) = style::next_lit(ui);
                 let fill = style::mix(style::mix(t.red, egui::Color32::WHITE, 0.14 * lit), egui::Color32::BLACK, 0.15 * pressed);
-                let delete = egui::Button::new(RichText::new("Delete").color(egui::Color32::WHITE)).fill(fill);
+                let delete = egui::Button::new(RichText::new("Delete").color(style::ink_on(fill))).fill(fill);
                 if ui.add(delete).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     answer = Some(true);
                 }

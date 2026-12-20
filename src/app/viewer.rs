@@ -2,6 +2,7 @@
 //! toward the pointer, a drag moves it, a double click goes between fitted and actual size. Escape, the ×, or a
 //! click beside it closes it.
 
+use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, Color32};
 
@@ -135,6 +136,8 @@ pub fn show(ctx: &egui::Context) {
 
         let x = egui::Rect::from_center_size(egui::pos2(screen.right() - 32.0, screen.top() + 72.0), egui::vec2(32.0, 32.0));
         let xr = ui.interact(x, id().with("close"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        xr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close the picture"));
+        let xr = xr.tip("Close the picture (Escape)");
         let lit = style::hover_fade(ui, &xr, xr.hovered());
         ui.painter().circle_filled(x.center(), 16.0, style::mix(Color32::from_black_alpha(140), t.tint(t.fg, 0.25), lit));
         style::paint_icon(ui, icons::X, x, 16.0, Color32::WHITE);

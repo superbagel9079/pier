@@ -221,7 +221,7 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
             if open > 0 {
                 ui.add_enabled(false, egui::Button::new("Remove")).tip(format!("{open} conversation(s) open in it"));
             } else if confirming {
-                let red = egui::Button::new(RichText::new("Remove").color(egui::Color32::WHITE)).fill(t.red);
+                let red = egui::Button::new(RichText::new("Remove").color(style::ink_on(t.red))).fill(t.red);
                 if ui.add(red).clicked() {
                     action = Some(Action::Remove(folder.to_path_buf()));
                     ui.data_mut(|d| {

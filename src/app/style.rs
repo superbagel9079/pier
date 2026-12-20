@@ -8,6 +8,38 @@ use pier::settings::{self, Backdrop, Gradient, Look, Settings};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+/// Pier's spacing scale, in points (zoomed with the text size). Gaps and paddings take one of these; a value between
+/// two steps is a slip. Still to move to it (literals, see audit-report.md): add_space(10.0) ×20 → L or M,
+/// add_space(14.0) ×8 → L or XL, add_space(18.0/20.0/22.0) → XL or XXL, add_space(7.0/30.0/40.0); margins (14,10),
+/// (12,10), (10,6), (10,8), (12,5), (9,4), (12,14), (0,5), (16,10); the four dialogs' inner_margin(20) → XXL.
+pub mod space {
+    pub const XXS: f32 = 2.0;
+    pub const XS: f32 = 4.0;
+    pub const S: f32 = 6.0;
+    pub const M: f32 = 8.0;
+    pub const L: f32 = 12.0;
+    pub const XL: f32 = 16.0;
+    pub const XXL: f32 = 24.0;
+    pub const XXXL: f32 = 32.0;
+}
+
+/// Pier's type scale, in points before the text size setting: what `apply` gives egui's text styles, and the only
+/// sizes a `FontId` should take. Still to move to it: 13 (panes, settings galleries) → SMALL or BODY, 11.5 and 9
+/// (diagnostics, review gutter) → CODE or MICRO, 15 (projects) and body × 1.3 (Pi starting) → LARGE or TITLE.
+pub mod text {
+    /// Key caps, badges.
+    pub const MICRO: f32 = 11.0;
+    pub const SMALL: f32 = 12.0;
+    pub const CODE: f32 = 13.0;
+    pub const BODY: f32 = 14.0;
+    /// The palette's field, Markdown's second-level headings.
+    pub const LARGE: f32 = 16.0;
+    pub const TITLE: f32 = 20.0;
+}
+
+/// A control's height (buttons, icon buttons, chips, tabs, fields); rows of a list are taller.
+pub const CONTROL_H: f32 = 28.0;
+
 /// The theme's colors and how boxes are drawn; everything else is mixed from them.
 #[derive(Clone, PartialEq)]
 pub struct Theme {
@@ -242,6 +274,21 @@ fn readable_on(c: Color32, toward: Color32, on: &[Color32]) -> Color32 {
     out
 }
 
+/// `c` made lighter (over a dark background) or darker, just enough to read at `READABLE` on every one of `on`; its
+/// hue and saturation kept, so a state colour still says its state (an amber, not a grey, for a light theme's yellow).
+fn readable_hue(c: Color32, dark: bool, on: &[Color32]) -> Color32 {
+    let (h, s, l) = to_hsl(c);
+    let mut out = c;
+    for step in 1..=50 {
+        if on.iter().all(|b| contrast(out, *b) >= READABLE) {
+            break;
+        }
+        let k = step as f32 / 50.0;
+        out = from_hsl(h, s, if dark { l + (1.0 - l) * k } else { l * (1.0 - k) });
+    }
+    out
+}
+
 fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
     let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * k).round() as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
@@ -257,6 +304,13 @@ impl Theme {
         self.fg = readable_on(self.fg, extreme, &on);
         self.dim = readable_on(self.dim, self.fg, &on);
         self.link = readable_on(self.link, self.fg, &on);
+        // The states are read as text too ("Signed in", an error, "Waiting for you"): as readable as the links, and
+        // still green, red and yellow (moved toward the text, a light theme's yellow turned grey and lost its meaning).
+        self.green = readable_hue(self.green, dark, &on);
+        self.red = readable_hue(self.red, dark, &on);
+        self.yellow = readable_hue(self.yellow, dark, &on);
+        // A main button's text (Allow, Save all) on its fill.
+        self.primary_fg = readable_on(self.primary_fg, ink_on(self.primary), &[self.primary]);
         self
     }
 
@@ -726,7 +780,7 @@ impl Theme {
             // No colours of its own: Pier's, leaning to the look's accent.
             (t.green, t.red, t.yellow) = (harmonize(t.green, t.accent), harmonize(t.red, t.accent), harmonize(t.yellow, t.accent));
         }
-        t
+        t.readable() // the states just set read as text too
     }
     /// `color` laid over the background at `amount` (0 to 1), as an opaque color: the light tints of the design.
     pub fn tint(&self, color: Color32, amount: f32) -> Color32 {
@@ -1001,19 +1055,19 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
     ctx.all_styles_mut(|s| {
         use egui::FontId;
         s.text_styles = [
-            (TextStyle::Heading, FontId::new(20.0, bold())),
-            (TextStyle::Body, FontId::proportional(14.0)),
-            (TextStyle::Button, FontId::proportional(14.0)),
-            (TextStyle::Small, FontId::proportional(12.0)),
-            (TextStyle::Monospace, FontId::monospace(13.0)),
+            (TextStyle::Heading, FontId::new(text::TITLE, bold())),
+            (TextStyle::Body, FontId::proportional(text::BODY)),
+            (TextStyle::Button, FontId::proportional(text::BODY)),
+            (TextStyle::Small, FontId::proportional(text::SMALL)),
+            (TextStyle::Monospace, FontId::monospace(text::CODE)),
         ]
         .into();
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(12.0, 6.0);
-        s.spacing.interact_size.y = 28.0;
-        s.spacing.window_margin = egui::Margin::same(16);
-        s.spacing.menu_margin = egui::Margin::same(4);
-        s.spacing.menu_spacing = 2.0;
+        s.spacing.item_spacing = egui::vec2(space::M, space::S);
+        s.spacing.button_padding = egui::vec2(space::L, space::S);
+        s.spacing.interact_size.y = CONTROL_H;
+        s.spacing.window_margin = egui::Margin::same(space::XL as i8);
+        s.spacing.menu_margin = egui::Margin::same(space::XS as i8);
+        s.spacing.menu_spacing = space::XXS;
         s.spacing.scroll = scroll_style();
         // Help comes a little sooner than egui's default; from one icon to the next it is already immediate.
         s.interaction.tooltip_delay = 0.3;
@@ -1408,7 +1462,9 @@ pub fn notice<R>(ui: &mut egui::Ui, color: Color32, text: &str, actions: impl Fn
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_min_height(28.0);
-                ui.add(image(icons::CIRCLE_ALERT, 16.0).tint(color));
+                // A success says so by its icon too, not by its green alone.
+                let icon = if color == t.green { icons::CHECK } else { icons::CIRCLE_ALERT };
+                ui.add(image(icon, 16.0).tint(color));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let r = actions(ui);
@@ -1586,8 +1642,24 @@ pub fn icon_button_in(
             mix(t.dim, t.fg, lit)
         };
         paint_icon(ui, icon, rect, 16.0, color);
+        focus_ring(ui, &response, rect);
     }
     response.tip(hint)
+}
+
+/// White or black, whichever reads better on `fill` (a red Delete button: white on a light theme's red read at 2.3:1).
+pub fn ink_on(fill: Color32) -> Color32 {
+    if contrast(Color32::WHITE, fill) >= contrast(Color32::BLACK, fill) { Color32::WHITE } else { Color32::BLACK }
+}
+
+/// Where Tab is, for the keyboard: a ring around a hand-drawn control that has the focus. The mouse never gives these
+/// the focus, so nothing changes for a click. Readable (4.5:1) on the background, whatever the theme's accent.
+pub fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
+    if response.has_focus() {
+        let t = theme(ui);
+        let ring = readable_on(t.accent, t.fg, &[t.bg, t.card]);
+        ui.painter().rect_stroke(rect, radius(ui), Stroke::new(1.5, ring), egui::StrokeKind::Inside);
+    }
 }
 
 /// How lit a control is under the pointer, 0 to 1: a hover's tint fades in, and out a little slower.
@@ -1839,7 +1911,7 @@ pub fn slider(ui: &mut egui::Ui, value: &mut u8, range: std::ops::RangeInclusive
     if shown > 0.0 {
         let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, response.id.with("pier_value")));
         painter.multiply_opacity(shown);
-        let galley = painter.layout_no_wrap(value.to_string(), egui::FontId::proportional(11.0), t.fg);
+        let galley = painter.layout_no_wrap(value.to_string(), egui::FontId::proportional(text::MICRO), t.fg);
         let size = egui::vec2(galley.size().x + 12.0, 18.0);
         let bottom = y - 13.0 + 4.0 * (1.0 - shown);
         let bubble = egui::Rect::from_min_size(egui::pos2(x - size.x / 2.0, bottom - size.y), size);
@@ -1926,6 +1998,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
             let fill = if on { Color32::TRANSPARENT } else { t.wash(0.06 * hover) };
             let r = ui.add(egui::Button::new(text).fill(fill).min_size(egui::vec2(0.0, 26.0)));
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+            focus_ring(ui, &r, r.rect);
             span = span.union(r.rect);
             if on {
                 chosen = Some(r.rect);
@@ -1987,6 +2060,7 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
         let knob = egui::Rect::from_min_size(egui::pos2(left, rect.top() + gap), egui::vec2(side, side));
         let knob_color = mix(t.tint(t.fg, 0.5), t.accent, tint);
         ui.painter().rect_filled(knob, (r - 4.0).max(0.0), knob_color);
+        focus_ring(ui, &response, rect.expand(2.0));
     }
     response
 }
@@ -2267,7 +2341,7 @@ fn show_tip(response: &egui::Response, text: &str) {
             if !keys.is_empty() {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for k in &keys {
-                    let g = ui.painter().layout_no_wrap(k.clone(), egui::FontId::proportional(11.0), t.dim);
+                    let g = ui.painter().layout_no_wrap(k.clone(), egui::FontId::proportional(text::MICRO), t.dim);
                     let (r, _) = ui.allocate_exact_size(egui::vec2((g.size().x + 10.0).max(18.0), 18.0), egui::Sense::hover());
                     ui.painter().rect_filled(r, corner.nw.min(4), mix(fill, t.accent, 0.22));
                     ui.painter().galley(r.center() - g.size() / 2.0, g, t.dim);
@@ -2537,12 +2611,15 @@ mod contrast_tests {
         ] {
             for dark in [true, false] {
                 let t = Theme::of_look(look, dark);
-                for (name, c) in [("text", t.fg), ("secondary text", t.dim), ("links", t.link)] {
+                let states = [("green", t.green), ("red", t.red), ("yellow", t.yellow)];
+                for (name, c) in [("text", t.fg), ("secondary text", t.dim), ("links", t.link)].into_iter().chain(states) {
                     for (on, b) in [("background", t.bg), ("cards", t.card)] {
                         let r = contrast(c, b);
                         assert!(r >= READABLE - 0.05, "{look:?} ({}): {name} on {on} at {r:.2}:1", if dark { "dark" } else { "light" });
                     }
                 }
+                let r = contrast(t.primary_fg, t.primary);
+                assert!(r >= READABLE - 0.05, "{look:?} ({}): a main button's text at {r:.2}:1", if dark { "dark" } else { "light" });
             }
         }
     }
