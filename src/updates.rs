@@ -311,8 +311,19 @@ fn pi_update(args: &[&str], step: &dyn Fn(&str)) -> Result<(), String> {
 /// Puts the newest version of the browser server in Pi's mcp.json (Pier keeps a newer one than its own).
 fn browser_server_update() -> Result<String, String> {
     let latest = found().and_then(|f| f.mcp_latest).ok_or("no version found: check again")?;
+    download_browser_server(&latest)?;
     crate::addons::set_browser_server_version(&latest)?;
     Ok(latest)
+}
+
+/// Downloads `version` of the browser server, before Pi is pointed at it: Pi starts it from the copy on disk
+/// (`addons::browser_server`), and npm does not find there a version newer than what it last read of the package.
+pub fn download_browser_server(version: &str) -> Result<(), String> {
+    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    quiet(Path::new(npx), &home, &["-y", &format!("{MCP_PACKAGE}@{version}"), "--version"])
+        .map(drop)
+        .map_err(|e| format!("could not download {MCP_PACKAGE} {version}: {e}"))
 }
 
 /// Brings the folder up to date and builds Pier aside (the running one is locked): Relaunch swaps them.
@@ -362,6 +373,14 @@ pub fn relaunch(built: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// npx found and run as Pier does it (network, or npm's copy): `cargo test --lib live_browser_server -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_browser_server() {
+        download_browser_server(PINNED_MCP).unwrap();
+        assert!(download_browser_server("0.0.0-none").is_err());
+    }
 
     #[test]
     fn versions_compare_by_their_numbers() {

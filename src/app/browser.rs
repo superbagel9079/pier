@@ -147,6 +147,11 @@ impl Page {
         self.seen().url.clone()
     }
 
+    /// Nothing opened in it yet: its window stays hidden, Pier's own card shows instead of a block of one colour.
+    fn blank(&self) -> bool {
+        matches!(self.seen().url.as_str(), "" | "about:blank")
+    }
+
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -282,7 +287,7 @@ impl Browsers {
                 let _ = view.load_url(&url);
             }
             match rect {
-                Some(r) if !covered => {
+                Some(r) if !covered && !page.blank() => {
                     let bounds = wry::Rect {
                         position: PhysicalPosition::new((r.left() * ppp).round() as i32, (r.top() * ppp).round() as i32).into(),
                         size: PhysicalSize::new((r.width() * ppp).round() as u32, (r.height() * ppp).round() as u32).into(),
@@ -418,6 +423,8 @@ fn build(
             position: PhysicalPosition::new((r.left() * ppp) as i32, (r.top() * ppp) as i32).into(),
             size: PhysicalSize::new((r.width() * ppp) as u32, (r.height() * ppp) as u32).into(),
         })
+        // Shown by `sync`, once it has something to show.
+        .with_visible(false)
         .with_background_color((bg.r(), bg.g(), bg.b(), 255))
         // Forgotten when it closes: no cookie, no history, no cache stays.
         .with_incognito(true)
