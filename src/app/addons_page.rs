@@ -2,6 +2,7 @@
 //! things on and off), and what can be found (cards, from the MCP registry, GitHub and npm), each looked at on its
 //! own sheet before it is installed. The network and Pi's commands run on threads; the page never waits on them.
 
+use super::style::Tip;
 use super::{icons, menu, style};
 use eframe::egui::{self, RichText};
 use pier::addons::{self, McpEntry, PackageEntry, Scope, SkillEntry};
@@ -694,7 +695,7 @@ fn card(ui: &mut egui::Ui, found: &Found, size: egui::Vec2) -> egui::Response {
     let foot = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 16.0), inner.max);
     let mut foot_ui = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::top_down(egui::Align::Min)));
     foot_ui.add(egui::Label::new(RichText::new(found.source()).small().color(t.dim)).truncate());
-    r.on_hover_text(found.description())
+    r.tip(found.description())
 }
 
 fn paint_icon_tile(ui: &egui::Ui, rect: egui::Rect, kind: Kind) {
@@ -871,7 +872,7 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
             let b = egui::Button::image_and_text(style::image(icons::EXTERNAL_LINK, 13.0).tint(t.dim), label)
                 .frame_when_inactive(false)
                 .min_size(egui::vec2(0.0, tall));
-            if ui.add(b).on_hover_text(&url).clicked() {
+            if ui.add(b).tip(&url).clicked() {
                 open_link(&url);
             }
         }

@@ -365,7 +365,7 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
             if files > 0 {
                 if ui
                     .add(style::primary(ui, "Merge"))
-                    .on_hover_text(format!("Commits its changes as \"{}\" and merges {} into your branch", commit_message(agent), w.branch))
+                    .tip(format!("Commits its changes as \"{}\" and merges {} into your branch", commit_message(agent), w.branch))
                     .clicked()
                 {
                     act(ui.ctx(), w, Some(commit_message(agent)));

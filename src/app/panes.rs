@@ -2,6 +2,7 @@
 //! it. A conversation's tab, or a pane's head, is taken by the pointer and follows it as if held; dropped on a pane's
 //! edge it opens there, on its middle it takes that pane's place, and the other panes move aside meanwhile.
 
+use super::style::Tip;
 use super::{PierApp, icons, menu, motion, status_bar, style};
 use eframe::egui::{self, Pos2, Rect, Vec2, emath::Rot2, pos2, vec2};
 
@@ -646,7 +647,7 @@ impl PierApp {
             menu::separator(ui);
             menu::note(ui, "Drag a tab onto a conversation: to an edge to open it there, to the middle to swap.");
         });
-        response.on_hover_text("Layout");
+        response.tip("Layout");
         if let Some(preset) = chosen {
             // The active conversation first (the large pane), then those shown, then the other tabs in order.
             let active = self.pane_focus_id();
@@ -911,6 +912,7 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     let font = egui::TextStyle::Small.resolve(ui.style());
     let g = style::faded(ui, &me.title, font.clone(), if active { t.fg } else { t.dim }, room);
     let width = g.size().x.min(room);
+    let cut = ui.painter().layout_no_wrap(me.title.clone(), font.clone(), t.fg).size().x > room;
     let top = (rect.center().y - g.size().y / 2.0).round();
     // The dot, the icon and the chevron sit on the middle of the small letters (half an x-height over the baseline),
     // not on the middle of the line, which has room for accents and descenders.
@@ -932,7 +934,7 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     style::paint_icon(ui, icons::X, close_rect, 14.0, if close.hovered() { t.fg } else { t.dim });
     // The × lies on the head, which is under the pointer there too: the × alone says what a click does.
     let on_close = close.hovered();
-    let close = close.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close this pane").clicked();
+    let close = close.on_hover_cursor(egui::CursorIcon::PointingHand).tip("Close this pane").clicked();
     if head.hovered() && !head.dragged() && !on_close {
         // A hand over the title, which looks like the menu it opens; the empty rest is where the pane is taken from.
         let on_title = head.hover_pos().is_some_and(|p| p.x <= chevron.right() + 6.0);
@@ -943,8 +945,13 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     {
         return Head::Lift(pane, at);
     }
-    let head =
-        if on_close { head } else { head.on_hover_text(format!("{}\nClick to show something else here; drag to move the pane", me.title)) };
+    if !on_close {
+        // Under the title, not under the middle of the pane; the title said again only when it is cut short.
+        let mut at = head.clone();
+        at.rect = Rect::from_x_y_ranges(rect.left()..=chevron.right(), rect.y_range());
+        let help = "Click to show something else here; drag to move the pane";
+        at.tip(if cut { format!("{}\n{help}", me.title) } else { help.to_owned() });
+    }
     let mut chosen = None;
     menu::under(ui, head, |ui| {
         ui.set_min_width(220.0);

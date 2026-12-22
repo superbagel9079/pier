@@ -2,6 +2,7 @@
 //! account signs in in the browser (GitHub: a one-time code shown here) or in the tool's own window; Pier never
 //! sees a password or a token. The sign-in card is also shown in the Git view, where Pi's requests land.
 
+use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, RichText};
 use pier::forge::{self, Account, Forge, Phase};
@@ -128,7 +129,7 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
                 if k.at.is_some() && k.version.is_none() {
                     if ui
                         .add(style::primary(ui, &format!("Install {}", f.cli())))
-                        .on_hover_text(format!("winget install --id {} -e", f.winget()))
+                        .tip(format!("winget install --id {} -e", f.winget()))
                         .clicked()
                         && let Err(e) = forge::install(f)
                     {
@@ -139,7 +140,7 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
                             egui::Button::image(style::image(icons::REFRESH, 14.0).tint(t.dim).alt_text("Look again"))
                                 .frame_when_inactive(false),
                         )
-                        .on_hover_text("Look again")
+                        .tip("Look again")
                         .clicked()
                     {
                         forget(f);
@@ -151,14 +152,14 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
                     let mut host: String = ui.data(|d| d.get_temp(host_id(f))).unwrap_or_default();
                     let wanted = if other && !host.trim().is_empty() { host.trim().to_owned() } else { f.default_host().to_owned() };
                     let b = egui::Button::image_and_text(style::image(icons::PLUS, 14.0).tint(t.fg), "Add an account");
-                    if ui.add_enabled(!running && forge::valid_host(&wanted), b).on_hover_text(format!("Sign in on {wanted}")).clicked() {
+                    if ui.add_enabled(!running && forge::valid_host(&wanted), b).tip(format!("Sign in on {wanted}")).clicked() {
                         forge::start_sign_in(f, &wanted, None);
                     }
                     if other {
                         // Back to the public forge: the field goes, and what was typed with it.
                         let close = egui::Button::image(style::image(icons::X, 12.0).tint(t.dim).alt_text("Back to the public server"))
                             .frame_when_inactive(false);
-                        if ui.add(close).on_hover_text(format!("Back to {}", f.default_host())).clicked() {
+                        if ui.add(close).tip(format!("Back to {}", f.default_host())).clicked() {
                             host.clear();
                             ui.data_mut(|d| d.insert_temp(other_id, false));
                         } else {
@@ -167,7 +168,7 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
                         ui.data_mut(|d| d.insert_temp(host_id(f), host));
                     } else if ui
                         .add(egui::Label::new(RichText::new("Another server").small().color(t.link)).sense(egui::Sense::click()))
-                        .on_hover_text(format!("An account on a server of your own or your company's, not {}", f.default_host()))
+                        .tip(format!("An account on a server of your own or your company's, not {}", f.default_host()))
                         .clicked()
                     {
                         ui.data_mut(|d| d.insert_temp(other_id, true));
@@ -204,11 +205,7 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
                             ctx.request_repaint();
                         });
                     }
-                    if a.forge == Forge::GitHub
-                        && !a.active
-                        && !a.broken
-                        && ui.button("Use this one").on_hover_text("gh auth switch").clicked()
-                    {
+                    if a.forge == Forge::GitHub && !a.active && !a.broken && ui.button("Use this one").tip("gh auth switch").clicked() {
                         let a = a.clone();
                         let ctx = ui.ctx().clone();
                         std::thread::spawn(move || {
@@ -286,7 +283,7 @@ pub(super) fn sign_in_card(ui: &mut egui::Ui) -> bool {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(egui::Button::image(style::image(icons::X, 12.0).tint(t.dim).alt_text("Close")).frame_when_inactive(false))
-                        .on_hover_text("Close")
+                        .tip("Close")
                         .clicked()
                     {
                         forge::dismiss();
@@ -310,7 +307,7 @@ pub(super) fn sign_in_card(ui: &mut egui::Ui) -> bool {
                 ui.label(RichText::new("Enter this code on the page that opens, then allow the access:").small());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(code).monospace().size(20.0).strong());
-                    if ui.add(style::primary(ui, "Copy and open")).on_hover_text(url).clicked() {
+                    if ui.add(style::primary(ui, "Copy and open")).tip(url).clicked() {
                         ui.ctx().copy_text(code.clone());
                         open_link(url);
                     }

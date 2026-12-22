@@ -93,7 +93,7 @@ fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
                             let format = egui::TextFormat { background: t.tint(t.link, 0.10), ..egui::TextFormat::simple(mono, t.link) };
                             job.append(&format!("\u{A0}{}\u{A0}", a.message), 8.0, format);
                         }
-                        ui.add(egui::Label::new(job).truncate()).on_hover_text(a.tool.clone().unwrap_or(title));
+                        ui.add(egui::Label::new(job).truncate()).tip(a.tool.clone().unwrap_or(title));
                     });
                 });
             });

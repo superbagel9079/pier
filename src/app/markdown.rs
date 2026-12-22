@@ -2,6 +2,7 @@
 //! clickable: a model's answer cannot send anyone to a web page with one click). Parsing is pure and tested; drawing
 //! only lays the pieces out.
 
+use super::style::Tip;
 use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -252,7 +253,10 @@ fn label(ui: &mut egui::Ui, (job, files): (LayoutJob, Vec<(std::ops::Range<usize
     }
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    r.clone().on_hover_text_at_pointer(format!("Open {name}"));
+    let mut at = r.clone();
+    at.rect = if (from.top() - to.top()).abs() < 1.0 { egui::Rect::from_min_max(from.min, to.max) } else { from };
+    at.rect = at.rect.translate(r.rect.min.to_vec2());
+    at.tip(format!("Open {name}"));
     // The text is selectable, so a click is told apart by hand: pressed on this name, let go there, hardly moved
     // (a selection dragged from elsewhere and let go over the name doesn't open it).
     let pressed_id = r.id.with(("file pressed", path));

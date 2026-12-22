@@ -96,13 +96,15 @@ pub const MIN_WINDOW: f32 = 760.0;
 const FIRST_SAVED: usize = 5;
 /// A row of the list.
 const ROW: f32 = 32.0;
-/// From a row's edge to its text: the column's title and a project's mark start there.
+/// A project's row: a heading over its conversations, lower and quieter than them.
+const HEAD: f32 = 28.0;
+/// From a row's edge to its text: the column's title, a project's mark and the conversations' titles start there.
 const EDGE: f32 = 12.0;
 /// A project's mark, and the gap after it.
-const MARK: f32 = 16.0;
-const MARK_GAP: f32 = 8.0;
-/// A conversation's title starts under its project's name.
-const CHILD: f32 = EDGE + MARK + MARK_GAP;
+const MARK: f32 = 14.0;
+const MARK_GAP: f32 = 7.0;
+/// Where a project's name starts, after its mark.
+const NAME: f32 = EDGE + MARK + MARK_GAP;
 
 /// 5 min ago as 5 min, to fit beside a title.
 fn short_ago(when: &str) -> &str {
@@ -117,7 +119,7 @@ enum End {
     Working,
 }
 
-/// A list row (a conversation, a saved session): its title indented under the folder's, `end` at the right; a hovered row that
+/// A list row (a conversation, a saved session): its title at the column's edge, `end` at the right; a hovered row that
 /// can close shows ×. Returns the row's response and whether × was clicked.
 fn row(
     ui: &mut egui::Ui,
@@ -180,7 +182,7 @@ fn row(
                 }
             }
         }
-        let mut left = rect.left() + CHILD;
+        let mut left = rect.left() + EDGE;
         // A fork: an elbow from the row above (the conversation it came from) and a branch, then its title.
         if fork != Fork::No {
             let (x, y) = (left + 2.0, rect.center().y);
@@ -554,7 +556,7 @@ impl PierApp {
         let (mut select, mut close, mut start_in, mut rename) = (None, None, None, None);
         let mut remove: Option<PathBuf> = None;
         // While a project is held: it is not in the list, and the room where it would land opens.
-        let mut room = Room::new(self.history.dragging.as_ref(), false, ROW);
+        let mut room = Room::new(self.history.dragging.as_ref(), false, HEAD);
         let mut middles = Vec::new();
         for folder in &folders {
             if room.holds(folder) {
@@ -610,7 +612,7 @@ impl PierApp {
             }
             if open {
                 self.folder_contents(ui, folder, (&mut select, &mut close, &mut rename));
-                ui.add_space(6.0);
+                ui.add_space(style::space::L);
             }
             middles.push((folder.clone(), (top + ui.cursor().top()) / 2.0 - room.opened));
         }
@@ -678,10 +680,10 @@ impl PierApp {
                     if !pier::recent::is_no_folder(&folder) {
                         style::paint_folder_mark(painter, mark, &folder, 3);
                     }
-                    let left = rect.left() + CHILD;
+                    let left = rect.left() + NAME;
                     let mut job = egui::text::LayoutJob::single_section(
                         folder_name(&folder),
-                        egui::TextFormat::simple(egui::TextStyle::Body.resolve(&ctx.global_style()), t.fg),
+                        egui::TextFormat::simple(egui::TextStyle::Small.resolve(&ctx.global_style()), t.fg),
                     );
                     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - 12.0 - left);
                     let g = painter.layout_job(job);
@@ -771,7 +773,7 @@ impl PierApp {
         let note = |ui: &mut egui::Ui, text: &str| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.add_space(CHILD);
+                ui.add_space(EDGE);
                 ui.label(RichText::new(text).small().weak());
             });
             ui.add_space(4.0);
@@ -1010,7 +1012,7 @@ fn folder_row(ui: &mut egui::Ui, folder: &PathBuf, open: Option<bool>) -> (egui:
     let t = style::theme(ui);
     let name = folder_name(folder);
     // Dragged to reorder the projects.
-    let (rect, head) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click_and_drag());
+    let (rect, head) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEAD), egui::Sense::click_and_drag());
     let hovered = ui.rect_contains_pointer(rect);
     let end =
         |from_right: f32| egui::Rect::from_center_size(egui::pos2(rect.right() - from_right, rect.center().y), egui::vec2(22.0, 22.0));
@@ -1024,12 +1026,12 @@ fn folder_row(ui: &mut egui::Ui, folder: &PathBuf, open: Option<bool>) -> (egui:
     if pier::recent::is_no_folder(folder) {
         style::paint_icon(ui, icons::MESSAGE_SQUARE, mark, 14.0, t.dim);
     } else {
-        style::mark(&mut ui.new_child(egui::UiBuilder::new().max_rect(mark)), folder);
+        style::paint_folder_mark(ui.painter(), mark, folder, style::radius(ui).min(3));
     }
-    let left = rect.left() + CHILD;
+    let left = rect.left() + NAME;
     let right = if plus.is_some() { plus_rect.left() } else { chevron_rect.left() } - 4.0;
-    let color = if open.is_some() { t.fg } else { t.dim };
-    let g = style::faded(ui, &name, egui::TextStyle::Body.resolve(ui.style()), color, right - left);
+    let color = style::mix(t.dim, t.fg, lit);
+    let g = style::faded(ui, &name, egui::TextStyle::Small.resolve(ui.style()), color, right - left);
     ui.painter().galley(egui::pos2(left, rect.center().y - g.size().y / 2.0), g, color);
     let chevron = match open {
         Some(true) => icons::CHEVRON_DOWN,

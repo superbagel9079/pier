@@ -5,6 +5,7 @@
 //! The page is a window over Pier's: nothing Pier paints can go over it. So it hides while a menu is open or a
 //! tab is being moved, and shows again after.
 
+use super::style::Tip;
 use super::{icons, menu, style};
 use eframe::egui::{self, RichText};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -600,7 +601,7 @@ pub(super) fn show(page: &mut Page, ui: &mut egui::Ui, driver: Option<&str>, set
                 // Take over first, on the right: the conversation's name gets what is left, cut short.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let b = egui::Button::new(RichText::new("Take over").small().color(t.accent)).frame_when_inactive(false);
-                    stop = ui.add(b).on_hover_text("Stops Pi's run: the page is yours").clicked();
+                    stop = ui.add(b).tip("Stops Pi's run: the page is yours").clicked();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(format!("Pi is driving · {title}")).small().color(t.accent)).truncate());
                     });
@@ -657,7 +658,7 @@ fn isolation(ui: &mut egui::Ui, compact: bool) {
             });
         }
     });
-    r.on_hover_text("What this browser keeps apart");
+    r.tip("What this browser keeps apart");
 }
 
 #[cfg(test)]

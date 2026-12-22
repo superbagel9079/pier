@@ -248,11 +248,8 @@ fn clone_offer(ws: &mut Workspace, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if session.is_some() {
                 let b = ui.add_enabled(!busy, style::primary(ui, "Continue there"));
-                let b = if busy {
-                    b.on_disabled_hover_text("When Pi has finished")
-                } else {
-                    b.on_hover_text("This conversation, carried over to it")
-                };
+                let b =
+                    if busy { b.on_disabled_hover_text("When Pi has finished") } else { b.tip("This conversation, carried over to it") };
                 if b.clicked() {
                     choice = Some(Choice::Continue);
                 }

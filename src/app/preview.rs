@@ -214,9 +214,14 @@ pub(super) fn harness_with<'a>(
     super::motion::still();
     let recent = std::env::temp_dir().join("pier-preview-recent.json");
     // Not PierApp::new: that also prunes the real checkpoints.
+    // The projects' order and folds too: never the user's own file.
+    let mut history = super::sidebar::History::default();
+    let projects = std::env::temp_dir().join(format!("pier-preview-projects-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&projects);
+    history.projects = Some(pier::projects::Projects::load(projects));
     let mut app = PierApp {
         ws: Workspace::new(vec![], recent),
-        history: Default::default(),
+        history,
         sidebar_open: false,
         new_page: None,
         presets: Ok(vec![]),
@@ -396,6 +401,15 @@ fn preview() {
     idea.get_by_label("Find a failing test and fix it").hover();
     idea.run_steps(4);
     save(&mut idea, "new-idea-hover");
+    // The projects unfolded: their conversations at the column's edge, under quiet headings.
+    shoot("sidebar-open", egui::vec2(1200.0, 820.0), true, |app| {
+        tabs(true)(app);
+        let folders: Vec<_> = app.ws.tabs.iter().map(|t| t.folder.clone()).collect();
+        let projects = app.history.projects.as_mut().expect("given by the harness");
+        for folder in &folders {
+            projects.set_open(folder, true);
+        }
+    });
     // A very wide window: the run's line, the approval and the message box stay in the reading column.
     shoot("wide-running", egui::vec2(2000.0, 900.0), true, |app| {
         tabs(true)(app);
@@ -856,6 +870,20 @@ fn preview_features() {
         let id = app.browsers.open(&egui::Context::default(), "localhost:5173");
         app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
     });
+    // The help of a pane's head, under its title.
+    let mut head = harness(
+        egui::vec2(1400.0, 820.0),
+        true,
+        |_| {},
+        |app| {
+            in_project(app);
+            let id = app.browsers.open(&egui::Context::default(), "localhost:5173");
+            app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
+        },
+    );
+    head.hover_at(egui::pos2(712.0, 68.0));
+    head.run_steps(40);
+    save(&mut head, "tip-pane-head");
     // The same, narrow: the bar keeps the address, the page stays in its pane.
     shoot("browser-narrow", egui::vec2(900.0, 700.0), true, |app| {
         in_project(app);

@@ -2,6 +2,7 @@
 //! history as a tree) and the head's branch chip with its menu. Read in the background, every few seconds while
 //! shown; git's own commands do the work, started by the user.
 
+use super::style::Tip;
 use super::{icons, menu, style};
 use eframe::egui::{self, Color32, RichText};
 use pier::git::{self, Repo};
@@ -166,9 +167,7 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
         if any_button {
             ui.horizontal_wrapped(|ui| {
                 let enabled = running.is_none();
-                if repo.upstream.is_some()
-                    && ui.add_enabled(enabled, egui::Button::new("Pull")).on_hover_text("git pull --ff-only").clicked()
-                {
+                if repo.upstream.is_some() && ui.add_enabled(enabled, egui::Button::new("Pull")).tip("git pull --ff-only").clicked() {
                     act(ui.ctx(), folder, "Pull", vec!["pull".into(), "--ff-only".into()]);
                 }
                 let push = if repo.upstream.is_some() { "Push" } else { "Publish" };
@@ -179,15 +178,11 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
                 };
                 let can_push = repo.branch.is_some() && (repo.upstream.is_none() || repo.ahead > 0);
                 if pushable(&repo)
-                    && ui
-                        .add_enabled(enabled && can_push, egui::Button::new(push))
-                        .on_hover_text(format!("git {}", push_args.join(" ")))
-                        .clicked()
+                    && ui.add_enabled(enabled && can_push, egui::Button::new(push)).tip(format!("git {}", push_args.join(" "))).clicked()
                 {
                     act(ui.ctx(), folder, push, push_args);
                 }
-                if repo.has_origin && ui.add_enabled(enabled, egui::Button::new("Fetch")).on_hover_text("git fetch --all --prune").clicked()
-                {
+                if repo.has_origin && ui.add_enabled(enabled, egui::Button::new("Fetch")).tip("git fetch --all --prune").clicked() {
                     act(ui.ctx(), folder, "Fetch", vec!["fetch".into(), "--all".into(), "--prune".into()]);
                 }
             });
@@ -200,7 +195,7 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
             let label = format!("{} · {}", git::forge(web).unwrap_or("Remote"), web.trim_start_matches("https://"));
             if ui
                 .add(egui::Label::new(RichText::new(label).small().color(t.link)).sense(egui::Sense::click()))
-                .on_hover_text("Open in the browser")
+                .tip("Open in the browser")
                 .clicked()
             {
                 open_link(web);
@@ -239,7 +234,7 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
         for b in &repo.branches {
             let text = if b.current { style::strong(&b.name) } else { RichText::new(&b.name) };
             let r = ui.add(egui::Button::selectable(b.current, text).min_size(egui::vec2(ui.available_width(), 26.0)));
-            let r = if b.current { r.on_hover_text("The branch you are on") } else { r.on_hover_text(format!("Switch to {}", b.name)) };
+            let r = if b.current { r.tip("The branch you are on") } else { r.tip(format!("Switch to {}", b.name)) };
             if r.clicked() && !b.current && running.is_none() {
                 act(ui.ctx(), folder, &format!("Switch to {}", b.name), vec!["switch".into(), b.name.clone()]);
             }
@@ -298,9 +293,9 @@ fn nested_card(ui: &mut egui::Ui, nested: &[PathBuf]) {
             ui.horizontal(|ui| {
                 ui.add(style::image(icons::GIT_BRANCH, 14.0).tint(t.dim));
                 let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                ui.label(name).on_hover_text(path.display().to_string());
+                ui.label(name).tip(path.display().to_string());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Open as a project").on_hover_text("A new conversation in it").clicked() {
+                    if ui.button("Open as a project").tip("A new conversation in it").clicked() {
                         ui.data_mut(|d| d.insert_temp(open_id(), path.clone()));
                     }
                 });

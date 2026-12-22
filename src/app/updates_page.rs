@@ -1,6 +1,7 @@
 //! Settings › Updates: Pier, Pi, the browser engine, the browser server and Pi's packages, each with its version
 //! and, when a newer one is out, a button. Nothing updates without the user.
 
+use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, Color32, RichText};
 use pier::updates::{self, Item, Job};
@@ -177,7 +178,7 @@ fn row(
             Some(Job::Relaunch(built)) => {
                 if ui
                     .add(style::primary(ui, "Relaunch Pier"))
-                    .on_hover_text("Pier closes, the new build takes its place, and it opens again.")
+                    .tip("Pier closes, the new build takes its place, and it opens again.")
                     .clicked()
                 {
                     match updates::relaunch(&built) {
@@ -191,7 +192,7 @@ fn row(
                 if ui.button("Try again").clicked() {
                     updates::update(item, wake.clone());
                 }
-                ui.add(egui::Label::new(RichText::new(&e).small().color(t.red)).truncate()).on_hover_text(e);
+                ui.add(egui::Label::new(RichText::new(&e).small().color(t.red)).truncate()).tip(e);
             }
             done => match new {
                 Some(what) => {

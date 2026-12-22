@@ -1,6 +1,7 @@
 //! Settings › Diagnostics, under its rows (the level, how long files are kept, the frame meter): what Pier wrote
 //! down, live, filtered by where it comes from; a bug report to paste; the logs folder.
 
+use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, RichText};
 use pier::diag::{self, Kind, Line, Source};
@@ -42,12 +43,12 @@ pub(super) fn show(ui: &mut egui::Ui) {
         let b =
             egui::Button::image_and_text(style::image(icons::CLIPBOARD, 14.0).tint(t.primary_fg), RichText::new(label).color(t.primary_fg))
                 .fill(t.primary);
-        if ui.add(b).on_hover_text("Versions, Windows, the settings and the last lines, ready to paste. Secrets are blanked.").clicked() {
+        if ui.add(b).tip("Versions, Windows, the settings and the last lines, ready to paste. Secrets are blanked.").clicked() {
             ui.ctx().copy_text(report());
             view.copied = Some(now);
         }
         let open = egui::Button::image_and_text(style::image(icons::FOLDER_OPEN, 14.0).tint(t.fg), "Open the logs folder");
-        if ui.add(open).on_hover_text(diag::folder().display().to_string()).clicked() {
+        if ui.add(open).tip(diag::folder().display().to_string()).clicked() {
             let _ = std::fs::create_dir_all(diag::folder());
             let _ = super::open_in_editor(&diag::folder());
         }

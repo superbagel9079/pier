@@ -566,7 +566,7 @@ pub(super) fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, side: 
     if hovered && !xr.hovered() {
         big_on_hover(r, texture, caption, radius);
     } else if xr.hovered() {
-        xr.clone().on_hover_text("Remove this image");
+        xr.clone().tip("Remove this image");
     }
     (xr.clicked(), clicked && !xr.hovered())
 }

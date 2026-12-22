@@ -835,7 +835,7 @@ fn screenshots(ui: &mut egui::Ui, images: &[std::sync::Arc<str>]) {
             egui::Image::new((texture.id(), rect.size())).corner_radius(radius).paint_at(ui, rect);
             let line = if r.hovered() { t.tint(t.accent, 0.7) } else { t.line };
             ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
-            if r.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text("What Pi saw: click to see it full size").clicked() {
+            if r.on_hover_cursor(egui::CursorIcon::ZoomIn).tip("What Pi saw: click to see it full size").clicked() {
                 super::viewer::open(ui.ctx(), data, "Pi's screenshot");
             }
         }

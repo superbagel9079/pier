@@ -1681,14 +1681,6 @@ pub fn badge(ui: &egui::Ui, rect: egui::Rect, count: usize) {
     ui.painter().galley(spot.center() - galley.size() / 2.0, galley, t.bg);
 }
 
-/// A project's mark: a small colored square with its first letter (or the icon it was given), the color picked
-/// from its name unless it was given one.
-pub fn mark(ui: &mut egui::Ui, folder: &std::path::Path) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-    paint_folder_mark(ui.painter(), rect, folder, radius(ui).min(3));
-    response
-}
-
 /// The colours a project's mark is picked among.
 pub const PROJECT_COLORS: [[u8; 3]; 8] =
     [[124, 92, 255], [64, 140, 230], [40, 160, 120], [220, 130, 50], [210, 80, 120], [120, 120, 140], [200, 70, 60], [150, 160, 50]];

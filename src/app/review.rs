@@ -54,7 +54,7 @@ fn status_mark(ui: &mut egui::Ui, new: bool) {
     ui.painter().rect_stroke(rect.shrink(0.5), style::radius(ui).min(3), egui::Stroke::new(1.0, color), egui::StrokeKind::Inside);
     let font = egui::FontId::monospace(9.0);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, font, color);
-    response.on_hover_text(if new { "New file" } else { "Changed" });
+    response.tip(if new { "New file" } else { "Changed" });
 }
 
 /// The Changes list: one line per file (its icon, its name, its folder in grey, the agent that wrote it), and on the
@@ -169,7 +169,7 @@ fn chip(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui), clickable: bool,
         ui.painter().rect_filled(inner.response.rect, style::radius(ui).min(7), t.wash(0.05));
     }
     let r = if clickable { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
-    r.on_hover_text(hint).clicked()
+    r.tip(hint).clicked()
 }
 
 /// The chips over the composer: the agents at work (a click shows them on the right) and what changed (a click
