@@ -934,7 +934,9 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     let on_close = close.hovered();
     let close = close.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close this pane").clicked();
     if head.hovered() && !head.dragged() && !on_close {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        // A hand over the title, which looks like the menu it opens; the empty rest is where the pane is taken from.
+        let on_title = head.hover_pos().is_some_and(|p| p.x <= chevron.right() + 6.0);
+        ui.ctx().set_cursor_icon(if on_title { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Grab });
     }
     if head.drag_started()
         && let Some(at) = head.interact_pointer_pos()
@@ -986,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panes_cross_shows_a_hand_and_its_head_a_grab() {
+    fn a_panes_title_and_cross_show_a_hand_the_rest_a_grab() {
         let mut harness = egui_kittest::Harness::builder().with_size(vec2(300.0, 100.0)).build_ui(|ui| {
             // Pier's fonts are there from the second frame on.
             if ui.ctx().cumulative_frame_nr() == 0 {
@@ -1001,7 +1003,8 @@ mod tests {
         });
         harness.run();
         let rect: Rect = harness.ctx.data(|d| d.get_temp(egui::Id::NULL.with("head"))).unwrap();
-        for (x, cursor) in [(rect.right() - 18.0, egui::CursorIcon::PointingHand), (rect.center().x, egui::CursorIcon::Grab)] {
+        let hand = egui::CursorIcon::PointingHand;
+        for (x, cursor) in [(rect.left() + 35.0, hand), (rect.right() - 50.0, egui::CursorIcon::Grab), (rect.right() - 18.0, hand)] {
             harness.event(egui::Event::PointerMoved(pos2(x, rect.center().y)));
             harness.run_steps(3);
             assert_eq!(harness.output().platform_output.cursor_icon, cursor);
