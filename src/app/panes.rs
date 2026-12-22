@@ -930,8 +930,10 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
         ui.painter().rect_filled(close_rect, style::radius(ui), t.wash(0.10));
     }
     style::paint_icon(ui, icons::X, close_rect, 14.0, if close.hovered() { t.fg } else { t.dim });
-    let close = close.on_hover_text("Close this pane").clicked();
-    if head.hovered() && !head.dragged() {
+    // The × lies on the head, which is under the pointer there too: the × alone says what a click does.
+    let on_close = close.hovered();
+    let close = close.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close this pane").clicked();
+    if head.hovered() && !head.dragged() && !on_close {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
     if head.drag_started()
@@ -939,7 +941,8 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     {
         return Head::Lift(pane, at);
     }
-    let head = head.on_hover_text(format!("{}\nClick to show something else here; drag to move the pane", me.title));
+    let head =
+        if on_close { head } else { head.on_hover_text(format!("{}\nClick to show something else here; drag to move the pane", me.title)) };
     let mut chosen = None;
     menu::under(ui, head, |ui| {
         ui.set_min_width(220.0);
@@ -980,6 +983,29 @@ mod tests {
 
     fn leaf(id: u64) -> Node {
         Node::Leaf(id)
+    }
+
+    #[test]
+    fn a_panes_cross_shows_a_hand_and_its_head_a_grab() {
+        let mut harness = egui_kittest::Harness::builder().with_size(vec2(300.0, 100.0)).build_ui(|ui| {
+            // Pier's fonts are there from the second frame on.
+            if ui.ctx().cumulative_frame_nr() == 0 {
+                ui.ctx().set_fonts(style::fonts(&pier::settings::Settings::default()));
+                ui.ctx().request_repaint();
+                return;
+            }
+            let me = Shown { id: 1, title: "test".into(), icon: icons::GLOBE, dot: None };
+            let (rect, _) = ui.allocate_exact_size(vec2(200.0, HEAD), egui::Sense::hover());
+            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("head"), rect));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| pane_head(ui, &me, true, &[]));
+        });
+        harness.run();
+        let rect: Rect = harness.ctx.data(|d| d.get_temp(egui::Id::NULL.with("head"))).unwrap();
+        for (x, cursor) in [(rect.right() - 18.0, egui::CursorIcon::PointingHand), (rect.center().x, egui::CursorIcon::Grab)] {
+            harness.event(egui::Event::PointerMoved(pos2(x, rect.center().y)));
+            harness.run_steps(3);
+            assert_eq!(harness.output().platform_output.cursor_icon, cursor);
+        }
     }
 
     #[test]
