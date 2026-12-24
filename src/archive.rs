@@ -13,7 +13,7 @@ pub struct Archive {
 impl Archive {
     /// A missing or unreadable file means nothing archived: archiving only hides, so losing it loses nothing.
     pub fn load(file: PathBuf) -> Self {
-        let sessions = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let sessions = crate::files::read_json(&file).ok().flatten().unwrap_or_default();
         Self { file, sessions }
     }
 

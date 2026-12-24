@@ -53,11 +53,20 @@ pub fn models(ctx: &egui::Context) -> Option<Arc<Vec<Listed>>> {
             s.loading = true;
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let mut list = pier::pi::process::list_models().map(|t| config::parse_list(&t)).unwrap_or_default();
+                let said = pier::pi::process::list_models();
+                let answered = said.is_ok();
+                let mut list = said.map(|t| config::parse_list(&t)).unwrap_or_default();
                 // Pier's agents' own models (pier/worker…) are theirs to use, not a choice for a conversation.
                 list.retain(|m| m.provider != "pier" || m.id == "auto");
                 let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                s.list = Some(Arc::new(list));
+                // Pi could not answer (being updated, missing): what was known stays, and it is asked again in a while.
+                if !answered {
+                    s.list.get_or_insert_default();
+                    s.checked = Some(Instant::now() + Duration::from_secs(30));
+                    s.auth = None;
+                } else {
+                    s.list = Some(Arc::new(list));
+                }
                 s.loading = false;
                 ctx.request_repaint();
             });

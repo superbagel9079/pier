@@ -176,6 +176,13 @@ impl Repo {
     fn init(&self) -> Result<(), String> {
         if !self.git_dir.join("HEAD").is_file() {
             std::fs::create_dir_all(&self.git_dir).map_err(|e| e.to_string())?;
+            // The project's .gitattributes must not change what is saved (line ends, LFS): a restore gives the same
+            // bytes back. Only from the start: a repository made before holds files saved the other way.
+            std::fs::create_dir_all(self.git_dir.join("info"))
+                .and_then(|()| {
+                    std::fs::write(self.git_dir.join("info").join("attributes"), "* -text -ident -filter -working-tree-encoding\n")
+                })
+                .map_err(|e| format!("cannot set up checkpoints: {e}"))?;
             let out = git_command()
                 .args(["init", "--bare", "--quiet"])
                 .arg(&self.git_dir)
@@ -241,11 +248,14 @@ impl Repo {
         let (_, locked) = self.add(&["add", "--all", "--ignore-errors"])?;
         let tree = self.text(&["write-tree"])?;
         let parent = self.text(&["rev-parse", "--quiet", "--verify", HEAD_REF]).unwrap_or_default();
-        let mut args = vec!["commit-tree", &tree, "-m", "pier checkpoint"];
+        // The files it could not read, kept with it: a restore must not take them for new ones and delete them.
+        let message = std::iter::once("pier checkpoint").chain(locked.iter().map(String::as_str)).collect::<Vec<_>>().join("\n");
+        let mut args = vec!["commit-tree", &tree];
         if !parent.is_empty() {
             args.extend(["-p", &parent]);
         }
-        let id = self.text(&args)?;
+        // On its input: a command line has no room for hundreds of names.
+        let id = String::from_utf8_lossy(&self.git(&args, Some(message.as_bytes()))?).trim().to_owned();
         self.git(&["update-ref", HEAD_REF, &id], None)?;
         // Packs loose objects now and then, so the shadow repository does not grow file by file forever.
         let _ = self.run(&["gc", "--auto", "--quiet"], None);
@@ -276,9 +286,15 @@ impl Repo {
             .filter(|p| *p == ".gitignore" || p.ends_with("/.gitignore"))
             .map(|p| p[..p.len() - ".gitignore".len()].to_owned())
             .collect();
+        let message = self.text(&["log", "-1", "--format=%B", to])?;
+        let locked: Vec<&str> = message.lines().skip(1).collect();
         let mut kept = Vec::new();
         // Only files really inside the folder are deleted: not through a junction or link to elsewhere.
         let base = std::fs::canonicalize(&self.work).map_err(|e| format!("cannot find the folder: {e}"))?;
+        // Neither removed as new, nor put back older than it was then.
+        for path in created.extract_if(.., |p| locked.contains(&p.as_str())).chain(back.extract_if(.., |p| locked.contains(&p.as_str()))) {
+            kept.push(format!("{path} (kept: it was there, but locked, when this was saved)"));
+        }
         for path in created {
             if changed_ignores.iter().any(|dir| path.starts_with(dir)) {
                 kept.push(format!("{path} (kept: a .gitignore above it changed since)"));
@@ -471,6 +487,29 @@ mod tests {
         let saved = repo.snapshot().unwrap();
         assert_eq!(saved.locked, ["a.txt"]);
         drop(held);
+        fs::write(w.join("b.txt"), "changed").unwrap();
+        let now = repo.snapshot().unwrap();
+        let kept = repo.restore(&saved.id, &now.id).unwrap();
+        assert_eq!(fs::read_to_string(w.join("b.txt")).unwrap(), "b");
+        assert!(w.join("a.txt").exists() && kept[0].contains("a.txt"), "it was there before: not deleted as a new file");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_projects_attributes_do_not_change_the_bytes_put_back() {
+        let (root, repo) = folder("attributes");
+        let w = repo.work.clone();
+        fs::write(w.join(".gitattributes"), "* text=auto\n*.txt eol=lf\n").unwrap();
+        fs::write(w.join("run.sh"), "one\ntwo\n").unwrap();
+        fs::write(w.join("win.txt"), "one\r\ntwo\r\n").unwrap();
+        let before = repo.snapshot().unwrap();
+        for name in ["run.sh", "win.txt"] {
+            fs::write(w.join(name), "changed\n").unwrap();
+        }
+        let now = repo.snapshot().unwrap();
+        repo.restore(&before.id, &now.id).unwrap();
+        assert_eq!(fs::read(w.join("run.sh")).unwrap(), b"one\ntwo\n");
+        assert_eq!(fs::read(w.join("win.txt")).unwrap(), b"one\r\ntwo\r\n");
         fs::remove_dir_all(&root).unwrap();
     }
 

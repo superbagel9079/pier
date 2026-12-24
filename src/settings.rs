@@ -258,31 +258,37 @@ pub fn path() -> PathBuf {
 /// No file: the defaults. A broken file: the defaults and the error to show; the file is copied aside first, as the
 /// next save writes over it.
 pub fn load(path: &Path) -> (Settings, Option<String>) {
-    match std::fs::read_to_string(path) {
-        // A file saved by PowerShell 5.1 or Notepad may start with a byte order mark.
-        Ok(text) => match serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')) {
-            Ok(mut s) => {
-                // Mica and Acrylic are no longer offered: Solid, as they now draw.
-                if matches!(s.material, Material::Mica | Material::Acrylic) {
-                    s.material = Material::Solid;
-                }
-                (s, None)
+    match crate::files::read_json::<Settings>(path) {
+        Ok(None) => (Settings::default(), None),
+        Ok(Some(mut s)) => {
+            // Mica and Acrylic are no longer offered: Solid, as they now draw.
+            if matches!(s.material, Material::Mica | Material::Acrylic) {
+                s.material = Material::Solid;
             }
-            Err(e) => {
-                let kept = path.with_extension("invalid.json");
-                let note = match std::fs::copy(path, &kept) {
-                    Ok(_) => format!("; it was kept as {}", kept.display()),
-                    Err(_) => String::new(),
-                };
-                (Settings::default(), Some(format!("{} is invalid, defaults used: {e}{note}", path.display())))
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
-        Err(e) => (Settings::default(), Some(format!("cannot read {}: {e}", path.display()))),
+            (s, None)
+        }
+        Err(e) => (Settings::default(), Some(e)),
     }
 }
 
+/// Saves what changed from `before` to `now` over the file as it is: another Pier window may have changed the rest.
+pub fn save_changes(path: &Path, before: &Settings, now: &Settings) -> Result<(), String> {
+    let object = |s: &Settings| serde_json::to_value(s).map_err(|e| e.to_string());
+    let (serde_json::Value::Object(before), serde_json::Value::Object(now)) = (object(before)?, object(now)?) else {
+        return Err("settings not saved".into());
+    };
+    // A file Pier cannot read whole (one value it does not know) is replaced: `load` has copied it aside.
+    let good = |m: &serde_json::Map<String, serde_json::Value>| Settings::deserialize(serde_json::Value::Object(m.clone())).is_ok();
+    let mut file = crate::files::read_json::<serde_json::Map<_, _>>(path).ok().flatten().filter(good).unwrap_or_else(|| now.clone());
+    file.extend(now.into_iter().filter(|(k, v)| before.get(k) != Some(v)));
+    write(path, &file)
+}
+
 pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
+    write(path, settings)
+}
+
+fn write(path: &Path, settings: &impl Serialize) -> Result<(), String> {
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     crate::files::write_atomic(path, text.as_bytes()).map_err(|e| format!("settings not saved: {e}"))
@@ -319,6 +325,27 @@ mod tests {
         assert!(err.unwrap().contains("invalid"));
         let kept = std::fs::read_to_string(dir.join("settings.invalid.json")).unwrap();
         assert_eq!(kept, "{ not json", "copied aside before the next save writes over it");
+        // Written by `>` in PowerShell 5.1: UTF-16.
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("{\"textSize\":110}".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(&p, &utf16).unwrap();
+        assert!(load(&p).1.is_some());
+        assert_eq!(std::fs::read(dir.join("settings.invalid.json")).unwrap(), utf16, "kept aside too");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let dir = std::env::temp_dir().join(format!("pier-settings-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let start = Settings::default();
+        save(&p, &start).unwrap();
+        save_changes(&p, &start, &Settings { text_size: 90, ..start.clone() }).unwrap();
+        save_changes(&p, &start, &Settings { wrap_files: !start.wrap_files, ..start.clone() }).unwrap();
+        assert_eq!(load(&p).0, Settings { text_size: 90, wrap_files: !start.wrap_files, ..start.clone() });
+        std::fs::write(&p, r#"{"theme":"unknown to this Pier"}"#).unwrap();
+        save_changes(&p, &start, &Settings { text_size: 110, ..start.clone() }).unwrap();
+        assert_eq!(load(&p), (Settings { text_size: 110, ..start }, None), "a value it cannot read does not stay in the way");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

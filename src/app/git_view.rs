@@ -117,8 +117,14 @@ fn job(folder: &Path) -> Option<String> {
 pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
     let t = style::theme(ui);
     let (repo, error) = repo(ui.ctx(), folder);
+    // Said whatever else shows: git missing, a folder it refuses, an action that failed.
+    if let Some(e) = &error {
+        style::notice(ui, t.red, e, |_| ());
+    }
     let Some(repo) = repo else {
-        ui.label(RichText::new("Reading the repository…").weak());
+        if error.is_none() {
+            ui.label(RichText::new("Reading the repository…").weak());
+        }
         return;
     };
     let nested = with(folder, |e| e.nested.clone());
@@ -138,12 +144,11 @@ pub(super) fn view(ui: &mut egui::Ui, folder: &Path) {
             if ui.button("Start a repository").clicked() {
                 act(ui.ctx(), folder, "git init", vec!["init".into()]);
             }
+            let said = with(folder, |e| e.said.clone());
+            status_line(ui, job(folder).as_deref(), said.as_ref());
         });
         return;
     };
-    if let Some(e) = error {
-        style::notice(ui, t.red, &e, |_| ());
-    }
     nested_card(ui, &nested);
     let running = job(folder);
     let said = with(folder, |e| e.said.clone());
@@ -461,25 +466,36 @@ pub(super) fn chip(ui: &mut egui::Ui, folder: &Path) {
         (0, b) => format!(" ↓{b}"),
         (a, b) => format!(" ↑{a} ↓{b}"),
     };
-    let label = RichText::new(format!("{}{counts}", pier::text::shorten(&name, 24))).small().color(t.dim);
-    let button = egui::Button::image_and_text(style::image(icons::GIT_BRANCH, 12.0).tint(t.dim), label).frame_when_inactive(false);
+    // What the last action here ended with, when it failed: nothing else says it with the right column closed.
+    let failed = with(folder, |e| e.said.clone()).filter(|(ok, _)| !ok).map(|(_, why)| why);
+    let color = if failed.is_some() { t.red } else { t.dim };
+    let label = RichText::new(format!("{}{counts}", pier::text::shorten(&name, 24))).small().color(color);
+    let button = egui::Button::image_and_text(style::image(icons::GIT_BRANCH, 12.0).tint(color), label).frame_when_inactive(false);
     let running = job(folder);
-    menu::show(ui, button, |ui| {
+    let (chip, _) = menu::show(ui, button, |ui| {
         ui.set_min_width(240.0);
+        if let Some(why) = &failed {
+            menu::error(ui, why);
+            menu::separator(ui);
+        }
         if repo.branches.is_empty() {
             menu::note(ui, "No commit yet: the branch starts with the first one.");
         } else {
             menu::heading(ui, "Branches");
         }
-        for b in &repo.branches {
-            let item = menu::Item::new(&b.name).chosen(b.current);
-            if item.show(ui).clicked() {
-                if !b.current && running.is_none() {
-                    act(ui.ctx(), folder, &format!("Switch to {}", b.name), vec!["switch".into(), b.name.clone()]);
+        // Many branches scroll: what follows them stays within the window.
+        let most = (ui.ctx().content_rect().height() * 0.4).min(300.0);
+        super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(most), [false, true], |ui| {
+            for b in &repo.branches {
+                let item = menu::Item::new(&b.name).chosen(b.current);
+                if item.show(ui).clicked() {
+                    if !b.current && running.is_none() {
+                        act(ui.ctx(), folder, &format!("Switch to {}", b.name), vec!["switch".into(), b.name.clone()]);
+                    }
+                    ui.close();
                 }
-                ui.close();
             }
-        }
+        });
         menu::separator(ui);
         let id = new_branch_id(folder);
         let mut typed: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -521,6 +537,9 @@ pub(super) fn chip(ui: &mut egui::Ui, folder: &Path) {
             ui.close();
         }
     });
+    if let Some(why) = &failed {
+        chip.tip(why);
+    }
     if running.is_some() {
         let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
         style::spinner(ui, r, 12.0, t.dim);

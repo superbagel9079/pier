@@ -239,8 +239,7 @@ impl PierApp {
             if inbox.clicked()
                 && let Some(i) = self.ws.tabs.iter().position(|t| !t.t.approvals().is_empty())
             {
-                self.ws.active = i;
-                self.new_page = None;
+                self.show_tab(i);
                 super::info::show_again(ui);
             }
             let bottom = ui.max_rect().bottom() - 28.0 - 16.0;
@@ -365,8 +364,7 @@ impl PierApp {
         }
         self.drop_project(ui, middles, room.top, true);
         if let Some(i) = go {
-            self.ws.active = i;
-            self.new_page = None;
+            self.show_tab(i);
         } else if let Some(folder) = start {
             self.new_page = Some(super::new_page::NewPage { folder: Some(folder), ..Default::default() });
         }
@@ -511,16 +509,18 @@ impl PierApp {
         response.tip("Display options and presets");
     }
 
+    /// The palette searches the active folder's saved conversations: that list is kept loaded, the column shown or not.
+    pub(super) fn load_saved(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.ws.active_folder() else { return };
+        let key = (active.clone(), self.ws.tabs.len());
+        if self.history.palette_for.as_ref() != Some(&key) {
+            self.history.palette_for = Some(key);
+            self.ws.browser.load(active, waker(ctx));
+        }
+    }
+
     /// Each folder of the open conversations: its row (fold, mark, name; + on hover), then its conversations.
     fn folders(&mut self, ui: &mut egui::Ui) {
-        // The palette searches the active folder's saved conversations: keep that list loaded.
-        if let Some(active) = self.ws.active_folder() {
-            let key = (active.clone(), self.ws.tabs.len());
-            if self.history.palette_for.as_ref() != Some(&key) {
-                self.history.palette_for = Some(key);
-                self.ws.browser.load(active, waker(ui.ctx()));
-            }
-        }
         let mut present: Vec<PathBuf> = Vec::new();
         for folder in self.ws.tabs.iter().map(|t| &t.folder).chain(&self.ws.recent) {
             if !present.iter().any(|p| pier::recent::same(p, folder)) {
@@ -619,8 +619,7 @@ impl PierApp {
         room.before(ui, None);
         self.drop_project(ui, middles, room.top, false);
         if let Some(i) = select {
-            self.ws.active = i;
-            self.new_page = None;
+            self.show_tab(i);
         }
         if let Some((i, name)) = rename {
             self.ws.tabs[i].rename(&name);
@@ -970,8 +969,7 @@ impl PierApp {
         }
         ui.add_space(8.0);
         if let Some(i) = go {
-            self.ws.active = i;
-            self.new_page = None;
+            self.show_tab(i);
         }
         if let Some(pin) = resume {
             self.ws.open(&pin.folder, Launch::Resume(&pin.file), waker(ui.ctx()));
@@ -1111,10 +1109,17 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The order to list conversations in, given each one's file and the file it was forked from: each fork right after
 /// the conversation it came from when that one is listed, else where it was. With whether each is a fork.
 fn branch_order(items: &[(Option<&Path>, Option<&Path>)]) -> Vec<(usize, Fork)> {
-    let parent_index = |i: usize| -> Option<usize> {
-        let p = items[i].1?;
-        (0..items.len()).find(|&j| j != i && items[j].0.is_some_and(|f| same_file(f, p)))
-    };
+    // Each file's name written one way once: comparing every pair anew cost milliseconds a frame with many forks.
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if items.iter().any(|(_, parent)| parent.is_some()) {
+        for (j, (file, _)) in items.iter().enumerate() {
+            if let Some(f) = file {
+                at.entry(norm(f)).or_insert(j);
+            }
+        }
+    }
+    let parent_index = |i: usize| at.get(&norm(items[i].1?)).copied().filter(|&j| j != i);
     let parents: Vec<Option<usize>> = (0..items.len()).map(parent_index).collect();
     let mut out = Vec::with_capacity(items.len());
     let mut placed = vec![false; items.len()];

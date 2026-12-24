@@ -132,6 +132,12 @@ impl PierApp {
                                 tip = format!("{tip} · {}", doing.unwrap_or_else(|| state_style(state, ui.visuals()).0.to_owned()));
                             }
                             let r = r.tip(tip);
+                            // Another one active (Ctrl+9, a new one): brought into sight, once.
+                            let seen = egui::Id::NULL.with("active tab in sight");
+                            if active && ui.data(|d| d.get_temp::<u64>(seen)) != Some(tab.id) {
+                                r.scroll_to_me(None);
+                                ui.data_mut(|d| d.insert_temp(seen, tab.id));
+                            }
                             if r.drag_started()
                                 && let Some(at) = r.interact_pointer_pos()
                             {
@@ -260,9 +266,7 @@ Drag it beside a conversation to see both",
                 });
         }
         if let Some(i) = select {
-            self.ws.active = i;
-            self.new_page = None;
-            self.file_shown = None;
+            self.show_tab(i);
         }
         if let Some(j) = select_file {
             // Shown in a pane already: the panes stay; else it takes the conversation's place.

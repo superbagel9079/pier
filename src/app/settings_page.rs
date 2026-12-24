@@ -7,9 +7,7 @@ mod roles;
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, Color32, RichText};
-use pier::settings::{
-    self, AUTO_DENY, Backdrop, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme,
-};
+use pier::settings::{AUTO_DENY, Backdrop, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
 
 /// The pages: key, title, icon, group, what it is for.
 const PAGES: [(&str, &str, icons::Icon, &str, &str); 16] = [
@@ -210,7 +208,7 @@ impl PierApp {
         }
 
         // Escape in a field (the search, a key being typed) leaves the field, not the settings.
-        close |= ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.memory(|m| m.focused().is_some()) && !ui.ctx().any_popup_open();
+        close |= style::escape(ui.ctx());
         ui.data_mut(|d| {
             d.insert_temp(page_id(), page);
             d.insert_temp(query_id(), query);
@@ -222,7 +220,7 @@ impl PierApp {
             if (&self.settings.ui_font, &self.settings.code_font) != (&before.ui_font, &before.code_font) {
                 ui.ctx().set_fonts(style::fonts(&self.settings));
             }
-            self.settings_error = settings::save(&settings::path(), &self.settings).err();
+            self.settings_changed(before.clone());
             self.settings.publish();
             style::change_settings(ui.ctx(), &before, &self.settings);
             self.background_set = false; // the window's own background follows the theme
@@ -1274,7 +1272,7 @@ fn custom_form(ui: &mut egui::Ui) {
                 Err(e) => CUSTOM.with_borrow_mut(|s| s.note = Some(e)),
             }
         }
-        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ui.button("Cancel").clicked() {
             close = true;
         }
     });

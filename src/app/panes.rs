@@ -543,6 +543,7 @@ impl PierApp {
     pub(super) fn open_in_pane(&mut self, id: u64, zone: Zone) {
         let base = self.layout();
         self.panes = Some(base.dropped(id, self.pane_focus_id(), zone));
+        (self.file_shown, self.new_page) = (None, None); // the panes show, not what covered them
     }
 
     /// A browser tab shown: beside the active conversation, on its right (in the last pane when four show already).
@@ -656,6 +657,7 @@ impl PierApp {
             let n = self.ws.tabs.len();
             ids.extend((1..n).map(|k| self.ws.tabs[(self.ws.active + k) % n].id).filter(|id| !ids.contains(id)).collect::<Vec<_>>());
             self.panes = Some(preset.build(&ids));
+            (self.file_shown, self.new_page) = (None, None);
         }
     }
 
@@ -768,7 +770,8 @@ impl PierApp {
             let talk = self.ws.tabs.iter().position(|t| t.id == *id);
             if let Some(i) = talk
                 && ui.input(|inp| inp.pointer.primary_pressed())
-                && pointer.is_some_and(|p| rect.contains(p))
+                // On the pane itself, not on a menu or a question over it.
+                && pointer.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == ui.layer_id()))
             {
                 focus = Some(i);
             }
@@ -787,7 +790,7 @@ impl PierApp {
                     }
                 }
                 if let Some(i) = talk {
-                    PierApp::conversation(&mut self.ws.tabs[i], ui, &self.settings);
+                    PierApp::conversation(&mut self.ws.tabs[i], ui, &self.settings, i == self.ws.active);
                 } else if let Some(j) = self.file_index(*id) {
                     // Pi's changes to it, from a conversation in its folder (the active one first).
                     let folder = self.files[j].folder.clone();
@@ -913,12 +916,8 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     let g = style::faded(ui, &me.title, font.clone(), if active { t.fg } else { t.dim }, room);
     let width = g.size().x.min(room);
     let cut = ui.painter().layout_no_wrap(me.title.clone(), font.clone(), t.fg).size().x > room;
-    let top = (rect.center().y - g.size().y / 2.0).round();
-    // The dot, the icon and the chevron sit on the middle of the small letters (half an x-height over the baseline),
-    // not on the middle of the line, which has room for accents and descenders.
-    let baseline = g.rows.first().and_then(|r| r.glyphs.first().map(|gl| r.pos.y + gl.pos.y)).unwrap_or(g.size().y * 0.8);
-    let middle = top + baseline - font.size * 0.26;
-    ui.painter().galley(pos2(left, top), g, t.fg);
+    let middle = rect.center().y;
+    ui.painter().galley(pos2(left, middle - g.size().y / 2.0), g, t.fg);
     let spot = pos2(rect.left() + 18.0, middle);
     match me.dot {
         Some(color) => {

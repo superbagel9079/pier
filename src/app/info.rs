@@ -51,6 +51,15 @@ fn set_view(ui: &egui::Ui, view: View) {
     ui.data_mut(|d| d.insert_temp(view_id(), view));
 }
 
+fn go_id() -> egui::Id {
+    egui::Id::NULL.with("go to conversation")
+}
+
+/// The conversation (its tab's id) asked for from this column, once.
+pub fn take_go(ctx: &egui::Context) -> Option<u64> {
+    ctx.data_mut(|d| d.remove_temp(go_id()))
+}
+
 /// The Changes tab, chosen (a preview of it).
 #[cfg(test)]
 pub fn choose_changes(ctx: &egui::Context) {
@@ -404,7 +413,7 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui) {
         }
     });
     if let Some(i) = go {
-        ws.active = i;
+        ui.data_mut(|d| d.insert_temp(go_id(), ws.tabs[i].id));
     }
     if let Some((i, id, allow)) = answer
         && let Some(tab) = ws.tabs.get_mut(i)

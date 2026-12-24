@@ -48,6 +48,15 @@ fn next_tab_id() -> u64 {
     NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// "Fork from here" on a message: its text and which occurrence of it (what Pi's list is matched by), the checkpoint
+/// to put the files back to, and its images.
+struct Edit {
+    text: String,
+    nth: usize,
+    checkpoint: Option<String>,
+    images: Vec<crate::pi::protocol::ImageContent>,
+}
+
 /// One session: a `pi --mode rpc` process, its transcript and its editor text.
 pub struct Tab {
     /// Unique for the life of Pier; keys the tab's UI state.
@@ -93,14 +102,16 @@ pub struct Tab {
     pub send_when_ready: bool,
     /// A permission mode (a `MODES` key) to switch to as soon as the extension reports in.
     pub start_mode: Option<String>,
-    /// An Edit waiting for Pi's list of messages: text, occurrence, restore the files.
-    edit_pending: Option<(String, usize, bool)>,
+    /// An Edit waiting for Pi's list of messages.
+    edit_pending: Option<Edit>,
     /// Images being prepared on their own thread, and where they arrive.
     preparing_images: usize,
     image_tx: Sender<Result<Image, String>>,
     image_rx: Receiver<Result<Image, String>>,
     /// The session file as Pi names it and its canonical form, resolved once per change rather than per frame.
     pub(super) canonical_session: Option<(PathBuf, PathBuf)>,
+    /// When a session file not written yet was last looked for: once a second, not at every frame.
+    canonical_tried: Option<Instant>,
 }
 
 impl Tab {
@@ -188,6 +199,7 @@ impl Tab {
             image_tx: image_channel.0.clone(),
             image_rx: image_channel.1,
             canonical_session: None,
+            canonical_tried: None,
         };
         tab.send(Command::GetState);
         tab.send(Command::GetAvailableThinkingLevels);
@@ -245,7 +257,10 @@ impl Tab {
             self.preparing_images -= 1;
             self.attach(image);
         }
-        if self.t.session_file.as_ref() != self.canonical_session.as_ref().map(|(raw, _)| raw) {
+        if self.t.session_file.as_ref() != self.canonical_session.as_ref().map(|(raw, _)| raw)
+            && self.canonical_tried.is_none_or(|at| now.saturating_duration_since(at).as_secs() >= 1)
+        {
+            self.canonical_tried = Some(now);
             self.canonical_session = self.t.session_file.as_ref().and_then(|p| Some((p.clone(), std::fs::canonicalize(p).ok()?)));
         }
         if !self.run_going() {
@@ -283,24 +298,26 @@ impl Tab {
     /// `users`: a prompt is the user's message, handed back to the editor if it cannot leave or Pi refuses it;
     /// false for Pier's own prompts (`/pier-mode`).
     fn send_as(&mut self, cmd: Command, users: bool) {
-        let err = match self.proc.as_mut() {
-            Some(p) => p.send(&cmd).err().map(|e| e.to_string()),
-            None => Some("no Pi process".into()),
+        let sent = match self.proc.as_mut() {
+            // Its pipe still takes a line for a moment after Pi has gone, and nobody would read it.
+            Some(_) if self.t.state == State::Crashed && matches!(cmd, Command::Prompt { .. }) => Err("Pi has exited".into()),
+            Some(p) => p.send(&cmd).map_err(|e| e.to_string()),
+            None => Err("no Pi process".to_owned()),
         };
         // `Some(back)` for any prompt (Pi answers each one, Pier's own too); `back` is what the editor would get.
         let prompt = match cmd {
             Command::Prompt { message, images, .. } => Some(users.then_some((message, images))),
             _ => None,
         };
-        match (err, prompt) {
-            (Some(e), prompt) => {
+        match (sent, prompt) {
+            (Err(e), prompt) => {
                 self.t.error(format!("Cannot send: {e}"));
                 if self.t.give_back(prompt.flatten()) {
                     self.t.notice("Your message is back in the editor.");
                 }
             }
-            (None, Some(back)) => self.t.prompt_sent(back),
-            (None, None) => {}
+            (Ok(id), Some(back)) => self.t.prompt_sent(id, back),
+            (Ok(_), None) => {}
         }
     }
 
@@ -311,15 +328,9 @@ impl Tab {
         }
         let Some(last) = self.t.entries.iter().rev().find(|e| e.kind == Kind::User) else { return };
         let text = last.text.clone();
-        let images: Vec<Image> = last
-            .images
-            .iter()
-            .map(|data| Image {
-                name: "image".into(),
-                bytes: data.len() / 4 * 3,
-                content: crate::pi::protocol::ImageContent { kind: "image", data: data.to_string(), mime_type: image_type(data).into() },
-                thumb: None,
-            })
+        let images: Vec<Image> = contents(last)
+            .into_iter()
+            .map(|content| Image { name: "image".into(), bytes: content.data.len() / 4 * 3, content, thumb: None })
             .collect();
         let draft =
             (std::mem::replace(&mut self.input, text), std::mem::take(&mut self.attached), std::mem::replace(&mut self.images, images));
@@ -338,9 +349,10 @@ impl Tab {
         self.send_input(true);
     }
 
-    /// Whether a run is going or about to start (a message waits for its checkpoint).
+    /// Whether a run is going or about to start (a message waits for its checkpoint, or for Pi's answer: Pi may first
+    /// shorten a long conversation, and refuses a second prompt meanwhile unless told how to queue it).
     fn run_going(&self) -> bool {
-        self.t.state.is_running() || !self.waiting.is_empty()
+        self.t.state.is_running() || !self.waiting.is_empty() || self.t.unanswered()
     }
 
     /// Sends a prompt once its checkpoint is taken (directly when there are no checkpoints).
@@ -482,7 +494,7 @@ impl Tab {
 
     /// A run is going, or a message, a restore or a fork is on its way.
     pub fn busy(&self) -> bool {
-        self.t.state.is_running() || !self.waiting.is_empty() || self.restoring || self.fork_after_restore.is_some()
+        self.run_going() || self.restoring || self.fork_after_restore.is_some()
     }
 
     /// Answers the approval the user saw (by id), if it is still the one shown.
@@ -583,6 +595,7 @@ impl Tab {
             image_tx: image_channel.0.clone(),
             image_rx: image_channel.1,
             canonical_session: None,
+            canonical_tried: None,
         }
     }
 }
@@ -601,6 +614,13 @@ impl Drop for Tab {
 
 #[cfg(test)]
 mod tests;
+
+/// A sent message's images, as they are sent.
+fn contents(e: &crate::session::transcript::Entry) -> Vec<crate::pi::protocol::ImageContent> {
+    let one =
+        |data: &Arc<str>| crate::pi::protocol::ImageContent { kind: "image", data: data.to_string(), mime_type: image_type(data).into() };
+    e.images.iter().map(one).collect()
+}
 
 /// An image's type from its first bytes, in base64: PNG, JPEG, GIF, WebP.
 fn image_type(base64: &str) -> &'static str {

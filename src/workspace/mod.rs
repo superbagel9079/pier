@@ -96,7 +96,7 @@ impl Workspace {
     }
 
     fn push(&mut self, tab: Tab) {
-        if let Ok(list) = recent::remember(&self.recent_file, &tab.folder) {
+        if let Ok(list) = recent::remember(&self.recent_file, &tab.folder, &self.recent) {
             self.recent = list; // a write failure only costs the shortcut next time
         }
         self.tabs.push(tab);
@@ -105,7 +105,7 @@ impl Workspace {
 
     /// Takes `folder` out of the recent projects (its conversations must be closed first).
     pub fn forget_folder(&mut self, folder: &Path) {
-        if let Ok(list) = recent::forget(&self.recent_file, folder) {
+        if let Ok(list) = recent::forget(&self.recent_file, folder, &self.recent) {
             self.recent = list;
         } else {
             self.recent.retain(|p| !recent::same(p, folder));

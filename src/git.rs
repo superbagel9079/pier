@@ -59,7 +59,8 @@ pub struct GraphRow {
 /// Runs git in `dir`; its output, or what it said went wrong.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
-    cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+    // Names as they are: `résumé.md`, not `"r\303\251sum\303\251.md"`.
+    cmd.args(["-c", "core.quotepath=false"]).args(args).current_dir(dir).stdin(std::process::Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     cmd.envs(crate::pi::process::git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
     // The branch chip's `git status` every few seconds must not take index.lock and make Pi's own `git add` fail.
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
@@ -105,6 +106,10 @@ pub fn agent_changes(w: &crate::session::agents::Worktree) -> Result<AgentChange
 /// into the repository's current branch, and the worktree and its branch removed. On a conflict the merge is undone
 /// and git's reason returned: the worktree stays, to merge by hand.
 pub fn merge_agent(w: &crate::session::agents::Worktree, message: &str) -> Result<String, String> {
+    // The user's own merge under way: git would refuse, and undoing "ours" below would undo theirs.
+    if git(&w.repo, &["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).is_ok() {
+        return Err("A merge is already under way in your folder: finish it first".into());
+    }
     git(&w.path, &["add", "-A"])?;
     if git(&w.path, &["diff", "--cached", "--quiet"]).is_err() {
         git(&w.path, &["commit", "--quiet", "-m", message])?;
@@ -156,7 +161,11 @@ fn reason(said: &str) -> String {
 
 /// The repository `folder` is in; `Ok(None)` when it is in none.
 pub fn read(folder: &Path) -> Result<Option<Repo>, String> {
-    let Ok(root) = git(folder, &["rev-parse", "--show-toplevel"]) else { return Ok(None) };
+    let root = match git(folder, &["rev-parse", "--show-toplevel"]) {
+        Ok(root) => root,
+        Err(e) if e.to_ascii_lowercase().contains("not a git repository") => return Ok(None),
+        Err(e) => return Err(e), // git missing, a folder of someone else's: not "no repository"
+    };
     let root = PathBuf::from(root.trim());
     let mut repo = Repo { root: root.clone(), ..Repo::default() };
     status(&mut repo, &git(&root, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])?);
@@ -547,6 +556,24 @@ error: failed to push some refs"
         assert_eq!(merge_agent(&w, "worker: change a").unwrap(), "Merged into main");
         assert_eq!(std::fs::read_to_string(repo.join("b.txt")).unwrap().trim(), "new");
         assert!(!w.path.exists());
+
+        // The user in the middle of a merge of their own: an agent's work waits, and theirs is not undone.
+        let late = make("worker-3");
+        std::fs::write(late.path.join("c.txt"), "c\n").unwrap();
+        git(&repo, &["checkout", "-q", "-b", "side", &base]).unwrap();
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        git(&repo, &["commit", "-q", "-am", "side"]).unwrap();
+        assert!(git(&repo, &["merge", "main"]).is_err(), "a conflict");
+        std::fs::write(repo.join("a.txt"), "resolved by hand\n").unwrap();
+        assert!(merge_agent(&late, "c").unwrap_err().contains("already under way"));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "resolved by hand\n");
+        git(&repo, &["merge", "--abort"]).unwrap();
+        discard_agent(&late).unwrap();
+
+        std::fs::write(repo.join("résumé.md"), "x").unwrap();
+        let mut r = Repo::default();
+        status(&mut r, &git(&repo, &["status", "--porcelain=v2", "--branch"]).unwrap());
+        assert!(format!("{:?}", r).contains("résumé.md"), "a name with accents, as it is");
 
         let idle = make("scout-2");
         assert!(merge_agent(&idle, "nothing").unwrap_err().starts_with("Nothing to merge"));

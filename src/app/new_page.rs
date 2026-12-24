@@ -281,7 +281,10 @@ impl PierApp {
                         ui.add_space(6.0);
 
                         // Enter starts, Shift+Enter makes a new line, as in the composer.
-                        let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                        // Typed in the box only: a menu's filter, a name being changed and a question have their own Enter.
+                        let box_id = egui::Id::NULL.with("new conversation text");
+                        let enter =
+                            ui.memory(|m| m.has_focus(box_id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                         let mut dropped = Vec::new();
                         if let Some(problem) = super::composer::take_images_now(ui, &mut page.images, &mut dropped) {
                             page.image_problem = Some(problem);
@@ -293,6 +296,7 @@ impl PierApp {
                                 ui.label(RichText::new(problem).small().color(t.red));
                             }
                             let edit = egui::TextEdit::multiline(&mut page.text)
+                                .id(box_id)
                                 .hint_text("What should Pi do? Shift+Enter for a new line")
                                 .frame(egui::Frame::NONE)
                                 .background_color(t.card)
@@ -302,7 +306,11 @@ impl PierApp {
                             edit_id = Some(r.id);
                             // Only when no other field has the keys: a menu's filter, the search palette.
                             let free = ui.memory(|m| m.focused().is_none());
-                            if free && page.text.is_empty() && !ui.ctx().any_popup_open() {
+                            if free
+                                && !super::viewer::is_open(ui.ctx())
+                                && !ui.ctx().any_popup_open()
+                                && ui.memory(|m| m.top_modal_layer().is_none())
+                            {
                                 r.request_focus();
                             }
                             ui.add_space(6.0);

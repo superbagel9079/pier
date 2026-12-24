@@ -400,13 +400,14 @@ fn tool_calls_link_to_results_and_stay_small() {
         &[
             r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"write"}}"#,
             &format!(
-                r#"{{"type":"message_update","assistantMessageEvent":{{"type":"toolcall_end","contentIndex":0,"toolCall":{{"id":"c1","name":"write","arguments":{{"content":"{big}"}}}}}}}}"#
+                r#"{{"type":"message_update","assistantMessageEvent":{{"type":"toolcall_end","contentIndex":0,"toolCall":{{"id":"c1","name":"write","arguments":{{"path":"src/a.rs","content":"{big}"}}}}}}}}"#
             ),
             r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"write","isError":true}"#,
         ],
     );
     assert_eq!(t.entries[0].tool_id.as_deref(), Some("c1"));
     assert_eq!(t.entries[0].ok, Some(false), "the call knows its result");
+    assert_eq!(t.entries[0].tool_summary(), ("write", "src/a.rs".into()), "its file is known, though its content comes first");
     assert!(t.entries[0].text.len() < 2100, "a written file is not kept whole in memory");
     assert_eq!((t.entries[1].text.as_str(), t.entries[1].tool_id.as_deref()), ("write → error", Some("c1")));
 

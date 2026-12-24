@@ -251,7 +251,7 @@ fn picture(ctx: &egui::Context, url: &str) -> bool {
             with(|s| s.pictures.insert(url.to_owned(), None));
             let (ctx, url) = (ctx.clone(), url.to_owned());
             std::thread::spawn(move || {
-                let bytes = addons::fetch(&url).ok().filter(|b| !b.is_empty() && b.len() < 4_000_000);
+                let bytes = addons::fetch(&url).ok().filter(|b| !b.is_empty() && b.len() < 4_000_000).map(pier::attach::drawable);
                 let ready = bytes.is_some();
                 if let Some(bytes) = bytes {
                     ctx.include_bytes(url.clone(), bytes);
@@ -480,7 +480,7 @@ fn by_hand(ui: &mut egui::Ui, kind: Kind, v: &mut View, scope: &Scope) {
             Kind::Mcp => "Add",
             Kind::Packages => "Install",
         };
-        let go = ui.add_enabled(!busy && !v.typed.trim().is_empty(), style::primary(ui, label)).clicked() || enter;
+        let go = ui.add_enabled(!busy && !v.typed.trim().is_empty(), style::primary(ui, label)).clicked() || (enter && !busy);
         if go && !v.typed.trim().is_empty() {
             let typed = v.typed.trim().to_owned();
             match kind {
@@ -711,7 +711,9 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
     let ctx = ui.ctx().clone();
     let back = egui::Button::image_and_text(style::image(icons::ARROW_LEFT, 14.0).tint(t.dim), RichText::new("Back").color(t.dim))
         .frame_when_inactive(false);
-    if ui.add(back).clicked() || (ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.memory(|m| m.focused().is_some())) {
+    // Taken: the settings under it would close with it.
+    let escape = style::escape(&ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if ui.add(back).clicked() || escape {
         v.sheet = None;
         return;
     }

@@ -296,6 +296,8 @@ struct Note {
     diff: usize,
     line: usize,
     text: String,
+    /// Its field has been given the keyboard, once: it does not take it back from the search.
+    focused: bool,
 }
 
 /// The Changes page: every file the conversation changed, its diffs one after another, numbered. A click on a line
@@ -362,7 +364,7 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                         for (n, line) in numbered(diff).iter().enumerate() {
                             let noted = note.as_ref().is_some_and(|x| x.file == f.path && x.diff == d && x.line == n);
                             if diff_line(ui, line, noted) {
-                                note = Some(Note { file: f.path.clone(), diff: d, line: n, text: String::new() });
+                                note = Some(Note { file: f.path.clone(), diff: d, line: n, text: String::new(), focused: false });
                             }
                             if let Some(x) = note.as_mut().filter(|x| x.file == f.path && x.diff == d && x.line == n) {
                                 let at = line.new.or(line.old);
@@ -454,7 +456,7 @@ fn note_editor(ui: &mut egui::Ui, note: &mut Note) -> Option<bool> {
         let id = egui::Id::NULL.with(("review note field", &note.file, note.diff, note.line));
         let edit = egui::TextEdit::singleline(&mut note.text).id(id).hint_text("A note for Pi on this line").desired_width(f32::INFINITY);
         let r = ui.add(edit);
-        if !r.has_focus() && note.text.is_empty() {
+        if !std::mem::replace(&mut note.focused, true) {
             r.request_focus();
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

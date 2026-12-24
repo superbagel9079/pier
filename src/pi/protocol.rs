@@ -146,6 +146,9 @@ pub enum Event {
         name: Option<String>,
     },
     Response {
+        /// The command's own id, sent back: Pi may answer two prompts out of order.
+        #[serde(default)]
+        id: Option<String>,
         command: String,
         success: bool,
         #[serde(default)]

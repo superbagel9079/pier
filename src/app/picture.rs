@@ -75,12 +75,12 @@ pub fn texture(ctx: &egui::Context, chosen: Option<&str>) -> Option<egui::Textur
                         if state.source.as_ref().is_some_and(|(p, _)| *p == path) {
                             match image {
                                 Some((image, colour)) => {
+                                    super::style::set_picture(colour, Some(range(&image)));
                                     state.ready = Some(image);
-                                    super::style::set_picture_accent(colour);
                                 }
                                 None => {
                                     state.texture = None;
-                                    super::style::set_picture_accent(None);
+                                    super::style::set_picture(None, None);
                                 }
                             }
                             drop(state);
@@ -90,7 +90,7 @@ pub fn texture(ctx: &egui::Context, chosen: Option<&str>) -> Option<egui::Textur
                 }
                 None => {
                     state.texture = None;
-                    super::style::set_picture_accent(None);
+                    super::style::set_picture(None, None);
                 }
             }
         }
@@ -113,8 +113,9 @@ pub fn show(ctx: &egui::Context, image: image::RgbaImage) {
     let mut state = state();
     state.fixed = true;
     let image = image::DynamicImage::ImageRgba8(image);
-    super::style::set_picture_accent(colour(&image));
+    let colour = colour(&image);
     let image = soften(&image);
+    super::style::set_picture(colour, Some(range(&image)));
     state.texture = Some(ctx.load_texture("backdrop", image, egui::TextureOptions::LINEAR));
 }
 
@@ -154,6 +155,24 @@ pub fn colour(image: &image::DynamicImage) -> Option<[u8; 3]> {
         return None;
     }
     Some(sum.map(|v| (v / weight).round().clamp(0.0, 255.0) as u8))
+}
+
+/// The greys as light as `image`'s darkest and lightest parts, but for a hundredth of it at each end.
+fn range(image: &egui::ColorImage) -> [u8; 2] {
+    let mut count = [0usize; 256];
+    for p in &image.pixels {
+        let [r, g, b] = [p.r(), p.g(), p.b()].map(|v| f32::from(v).powi(2));
+        count[(0.2126 * r + 0.7152 * g + 0.0722 * b).sqrt().round().min(255.0) as usize] += 1;
+    }
+    let few = image.pixels.len() / 100;
+    let end = |mut levels: Box<dyn Iterator<Item = usize>>| {
+        let mut seen = 0;
+        levels.by_ref().find(|&l| {
+            seen += count[l];
+            seen > few
+        })
+    };
+    [end(Box::new(0..256)).unwrap_or(0) as u8, end(Box::new((0..256).rev())).unwrap_or(255) as u8]
 }
 
 /// `image` made small and blurred, then drawn back up smoothly with a touch of noise. Stretched as it was (96 pixels

@@ -17,15 +17,17 @@ enum Pick {
     File(String),
 }
 
-/// The editor of `tab_id`'s composer, for `ui` the window's root (Escape stops a run only from there or from nowhere).
-pub fn editor_id(ui: &egui::Ui, tab_id: u64) -> egui::Id {
-    ui.make_persistent_id(("composer_editor", tab_id))
+/// The editor of `tab_id`'s composer, whatever pane it is drawn in (Escape stops a run only from there or from nowhere).
+pub fn editor_id(tab_id: u64) -> egui::Id {
+    egui::Id::NULL.with(("composer_editor", tab_id))
 }
 
-/// `ctrl_enter`: Ctrl+Enter sends and Enter makes a new line (setting).
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool) {
-    take_images(tab, ui);
-    let editor_id = editor_id(ui, tab.id);
+/// `ctrl_enter`: Ctrl+Enter sends and Enter makes a new line (setting). `active`: what is pasted or dropped is for it.
+pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
+    if active {
+        take_images(tab, ui);
+    }
+    let editor_id = editor_id(tab.id);
 
     // One palette at a time: commands while the editor starts with `/`, files while it ends with `@partial`.
     let commands = complete::commands(tab.t.commands(), &tab.input);

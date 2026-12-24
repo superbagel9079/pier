@@ -288,3 +288,50 @@ Commité en lots, rien n'est poussé. Chaque lot a passé fmt, clippy, `cargo te
 5. interface et ce rapport.
 
 Non commités : `audit-prompt.md`, `redesign-prompt.md`, `design/` et `design-b/`.
+
+---
+
+## 9. Deuxième audit (24 décembre 2026)
+
+Tout le code relu par zones, chaque problème vérifié dans le code avant d'être corrigé, puis les corrections relues à neuf : cette relecture a trouvé une vingtaine de défauts dans les corrections elles-mêmes, corrigés aussi, sauf les cas rares listés plus bas.
+
+**Perte de travail ou de données, corrigé**
+- Un message envoyé pendant que Pi en préparait un autre pouvait se perdre, et le mauvais revenait dans la zone de saisie (`transcript/mod.rs`, réponses reconnues par leur identifiant).
+- Pi s'arrête : les messages en file, avec leurs images, reviennent dans la zone de saisie. Rien ne part plus vers un Pi arrêté.
+- Stop rend aussi les images des messages en file. « Fork from here » garde les images du message.
+- Fusionner un agent pouvait annuler une fusion de l'utilisateur en cours (`git.rs`, `merge_agent`).
+- L'éditeur d'instructions (AGENTS.md…) écrasait un fichier modifié entre-temps, et se perdait à la fermeture de Pier.
+- `projects.json`, `archived.json` et un `settings.json` en UTF-16 étaient écrasés quand ils étaient illisibles : ils sont copiés à côté d'abord. Deux fenêtres ne s'annulent plus leurs réglages.
+- Le même message envoyé deux fois : chacun garde son point de restauration. Une restauration rend les mêmes octets malgré `.gitattributes` (nouveaux dépôts de points seulement), et n'efface plus un fichier qui était verrouillé.
+- Un fournisseur ou un serveur MCP ne remplace plus en silence celui du même nom.
+
+**Plantage, corrigé**
+- Une image de plus de 8 192 pixels de côté fermait Pier.
+
+**Mauvaise action, corrigé**
+- Échap dans une question, une note ou un champ arrêtait Pi.
+- Deux conversations côte à côte : Alt+Y pouvait autoriser la commande de l'autre ; une image collée allait dans les deux.
+- Ctrl+S enregistrait le mauvais fichier côte à côte. Entrée dans un menu de New conversation démarrait la conversation.
+
+**Sécurité, corrigé**
+- Liste blanche : `-o=.git/hooks/…` et `-t.git/hooks` passaient sans demander.
+- Le journal gardait les adresses visitées par le navigateur « privé » et les mots de passe dans les URL.
+- `serde_json` 1.0.154 → 1.0.157 (trois avis RUSTSEC).
+
+**Agents, corrigé**
+- Un agent était arrêté à la première erreur passagère, avant que Pi ne réessaie.
+- Accents abîmés, `$` dans `{previous}`, copies orphelines après Stop, modèle suivant du rôle vision.
+
+**Affichage, corrigé**
+- Un gros fichier écrit par Pi manquait dans Changes. Un bloc de code dans une liste s'affichait au-dessus de sa phrase. Les ✓ et ✗ seuls dans une case de tableau restent.
+- Un fichier ouvert suit le disque. Une conversation choisie passe devant le fichier qui la cachait. Le menu des branches défile et dit ses erreurs. Un rôle à trois modèles ou plus les met l'un sous l'autre.
+
+**Reste**
+- Deux fenêtres de Pier : la même conversation peut s'ouvrir dans les deux ; le navigateur ne démarre probablement que dans une.
+- Volet très étroit : le bouton « Restore files… » d'un message long peut sortir du volet.
+- New conversation : coller une très grande capture bloque la fenêtre un instant.
+- Réduire la fenêtre fait réapparaître une barre latérale cachée.
+- Un gros Markdown en Source est recoloré à chaque image.
+- Rare : un message refusé pendant que Pi finit un tour peut laisser l'onglet « occupé » jusqu'à sa fermeture.
+
+**Non vérifié** : rien n'a été essayé dans la vraie fenêtre ni avec un vrai modèle (agents, reprise après erreur). Tests, captures et lecture du code seulement.

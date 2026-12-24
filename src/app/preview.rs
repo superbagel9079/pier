@@ -231,6 +231,8 @@ pub(super) fn harness_with<'a>(
         background_set: true,
         settings: Default::default(),
         settings_error: None,
+        settings_unsaved: None,
+        settings_failed: None,
         settings_open: false,
         see_through: false,
         notifier: Default::default(),
@@ -698,7 +700,7 @@ fn preview_roles() {
     let _ = std::fs::write(
         dir.join("roles.json"),
         r#"{"accounts":[{"id":"anthropic~work","base":"anthropic","name":"Anthropic (work)"},{"id":"openai~personal","base":"openai","name":"OpenAI (personal)"}],
-            "roles":{"orchestrator":["anthropic/claude-sonnet-4-5","anthropic~work/claude-sonnet-4-5"],"vision":["google/gemini-3-pro"],"worker":["anthropic~work/claude-haiku-4-5"]}}"#,
+            "roles":{"orchestrator":["anthropic/claude-sonnet-4-5","anthropic~work/claude-sonnet-4-5"],"vision":["google/gemini-3-pro"],"worker":["anthropic~work/claude-haiku-4-5","openai~personal/gpt-5.6-sol","google/gemini-3-pro"]}}"#,
     );
     // SAFETY: an ignored test run alone; nothing else reads the environment meanwhile.
     unsafe {
@@ -718,7 +720,7 @@ fn sample_project() -> std::path::PathBuf {
     let _ = std::fs::create_dir_all(dir.join("docs"));
     let _ = std::fs::write(
         dir.join("README.md"),
-        "# Blog\n\nA small blog, built with **Pier**.\n\n## Run\n\n```sh\ncargo run\n```\n\n- Write posts in `posts/`\n- Publish with `make deploy`\n\n> Drafts are not published.\n\n| File | Branch | Worktree |\n|---|---|---|\n| `hello2.txt` | `pier/worker-mxnw02ki0` | `C:/Users/me/AppData/Local/Pier/worktrees/test-agents-e54351c7/worker-mxnw02ki0` |\n| `hello3.txt` | `pier/worker-mxnw02qn1` | `C:/Users/me/AppData/Local/Pier/worktrees/test-agents-e54351c7/worker-mxnw02qn1` |\n",
+        "# Blog\n\nA small blog, built with **Pier**.\n\n## Run\n\n```sh\ncargo run\n```\n\n- Write posts in `posts/`\n- Publish with `make deploy`\n\n> Drafts are not published.\n\nThe worker wrote it in `C:/Users/me/AppData/Local/Pier/worktrees/test-agents-e54351c7/worker-mxnw02ki0/posts/a-first-post-with-a-long-name.md`, then `make deploy` ran.\n\n| File | Branch | Worktree |\n|---|---|---|\n| `hello2.txt` | `pier/worker-mxnw02ki0` | `C:/Users/me/AppData/Local/Pier/worktrees/test-agents-e54351c7/worker-mxnw02ki0` |\n| `hello3.txt` | `pier/worker-mxnw02qn1` | `C:/Users/me/AppData/Local/Pier/worktrees/test-agents-e54351c7/worker-mxnw02qn1` |\n",
     );
     let _ = std::fs::write(
         dir.join("src/main.rs"),
@@ -1093,6 +1095,19 @@ fn own_wallpaper() {
         app.settings.backdrop = pier::settings::Backdrop::Picture;
         app.settings.gradient_intensity = 30;
     });
+    // A theme with quiet greys, its projects unfolded: the text stays readable over the picture's lightest part.
+    let Some(image) = super::picture::own_wallpaper() else { return };
+    let wallpaper = move |ctx: &egui::Context| super::picture::show(ctx, image.clone());
+    shoot_on("own-wallpaper-flexoki", egui::vec2(1630.0, 1000.0), true, wallpaper, |app| {
+        tabs(false)(app);
+        app.settings.look = pier::settings::Look::Flexoki;
+        app.settings.backdrop = pier::settings::Backdrop::Picture;
+        app.settings.gradient = pier::settings::Gradient::Off;
+        app.settings.gradient_intensity = 60;
+        let folders: Vec<_> = app.ws.tabs.iter().map(|t| t.folder.clone()).collect();
+        let projects = app.history.projects.as_mut().expect("given by the harness");
+        folders.iter().for_each(|f| projects.set_open(f, true));
+    });
 }
 
 /// A long conversation: `turns` questions, each answered with a read, a command and a Markdown answer (a list, a table,
@@ -1198,6 +1213,34 @@ fn frame_cost() {
     }
 }
 
+/// Icons beside their text at 150 %, where half a pixel shows: agents, the sidebar, menus, a file, the settings.
+#[test]
+#[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
+fn preview_icons_beside_text() {
+    let _gpu = gpu();
+    let size = egui::vec2(1200.0, 820.0);
+    let mut talk = harness_at(
+        1.5,
+        size,
+        true,
+        |_| {},
+        |app| {
+            tabs(true)(app);
+            app.ws.recent.push(pier::recent::no_folder());
+            let folders: Vec<_> = app.ws.tabs.iter().map(|t| t.folder.clone()).collect();
+            let projects = app.history.projects.as_mut().expect("given by the harness");
+            folders.iter().for_each(|f| projects.set_open(f, true));
+        },
+    );
+    save(&mut talk, "icons150-conversation");
+    let mut agents = harness_at(1.5, size, true, |_| {}, |app| app.ws.tabs = vec![agents_tab()]);
+    save(&mut agents, "icons150-agents");
+    let mut settings = harness_at(1.5, size, true, page("models"), |app| app.settings_open = true);
+    save(&mut settings, "icons150-settings");
+    let mut palette = harness_at(1.5, size, true, super::palette::open, tabs(false));
+    save(&mut palette, "icons150-palette");
+}
+
 /// A long error with its code and Retry, in a narrow window at 150 %: the code and Retry stay inside the card.
 #[test]
 #[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
@@ -1221,4 +1264,69 @@ fn preview_error_card() {
             app.ws.active = 0;
         });
     }
+}
+
+/// Escape over "Stop …?" keeps the conversation: it must not stop Pi, as it does with nothing in the way.
+#[test]
+fn escape_answers_the_question_before_it_stops_pi() {
+    let id = std::rc::Rc::new(std::cell::Cell::new(0));
+    let stopped = |window: &Harness<'_>| window.query_all_by_label_contains("Cannot send").count() > 0;
+    // Typing a message: once is enough.
+    let mut typing = harness(
+        egui::vec2(1200.0, 820.0),
+        true,
+        |_| {},
+        |app| {
+            tabs(true)(app);
+            id.set(app.ws.tabs[2].id);
+        },
+    );
+    typing.ctx.memory_mut(|m| m.request_focus(super::composer::editor_id(id.get())));
+    typing.run_steps(3);
+    assert!(typing.ctx.memory(|m| m.has_focus(super::composer::editor_id(id.get()))));
+    typing.key_press(egui::Key::Escape);
+    typing.run_steps(3);
+    assert!(stopped(&typing), "from the message box, the first Escape stops Pi");
+    let mut window = harness(
+        egui::vec2(1200.0, 820.0),
+        true,
+        |_| {},
+        |app| {
+            tabs(true)(app);
+            id.set(app.ws.tabs[2].id);
+        },
+    );
+    window.ctx.data_mut(|d| d.insert_temp(super::closing_id(), id.get()));
+    window.run_steps(3);
+    assert!(window.query_by_label("Keep it").is_some(), "the question shows");
+    window.key_press(egui::Key::Escape);
+    window.run_steps(3);
+    assert!(window.query_by_label("Keep it").is_none(), "it is gone");
+    assert!(!stopped(&window), "nothing was sent to stop Pi");
+    window.key_press(egui::Key::Escape);
+    window.run_steps(3);
+    assert!(stopped(&window), "with nothing in the way, Escape stops it");
+}
+
+/// Two conversations side by side, both waiting: Alt+Y answers the active one, on the right.
+#[test]
+fn an_approvals_key_is_for_the_active_conversation() {
+    let mut window = harness(
+        egui::vec2(1500.0, 860.0),
+        true,
+        |_| {},
+        |app| {
+            app.ws.tabs = vec![sample_tab(true), sample_tab(true)];
+            app.ws.active = 1;
+            app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, app.ws.tabs[1].id]));
+        },
+    );
+    std::thread::sleep(pier::session::transcript::ARM_DELAY); // the keys wait for the card to have been seen
+    window.run_steps(2);
+    let cards = |window: &Harness<'_>| window.query_all_by_label_contains("Always allow").map(|n| n.rect().left()).collect::<Vec<_>>();
+    let both = cards(&window);
+    assert_eq!(both.len(), 2);
+    window.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Y);
+    window.run_steps(3);
+    assert_eq!(cards(&window), [both[0].min(both[1])], "the left one still waits");
 }

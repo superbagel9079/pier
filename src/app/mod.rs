@@ -242,6 +242,10 @@ pub struct PierApp {
     settings: Settings,
     /// The settings file could not be read or saved; shown on the Settings page.
     settings_error: Option<String>,
+    /// The settings as last written, while they have changed since.
+    settings_unsaved: Option<Settings>,
+    /// The same after a write that failed: the next change writes those too.
+    settings_failed: Option<Settings>,
     /// The Settings page replaces the middle column while open.
     settings_open: bool,
     /// The window was made see-through when it opened (a material other than Solid, with DirectX 12).
@@ -298,6 +302,8 @@ impl PierApp {
             background_set: false,
             settings,
             settings_error,
+            settings_unsaved: None,
+            settings_failed: None,
             settings_open: false,
             see_through,
             notifier: Default::default(),
@@ -430,12 +436,13 @@ impl eframe::App for PierApp {
         if self.see_through {
             window::pace();
         }
+        self.hold_close(ctx);
         self.ws.update(Instant::now());
         // The file view's Wrap lines toggle: kept in the settings.
         let wrap = pier::settings::WRAP_FILES.load(std::sync::atomic::Ordering::Relaxed);
         if wrap != self.settings.wrap_files {
+            self.settings_changed(self.settings.clone());
             self.settings.wrap_files = wrap;
-            self.settings_error = pier::settings::save(&pier::settings::path(), &self.settings).err();
         }
         if self.ws.any_approval_pending() {
             ctx.request_repaint_after(Duration::from_secs(1)); // countdown and expiry without input
@@ -558,8 +565,10 @@ impl PierApp {
         if ui.data_mut(|d| d.remove_temp::<bool>(settings_page::open_id())).unwrap_or(false) {
             self.settings_open = true;
         }
+        self.keep_settings(ui.ctx());
         if self.settings_open {
             self.settings_page(ui);
+            style::remember_keys(ui.ctx());
             style::paint_background(ui, backdrop, &self.settings, window, self.see_through);
             window::controls(ui);
             return;
@@ -568,6 +577,7 @@ impl PierApp {
         let narrow = width < sidebar::MIN_WINDOW;
         // Wide: shown unless hidden from the rail; narrow: only when asked for.
         let sidebar_shown = narrow == self.sidebar_open;
+        self.load_saved(ui.ctx());
         self.rail(ui, sidebar_shown);
         if sidebar_shown {
             self.sidebar(ui);
@@ -605,6 +615,10 @@ impl PierApp {
         if let Some(folder) = git_view::take_open(ui.ctx()) {
             self.new_page = Some(new_page::NewPage { folder: Some(folder), ..Default::default() });
         }
+        // "Go to the conversation" in the right column.
+        if let Some(i) = info::take_go(ui.ctx()).and_then(|id| self.ws.tabs.iter().position(|t| t.id == id)) {
+            self.show_tab(i);
+        }
         // Another conversation chosen (the sidebar, a shortcut): it shows, not the file.
         if self.file_shown.is_some() && self.ws.active_tab().map(|t| t.id) != self.file_tab {
             self.file_shown = None;
@@ -622,7 +636,7 @@ impl PierApp {
             let page = &mut self.files[i];
             let diffs = match self.ws.tabs.get_mut(self.ws.active) {
                 Some(tab) => {
-                    approvals::show(tab, ui);
+                    approvals::show(tab, ui, true);
                     if page.folder == tab.folder { files_view::pi_diffs(tab.t.entries(), &tab.folder, &page.path) } else { Vec::new() }
                 }
                 None => Vec::new(),
@@ -639,17 +653,70 @@ impl PierApp {
         }
         self.drive_lift(ui.ctx());
         window::controls(ui);
+        files_view::drop_pictures(ui.ctx(), &self.files);
+        style::remember_keys(ui.ctx());
     }
 
-    /// One conversation in `ui`: the queue, the composer, an approval, the transcript.
-    fn conversation(tab: &mut pier::workspace::Tab, ui: &mut egui::Ui, settings: &Settings) {
+    /// Conversation `i`, in front of whatever covered it.
+    fn show_tab(&mut self, i: usize) {
+        self.ws.active = i;
+        self.new_page = None;
+        self.file_shown = None;
+        self.review = None;
+        self.settings_open = false;
+    }
+
+    /// Writes changed settings, once the pointer is up: a colour or a slider dragged changes them at every frame.
+    fn keep_settings(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        if let Some(before) = self.settings_unsaved.take()
+            && !cfg!(test)
+        {
+            self.settings_error = pier::settings::save_changes(&pier::settings::path(), &before, &self.settings).err();
+            if self.settings_error.is_some() {
+                self.settings_failed = Some(before);
+            }
+        }
+    }
+
+    /// The settings are no longer as `before`: `keep_settings` writes them.
+    fn settings_changed(&mut self, before: Settings) {
+        let failed = self.settings_failed.take();
+        self.settings_unsaved.get_or_insert_with(|| failed.unwrap_or(before));
+    }
+
+    /// The files and instructions edited and not saved, by name.
+    fn unsaved(&self, ctx: &egui::Context) -> Vec<String> {
+        let files = self.files.iter().filter(|f| f.dirty()).map(|f| f.name());
+        files.chain(projects_page::unsaved(ctx)).collect()
+    }
+
+    /// Closing Pier with something not saved is held back, and asked about. Before anything is drawn: a minimised window
+    /// closes without being drawn again, so it is brought back.
+    fn hold_close(&mut self, ctx: &egui::Context) {
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) || self.unsaved(ctx).is_empty() {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.quit_ask = true;
+    }
+
+    /// One conversation in `ui`: the queue, the composer, an approval, the transcript. `active`: of those side by side,
+    /// the one the keys and what is pasted are for.
+    fn conversation(tab: &mut pier::workspace::Tab, ui: &mut egui::Ui, settings: &Settings, active: bool) {
         let conversation = ui.available_rect_before_wrap();
         // Working, not waiting on you: the pointer says so over the conversation (everything still answers).
         let working = tab.t.state() == pier::session::state::State::Running;
         queue_view::show(tab, ui);
-        composer::show(tab, ui, settings.send_with_ctrl_enter);
+        composer::show(tab, ui, settings.send_with_ctrl_enter, active);
         review::summary(tab, ui);
-        approvals::show(tab, ui);
+        approvals::show(tab, ui, active);
         markdown::set_root(ui.ctx(), Some(tab.folder.clone()));
         transcript_view::show(tab, ui, settings.fold_runs);
         markdown::set_root(ui.ctx(), None);
@@ -726,15 +793,15 @@ impl PierApp {
     /// Closing Pier (its ×, Alt+F4, the taskbar) with files edited and not saved: held back, and asked about.
     fn quit_confirm(&mut self, ui: &egui::Ui) {
         let ctx = ui.ctx().clone();
-        let edited: Vec<String> = self.files.iter().filter(|f| f.dirty()).map(|f| f.name()).collect();
-        if !self.quitting && !edited.is_empty() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.quit_ask = true;
+        if !self.quit_ask {
+            return;
         }
-        if !self.quit_ask || edited.is_empty() {
+        let edited = self.unsaved(&ctx);
+        if edited.is_empty() {
             self.quit_ask = false;
             return;
         }
+        let why_id = egui::Id::NULL.with("quit not saved");
         let t = style::theme(ui);
         let frame =
             egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(style::radius(ui)).inner_margin(20);
@@ -748,6 +815,10 @@ impl PierApp {
                 ui.label(egui::RichText::new(edited.join(", ")).weak());
             }
             ui.label(egui::RichText::new("Not saved, they are lost when Pier closes.").weak());
+            if let Some(why) = ui.data(|d| d.get_temp::<String>(why_id)) {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(why).color(t.red));
+            }
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(style::primary(ui, "Save all")).clicked() {
@@ -764,6 +835,9 @@ impl PierApp {
         if modal.should_close() && answer.is_none() {
             answer = Some(None);
         }
+        if answer.is_some() {
+            ctx.data_mut(|d| d.remove::<String>(why_id));
+        }
         match answer {
             Some(Some(save)) => {
                 self.quit_ask = false;
@@ -772,6 +846,12 @@ impl PierApp {
                     // A file that cannot be saved (changed on disk, an error) keeps Pier open, on that file.
                     if let Some(i) = (0..self.files.len()).find(|&i| self.files[i].dirty() && !self.files[i].save_now(now)) {
                         self.show_file(i);
+                        self.settings_open = false;
+                        return;
+                    }
+                    if let Err(why) = projects_page::save_all(&ctx, now) {
+                        ctx.data_mut(|d| d.insert_temp(why_id, why));
+                        self.quit_ask = true;
                         return;
                     }
                 }
@@ -881,12 +961,12 @@ impl PierApp {
             self.new_page = Some(new_page::NewPage { folder: self.ws.active_folder(), ..Default::default() });
         }
         if close {
-            if let Some(j) = self.file_shown {
-                self.close_file(j, true);
-            } else if self.new_page.is_some() {
+            if self.new_page.is_some() {
                 if !self.ws.tabs.is_empty() {
                     self.new_page = None;
                 }
+            } else if let Some(j) = self.file_shown {
+                self.close_file(j, true);
             } else if self.ws.active_tab().is_some_and(|t| !t.busy()) {
                 // A tab that works or waits for an approval closes only from its ×: a key is too easy to hit.
                 self.ws.close(self.ws.active);
@@ -898,9 +978,15 @@ impl PierApp {
             self.new_page = None;
             self.file_shown = None;
         }
-        // Escape stops the run, unless it is closing something else: the search, a menu, the New conversation page, or
-        // a field other than the composer's editor.
-        let free = self.new_page.is_none() && self.file_shown.is_none() && !palette::is_open(&ctx) && !egui::Popup::is_any_open(&ctx);
+        // Escape stops the run, unless it is closing something else: the search, a menu, a question over the window, the
+        // New conversation page, or a field other than the composer's editor.
+        let (focus, menu) = style::keys_before(&ctx);
+        let free = self.new_page.is_none()
+            && self.file_shown.is_none()
+            && !palette::is_open(&ctx)
+            && !menu
+            && !egui::Popup::is_any_open(&ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none());
         // The search open: Escape closes it, wherever the focus is.
         if free && let Some(tab) = self.ws.active_tab() {
             let mut find = search::get(&ctx, tab.id);
@@ -911,14 +997,13 @@ impl PierApp {
                 return;
             }
         }
-        if free && let Some(tab) = self.ws.active_tab() {
-            let focus = ctx.memory(|m| m.focused());
-            if tab.t.state().is_running()
-                && (focus.is_none() || focus == Some(composer::editor_id(ui, tab.id)))
-                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-            {
-                tab.stop();
-            }
+        if free
+            && let Some(tab) = self.ws.active_tab()
+            && tab.t.state().is_running()
+            && (focus.is_none() || focus == Some(composer::editor_id(tab.id)))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            tab.stop();
         }
     }
 }

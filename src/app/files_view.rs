@@ -208,6 +208,9 @@ pub struct FilePage {
     changed_outside: bool,
     /// When it was last saved (egui time), for a moment of "Saved".
     saved_at: Option<f64>,
+    /// When the file was last written, as last read or saved here, and when that was last looked at (egui time).
+    modified: Option<std::time::SystemTime>,
+    looked_at: f64,
 }
 
 impl FilePage {
@@ -227,6 +230,8 @@ impl FilePage {
             save_error: None,
             changed_outside: false,
             saved_at: None,
+            modified: None,
+            looked_at: 0.0,
         };
         page.read();
         page
@@ -250,20 +255,25 @@ impl FilePage {
             return Err("Not a text file.".into());
         }
         let text = String::from_utf8(bytes).map_err(|_| "Not UTF-8 text.".to_owned())?;
-        let crlf = text.contains("\r\n");
+        // Every line, or none is touched: a file of mixed ends keeps each line as it is.
+        let crlf = text.contains('\n') && text.matches('\n').count() == text.matches("\r\n").count();
         Ok(if crlf { (text.replace("\r\n", "\n"), true) } else { (text, false) })
     }
 
     fn read(&mut self) {
+        self.modified = Self::modified(&self.path);
         self.problem = None;
         self.changed_outside = false;
         self.generation += 1;
         if is_picture(&self.path) {
-            // A new address each read, so egui decodes the file again rather than showing the old picture.
+            // A new address each read, whichever page reads it, so egui decodes the file again rather than showing the
+            // old picture.
+            static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.picture = match std::fs::read(&self.path) {
                 Ok(bytes) if bytes.len() as u64 <= SIZE_MAX * 8 => {
                     let ext = self.path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-                    Some((format!("bytes://pier-file/{}/{}.{ext}", self.generation, self.path.display()), bytes.into()))
+                    Some((format!("bytes://pier-file/{n}/{}.{ext}", self.path.display()), pier::attach::drawable(bytes).into()))
                 }
                 Ok(_) => {
                     self.problem = Some("Too big to show here.".into());
@@ -271,6 +281,7 @@ impl FilePage {
                 }
                 Err(e) => {
                     self.problem = Some(format!("Cannot read it: {e}"));
+                    self.modified = None; // held by another program for now: tried again
                     None
                 }
             };
@@ -282,7 +293,35 @@ impl FilePage {
                 self.buffer = text;
                 self.crlf = crlf;
             }
-            Err(why) => self.problem = Some(why),
+            Err(why) => {
+                if why.starts_with("Cannot read it") {
+                    self.modified = None; // held by another program for now: tried again
+                }
+                self.problem = Some(why);
+            }
+        }
+    }
+
+    fn modified(path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    }
+
+    /// Once a second while it shows: written by someone else since (Pi, another program), it is read again, or said to
+    /// have changed when you have edits here.
+    fn follow_disk(&mut self, now: f64) {
+        if now - self.looked_at < 1.0 {
+            return;
+        }
+        self.looked_at = now;
+        let modified = Self::modified(&self.path);
+        if modified.is_none() || modified == self.modified {
+            return;
+        }
+        if self.dirty() {
+            self.modified = modified;
+            self.changed_outside = Self::load(&self.path).is_ok_and(|(text, _)| text != self.disk);
+        } else {
+            self.read();
         }
     }
 
@@ -342,6 +381,7 @@ impl FilePage {
                 self.changed_outside = false;
                 self.save_error = None;
                 self.saved_at = Some(now);
+                self.modified = Self::modified(&target);
             }
             Err(e) => self.save_error = Some(format!("Not saved: {e}")),
         }
@@ -349,6 +389,18 @@ impl FilePage {
     fn relative(&self) -> String {
         let rel = self.path.strip_prefix(&self.folder).unwrap_or(&self.path);
         rel.to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// The pictures no open file shows any more (its tab closed, the file read again) are let go: each keeps its pixels in
+/// memory otherwise.
+pub fn drop_pictures(ctx: &egui::Context, files: &[FilePage]) {
+    let id = egui::Id::NULL.with("file pictures");
+    let now: Vec<String> = files.iter().filter_map(|f| f.picture.as_ref().map(|(uri, _)| uri.clone())).collect();
+    let before: Vec<String> = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    if before != now {
+        before.iter().filter(|uri| !now.contains(uri)).for_each(|uri| ctx.forget_image(uri));
+        ctx.data_mut(|d| d.insert_temp(id, now));
     }
 }
 
@@ -368,7 +420,11 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
     // this runs, so "nothing focused now" would also be true right after leaving the editor.
     let focus_id = egui::Id::NULL.with("file_page_had_focus");
     let had_focus = ui.data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false);
-    let save_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+    page.follow_disk(now);
+    // Side by side, the key is for the file being typed in; typing nowhere, for one with edits.
+    let focus = ui.memory(|m| m.focused());
+    let mine = focus == Some(egui::Id::NULL.with(("file_editor", &page.path))) || (focus.is_none() && page.dirty());
+    let save_key = (named || mine) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
     if save_key && page.dirty() {
         page.save(now, false);
     }
@@ -914,6 +970,24 @@ mod tests {
         page.save(0.0, false);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\r\ntwo\r\nthree\r\n");
         assert!(!page.dirty());
+        // Mixed line ends: only the line changed changes.
+        std::fs::write(&path, "one\r\ntwo\nthree\n").unwrap();
+        let mut mixed = FilePage::open(path.clone(), dir.clone(), None);
+        mixed.buffer = mixed.buffer.replace("three", "3");
+        mixed.save(0.0, false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\r\ntwo\n3\n");
+        // Written by Pi while it shows: read again, unless there are edits here.
+        let later = |secs| std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
+        std::fs::write(&path, "pi's\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later(10)).unwrap();
+        mixed.follow_disk(5.0);
+        assert_eq!(mixed.buffer, "pi's\n");
+        mixed.buffer.push_str("mine\n");
+        std::fs::write(&path, "pi's again\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later(20)).unwrap();
+        mixed.follow_disk(10.0);
+        assert!(mixed.changed_outside && mixed.buffer == "pi's\nmine\n");
+        std::fs::write(&path, "one\r\ntwo\r\nthree\r\n").unwrap();
         // Someone else writes the file; your next edit is not saved over it, twice over, until you say so.
         std::fs::write(&path, "theirs\r\n").unwrap();
         page.buffer.push_str("four\n");

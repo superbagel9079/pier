@@ -44,6 +44,8 @@ pub fn blocks(text: &str) -> Vec<Block> {
     // One entry per open list: the next number of an ordered list, None for bullets.
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut item: Option<(usize, String)> = None;
+    // The items the open lists are in, for the words that follow a nested list.
+    let mut outer: Vec<Option<(usize, String)>> = Vec::new();
     // The table being read: its rows so far, and the row being read.
     let mut table: Option<Vec<Vec<Vec<Span>>>> = None;
     let mut row: Vec<Vec<Span>> = Vec::new();
@@ -57,6 +59,18 @@ pub fn blocks(text: &str) -> Vec<Block> {
     };
 
     for event in Parser::new_ext(text, Options::ENABLE_TABLES) {
+        // A block inside a list item (code, a table, a nested list): the item's words come first. Words after it go on
+        // under the same item, without a marker.
+        if matches!(event, Event::Rule | Event::Start(Tag::CodeBlock(_) | Tag::Table(_) | Tag::Heading { .. } | Tag::List(_)))
+            && let Some((depth, marker)) = item.take()
+        {
+            let words = trimmed(std::mem::take(&mut spans));
+            let said = !words.is_empty();
+            if said || !marker.is_empty() {
+                out.push(Block::Item(depth, marker, words));
+            }
+            item = Some((depth, String::new()));
+        }
         match event {
             Event::Start(Tag::Table(_)) => table = Some(Vec::new()),
             Event::End(TagEnd::TableCell) => row.push(trimmed(std::mem::take(&mut spans))),
@@ -76,14 +90,12 @@ pub fn blocks(text: &str) -> Vec<Block> {
                 out.push(if quote > 0 { Block::Quote(taken) } else { Block::Paragraph(taken) });
             }
             Event::Start(Tag::List(start)) => {
-                // A nested list: its parent item's text comes first.
-                if let Some((depth, marker)) = item.take() {
-                    out.push(Block::Item(depth, marker, trimmed(std::mem::take(&mut spans))));
-                }
+                outer.push(item.take());
                 lists.push(start);
             }
             Event::End(TagEnd::List(_)) => {
                 lists.pop();
+                item = outer.pop().flatten();
             }
             Event::Start(Tag::Item) => {
                 let marker = match lists.last_mut() {
@@ -96,8 +108,11 @@ pub fn blocks(text: &str) -> Vec<Block> {
                 item = Some((lists.len(), marker));
             }
             Event::End(TagEnd::Item) => {
-                if let Some((depth, marker)) = item.take() {
-                    out.push(Block::Item(depth, marker, trimmed(std::mem::take(&mut spans))));
+                let words = trimmed(std::mem::take(&mut spans));
+                if let Some((depth, marker)) = item.take()
+                    && !(marker.is_empty() && words.is_empty())
+                {
+                    out.push(Block::Item(depth, marker, words));
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -138,7 +153,10 @@ pub fn blocks(text: &str) -> Vec<Block> {
     } else if let Some(c) = code {
         out.push(Block::Code(language, c.trim_end_matches('\n').to_owned()));
     } else if let Some((depth, marker)) = item {
-        out.push(Block::Item(depth, marker, trimmed(spans)));
+        let words = trimmed(spans);
+        if !(marker.is_empty() && words.is_empty()) {
+            out.push(Block::Item(depth, marker, words));
+        }
     } else if !spans.is_empty() {
         out.push(Block::Paragraph(spans));
     }
@@ -317,14 +335,14 @@ fn job(
             files.push((chars..chars + n, path));
         }
         chars += n;
-        // Answers read with air between their lines. Code keeps its font's own height, centred on the line: its tint
-        // then hugs the letters (a tint as tall as the line sat off them).
-        let (line_height, valign, expand_bg) =
-            if s.code { (None, egui::Align::Center, 1.5) } else { (Some((size * 1.5).round()), egui::Align::BOTTOM, 0.0) };
+        // Answers read with air between their lines, code wrapped over several too: its tint hugs the letters
+        // (vendor/epaint), and one line's stays clear of the next one's.
+        let line_height = Some((size * 1.5).round());
+        let expand_bg = if s.code { 1.5 } else { 0.0 };
         job.append(
             &text,
             0.0,
-            TextFormat { font_id: font, color, italics: s.em, background, line_height, valign, expand_bg, ..Default::default() },
+            TextFormat { font_id: font, color, italics: s.em, background, line_height, expand_bg, ..Default::default() },
         );
     }
     job.wrap.max_width = ui.available_width();
@@ -449,10 +467,12 @@ fn table_block(ui: &mut egui::Ui, rows: &[Vec<Vec<Span>>], strip: bool) {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let cell_spans =
         |r: usize, spans: &[Span]| -> Vec<Span> { spans.iter().map(|s| Span { strong: s.strong || r == 0, ..s.clone() }).collect() };
+    // A cell that holds only a check mark or a cross keeps it: it is the answer.
+    let says = |spans: &[Span]| spans.iter().any(|s| !undecorated(&s.text).trim().is_empty());
     let mut natural = vec![0.0f32; columns];
     for (r, cells) in rows.iter().enumerate() {
         for (c, spans) in cells.iter().enumerate() {
-            let mut one = job(ui, &cell_spans(r, spans), size, t.fg, strip).0;
+            let mut one = job(ui, &cell_spans(r, spans), size, t.fg, strip && says(spans)).0;
             one.wrap.max_width = f32::INFINITY;
             natural[c] = natural[c].max(ui.painter().layout_job(one).size().x.ceil());
         }
@@ -470,6 +490,7 @@ fn table_block(ui: &mut egui::Ui, rows: &[Vec<Vec<Span>>], strip: bool) {
     }
     // Laid out first, so each row is as tall as its tallest cell.
     let mut files = Vec::new();
+    let mut blocks = Vec::new();
     let galleys: Vec<Vec<std::sync::Arc<egui::Galley>>> = rows
         .iter()
         .enumerate()
@@ -479,10 +500,19 @@ fn table_block(ui: &mut egui::Ui, rows: &[Vec<Vec<Span>>], strip: bool) {
                 .enumerate()
                 .map(|(c, w)| {
                     let spans = cells.get(c).map(Vec::as_slice).unwrap_or_default();
-                    let (mut cell, named) = job(ui, &cell_spans(r, spans), size, ui.visuals().text_color(), strip);
+                    let (mut cell, named) = job(ui, &cell_spans(r, spans), size, ui.visuals().text_color(), strip && says(spans));
                     cell.wrap.max_width = *w;
                     files.extend(named.into_iter().map(|(range, path)| ((r, c), range, path)));
-                    ui.painter().layout_job(cell)
+                    let galley = ui.painter().layout_job(cell.clone());
+                    // Code alone in its cell, over several lines: one block behind them all rather than a strip each.
+                    if galley.rows.len() > 1 && matches!(spans, [Span { code: true, .. }]) && cell.sections.len() == 1 {
+                        cell.text = cell.text.trim_matches('\u{A0}').to_owned();
+                        cell.sections[0].byte_range = egui::text::ByteIndex(0)..egui::text::ByteIndex(cell.text.len());
+                        cell.sections[0].format.background = Color32::TRANSPARENT;
+                        blocks.push((r, c));
+                        return ui.painter().layout_job(cell);
+                    }
+                    galley
                 })
                 .collect()
         })
@@ -526,9 +556,13 @@ fn table_block(ui: &mut egui::Ui, rows: &[Vec<Vec<Span>>], strip: bool) {
             painter.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(width, *h)), top, t.wash(0.04));
         }
         let mut y = rect.top();
-        for (row, h) in galleys.iter().zip(&heights) {
+        for (i, (row, h)) in galleys.iter().zip(&heights).enumerate() {
             let mut x = rect.left();
-            for (g, w) in row.iter().zip(&widths) {
+            for (c, (g, w)) in row.iter().zip(&widths).enumerate() {
+                if blocks.contains(&(i, c)) {
+                    let block = g.rect.translate((egui::pos2(x, y) + PAD).to_vec2()).expand2(egui::vec2(5.0, 1.0));
+                    painter.rect_filled(block, r.min(4), ui.visuals().hyperlink_color.gamma_multiply(0.10));
+                }
                 painter.galley(egui::pos2(x, y) + PAD, g.clone(), t.fg);
                 x += w + 2.0 * PAD.x;
             }
@@ -570,8 +604,9 @@ fn code_block(ui: &mut egui::Ui, language: &str, code: &str) {
     let now = ui.input(|i| i.time);
     let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.5);
     let hovered = ui.rect_contains_pointer(block);
-    let corner =
-        egui::Rect::from_min_max(egui::pos2(block.right() - 120.0, block.top() + 2.0), egui::pos2(block.right() - 4.0, block.top() + 30.0));
+    // Level with the first line of the code.
+    let line = block.top() + 10.0 + ui.text_style_height(&egui::TextStyle::Monospace) / 2.0;
+    let corner = egui::Rect::from_min_max(egui::pos2(block.right() - 120.0, line - 14.0), egui::pos2(block.right() - 4.0, line + 14.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(corner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         if hovered || copied {
@@ -590,6 +625,22 @@ fn code_block(ui: &mut egui::Ui, language: &str, code: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_in_a_list_item_comes_after_its_words() {
+        let words = |b: &Block| match b {
+            Block::Item(d, m, s) => format!("{d}{m}{}", plain(s)),
+            Block::Code(_, c) => format!("[{c}]"),
+            other => format!("{other:?}"),
+        };
+        let read = |text: &str| blocks(text).iter().map(words).collect::<Vec<_>>();
+        assert_eq!(
+            read("1. Install:\n\n   ```\n   npm i\n   ```\n\n   Then run.\n2. Next"),
+            ["11.Install:", "[npm i]", "1Then run.", "12.Next"]
+        );
+        assert_eq!(read("1. Install:\n\n   ```\n   npm"), ["11.Install:", "[npm]"], "while it streams");
+        assert_eq!(read("- one\n  - two\n- three"), ["1•one", "2•two", "1•three"]);
+    }
 
     #[test]
     fn a_table_is_read_as_rows_of_cells() {

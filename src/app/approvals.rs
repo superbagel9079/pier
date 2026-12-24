@@ -23,8 +23,9 @@ const DENY_KEY: (egui::Key, &str) = (egui::Key::N, "Alt+N");
 const HURRY: Duration = Duration::from_secs(10);
 
 /// The card of the tab's oldest approval, if any, under the conversation and above the composer; answers it on a
-/// click or a key. Call it after the composer, so it sits just above it.
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
+/// click or a key. Call it after the composer, so it sits just above it. `keys`: the conversation the keys are for (two
+/// side by side may both wait).
+pub fn show(tab: &mut Tab, ui: &mut egui::Ui, keys: bool) {
     if tab.t.approvals().is_empty() {
         return;
     }
@@ -32,24 +33,22 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui) {
     egui::Panel::bottom(("approval", tab.id))
         .frame(style::clear(egui::Margin { left: style::space::XXL as i8, right: style::space::XXL as i8, top: 8, bottom: 8 }))
         .show_separator_line(false)
-        .show(ui, |ui| answer = card(tab, ui));
+        .show(ui, |ui| answer = card(tab, ui, keys));
     if let Some(a) = answer {
         apply(tab, a);
     }
 }
 
 /// Draws the card; returns the approval's id and the user's answer.
-fn card(tab: &Tab, ui: &mut egui::Ui) -> Option<(String, Answer)> {
+fn card(tab: &Tab, ui: &mut egui::Ui, keys: bool) -> Option<(String, Answer)> {
     let a = tab.t.approvals().front()?;
     let waiting = tab.t.approvals().len() - 1;
     let now = Instant::now();
     // Disabled for a moment after a new approval appears, so a click or key meant for the previous one cannot land here.
     let armed = tab.t.can_answer(now);
     // Taken while a card shows, armed or not, so the keys never reach another widget; Deny wins if both are pressed.
-    let (allow, always, deny) = ui.input_mut(|i| {
-        let alt = egui::Modifiers::ALT;
-        (i.consume_key(alt, ALLOW_KEY.0), i.consume_key(alt, ALWAYS_KEY.0), i.consume_key(alt, DENY_KEY.0))
-    });
+    let key = |key| keys && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, key));
+    let (allow, always, deny) = (key(ALLOW_KEY.0), key(ALWAYS_KEY.0), key(DENY_KEY.0));
     let mut answer = if !armed {
         None
     } else if deny {

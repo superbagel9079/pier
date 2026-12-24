@@ -43,15 +43,25 @@ impl Tab {
         self.send(Command::GetForkMessages);
     }
 
-    /// For each message sent in this tab, the checkpoint taken just before it (the last, if sent twice), paired by
-    /// message text so a steer taken back by Stop cannot shift the pairs. Build once per Fork menu, not per message.
-    pub fn checkpoints_by_message(&self) -> HashMap<&str, &str> {
-        self.t
-            .entries
-            .iter()
-            .filter(|e| e.kind == Kind::Checkpoint)
-            .filter_map(|e| Some((e.before.as_deref()?.trim(), e.checkpoint.as_deref()?)))
-            .collect()
+    /// The checkpoint taken just before each message sent in this tab, by the message's place among the entries. A
+    /// message takes the last checkpoint of its text not taken yet: the same words sent twice keep each their own, and
+    /// a message taken back by Stop cannot shift the pairs. Build once per frame, not per message.
+    pub fn checkpoints_by_message(&self) -> HashMap<usize, &str> {
+        let (mut free, mut pairs) = (HashMap::new(), HashMap::new());
+        for (i, e) in self.t.entries.iter().enumerate() {
+            match (e.kind, e.before.as_deref(), e.checkpoint.as_deref()) {
+                (Kind::Checkpoint, Some(before), Some(id)) => {
+                    free.insert(before.trim(), id);
+                }
+                (Kind::User, ..) => {
+                    if let Some(id) = free.remove(e.text.trim()) {
+                        pairs.insert(i, id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        pairs
     }
 
     /// Switches the tab to a new session going on from just before the user message `entry_id` (the original stays
@@ -84,7 +94,11 @@ impl Tab {
         }
         self.t.fork_messages.clear();
         self.refresh_fork_messages();
-        self.edit_pending = Some((text.trim().to_owned(), nth, restore));
+        let text = text.trim().to_owned();
+        let message = self.t.entries.iter().enumerate().filter(|(_, e)| e.kind == Kind::User && e.text.trim() == text).nth(nth);
+        let checkpoint = message.filter(|_| restore).and_then(|(i, _)| self.checkpoints_by_message().get(&i).map(|c| c.to_string()));
+        let images = message.map(|(_, e)| super::contents(e)).unwrap_or_default();
+        self.edit_pending = Some(super::Edit { text, nth, checkpoint, images });
     }
 
     /// Runs the pending Edit once Pi's list has come back.
@@ -93,14 +107,14 @@ impl Tab {
         if self.t.fork_messages.is_empty() {
             return;
         }
-        let Some((text, nth, restore)) = self.edit_pending.take() else { return };
-        let found = self.t.fork_messages.iter().filter(|m| m.text.trim() == text).nth(nth).map(|m| m.entry_id.clone());
+        let Some(edit) = self.edit_pending.take() else { return };
+        let found = self.t.fork_messages.iter().filter(|m| m.text.trim() == edit.text).nth(edit.nth).map(|m| m.entry_id.clone());
         let Some(entry_id) = found else {
             self.t.error("Not forked: Pi no longer has that message.");
             return;
         };
-        let checkpoint = if restore { self.checkpoints_by_message().get(text.as_str()).map(|c| c.to_string()) } else { None };
-        self.fork(&entry_id, checkpoint);
+        self.t.fork_images = edit.images;
+        self.fork(&entry_id, edit.checkpoint);
     }
 
     /// Restores the files to checkpoint `id`, checkpointing the current files first so the restore can be undone.

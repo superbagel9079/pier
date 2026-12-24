@@ -290,7 +290,8 @@ async function runAgent(
 	signal: AbortSignal | undefined,
 	onResult: (r: SingleResult) => void,
 ): Promise<SingleResult> {
-	if (signal?.aborted) return unstarted(agentName, task, step, "aborted", "Stopped before it started");
+	// Its worktree is made already: shown with it, so the user can discard it.
+	if (signal?.aborted) return { ...unstarted(agentName, task, step, "aborted", "Stopped before it started"), worktree: run.worktree };
 	const agent = run.agent;
 	if (!agent) {
 		const names = run.available.map((a) => `"${a.name}"`).join(", ") || "none";
@@ -346,6 +347,11 @@ async function runAgent(
 			let aborted = false;
 			let buffer = "";
 			let started = false;
+			let ending: ReturnType<typeof setTimeout> | undefined;
+			const end = () => {
+				proc.stdin?.end();
+				setTimeout(stop, 2000);
+			};
 			const send = (command: object) => {
 				if (proc.stdin?.writable) proc.stdin.write(`${JSON.stringify(command)}\n`);
 			};
@@ -411,6 +417,15 @@ async function runAgent(
 					// The mode is set: now the task.
 					started = true;
 					send({ type: "prompt", message: `Task: ${task}${where}` });
+				} else if (event.type === "response" && event.command === "prompt" && event.success === false) {
+					// The task itself refused (no model, no key): no run will ever end.
+					result.stopReason = "error";
+					result.errorMessage = event.error ?? "Pi refused the task";
+					end();
+				} else if (event.type === "agent_start" || event.type === "compaction_start") {
+					clearTimeout(ending);
+				} else if (event.type === "compaction_end" && ending) {
+					ending = setTimeout(end, 3000);
 				} else if (event.type === "message_end") {
 					const msg = event.message;
 					if (msg?.role !== "user" && msg?.role !== "assistant" && msg?.role !== "toolResult") return;
@@ -431,9 +446,11 @@ async function runAgent(
 						result.errorMessage = msg.errorMessage;
 					}
 					onResult(result);
-				} else if (event.type === "agent_end" && started) {
-					proc.stdin?.end();
-					setTimeout(stop, 2000);
+				} else if (event.type === "agent_settled" && started) {
+					// Not agent_end: Pi may still try again by itself. After an error, the role's next model may take the
+					// task up again (pier-models): a moment for its run to start.
+					if (result.stopReason === "error") ending = setTimeout(end, 3000);
+					else end();
 				}
 			};
 
@@ -443,6 +460,9 @@ async function runAgent(
 				finish(null, e instanceof Error ? e : new Error(String(e)));
 				return;
 			}
+			// Decoded as a stream: a letter with an accent may come in two pieces.
+			proc.stdout?.setEncoding("utf8");
+			proc.stderr?.setEncoding("utf8");
 			proc.stdout?.on("data", (data) => {
 				const lines = data.toString().split("\n");
 				lines[0] = buffer + lines[0];
@@ -594,7 +614,7 @@ export default function (pi: ExtensionAPI) {
 				let previous = "";
 				for (let i = 0; i < params.chain!.length; i++) {
 					const s = params.chain![i];
-					const r = await runAgent(ctx, runs[i], s.agent, s.task.replace(/\{previous\}/g, previous), i + 1, signal, (cur) =>
+					const r = await runAgent(ctx, runs[i], s.agent, s.task.replace(/\{previous\}/g, () => previous), i + 1, signal, (cur) =>
 						onUpdate?.({ content: [{ type: "text", text: finalOutput(cur.messages) || "(running...)" }], details: details("chain")([...results, cur]) }),
 					);
 					results.push(r);

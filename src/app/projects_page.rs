@@ -422,7 +422,71 @@ struct Draft {
 /// How often an untouched file is read again (Pi may write it too).
 const REREAD: f64 = 2.0;
 
+/// The instructions being edited and not saved, wherever their page is: Pier asks about them before it closes.
+fn unsaved_id() -> egui::Id {
+    egui::Id::NULL.with("instructions not saved")
+}
+
+fn draft_id(path: &Path) -> egui::Id {
+    egui::Id::NULL.with(("instructions draft", path))
+}
+
+fn unsaved_paths(ctx: &egui::Context) -> Vec<PathBuf> {
+    ctx.data(|d| d.get_temp(unsaved_id())).unwrap_or_default()
+}
+
+/// The names of the instructions edited and not saved.
+pub(super) fn unsaved(ctx: &egui::Context) -> Vec<String> {
+    let name = |p: &PathBuf| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+    unsaved_paths(ctx).iter().map(name).collect()
+}
+
+/// Saves them all; which one could not be, and why.
+pub(super) fn save_all(ctx: &egui::Context, now: f64) -> Result<(), String> {
+    let mut all = Ok(());
+    for path in unsaved_paths(ctx) {
+        if let Some(mut draft) = ctx.data(|d| d.get_temp::<Draft>(draft_id(&path))) {
+            draft.save(&path, now);
+            if let Some(e) = &draft.error {
+                all = Err(format!("{}: {e}", path.display()));
+            }
+            draft.keep(ctx, &path);
+        }
+    }
+    all
+}
+
 impl Draft {
+    fn changed(&self) -> bool {
+        self.text != self.saved && !self.unreadable
+    }
+
+    fn keep(self, ctx: &egui::Context, path: &Path) {
+        let mut paths = unsaved_paths(ctx);
+        paths.retain(|p| p != path);
+        if self.changed() {
+            paths.push(path.to_path_buf());
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(unsaved_id(), paths);
+            d.insert_temp(draft_id(path), self);
+        });
+    }
+
+    /// Writes it, unless the file is no longer what was read: Pi, or another program, wrote it since.
+    fn save(&mut self, path: &Path, now: f64) {
+        let disk = Self::read(path, now);
+        if disk.unreadable || disk.saved != self.saved {
+            let why = "It changed on disk since you opened it. Copy your text, then Revert to see theirs.";
+            self.error = Some(disk.error.unwrap_or_else(|| why.to_owned()));
+            return;
+        }
+        match write(path, &self.text) {
+            Ok(()) => *self = Self::read(path, now),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
     fn read(path: &Path, now: f64) -> Self {
         match std::fs::read_to_string(path) {
             Ok(saved) => Self { text: saved.clone(), saved, error: None, unreadable: false, read_at: now },
@@ -456,12 +520,11 @@ fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Opti
         ui.add_space(8.0);
         ui.label(RichText::new(file.help).small().weak());
         ui.add_space(8.0);
-        let id = egui::Id::NULL.with(("instructions draft", &file.path));
         let now = ui.input(|i| i.time);
-        let kept = ui.data(|d| d.get_temp::<Draft>(id));
+        let kept = ui.data(|d| d.get_temp::<Draft>(draft_id(&file.path)));
         // Untouched, it follows the disk; being edited, it is left alone.
         let mut draft = match kept {
-            Some(d) if d.text != d.saved || now - d.read_at < REREAD => d,
+            Some(d) if d.changed() || now - d.read_at < REREAD => d,
             _ => Draft::read(&file.path, now),
         };
         let hint = match which {
@@ -484,7 +547,7 @@ fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Opti
                 .background_color(t.wash(0.04)),
         );
         ui.add_space(8.0);
-        let changed = draft.text != draft.saved && !draft.unreadable;
+        let changed = draft.changed();
         let save_keys = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         ui.horizontal(|ui| {
             let exists = file.path.is_file();
@@ -500,14 +563,11 @@ fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Opti
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let save = ui.add_enabled(changed, style::primary(ui, "Save")).tip("Ctrl+S").clicked() || (save_keys && changed);
                 if changed && ui.button("Revert").clicked() {
-                    draft.text = draft.saved.clone();
+                    draft = Draft::read(&file.path, now);
                 }
                 ui.label(RichText::new(status).small().color(if changed { t.accent } else { t.dim }));
                 if save {
-                    draft.error = write(&file.path, &draft.text).err();
-                    if draft.error.is_none() {
-                        draft.saved = draft.text.clone();
-                    }
+                    draft.save(&file.path, now);
                 }
             });
         });
@@ -518,7 +578,7 @@ fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Opti
             ui.add_space(4.0);
             ui.label(RichText::new("Pi reads a project's .pi files once you trust the project: it asks the first time.").small().weak());
         }
-        ui.data_mut(|d| d.insert_temp(id, draft));
+        draft.keep(ui.ctx(), &file.path);
     });
     ui.data_mut(|d| d.insert_temp(which_id, which));
 }
@@ -535,7 +595,11 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(said)?;
     }
-    pier::files::write_atomic(path, text.as_bytes()).map_err(said)
+    // A link is followed (its target is written), and a Windows file keeps its line ends on the lines added too.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let windows = std::fs::read_to_string(&target).is_ok_and(|t| t.contains("\r\n"));
+    let text = if windows { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text.to_owned() };
+    pier::files::write_atomic(&target, text.as_bytes()).map_err(said)
 }
 
 /// A section's heading over its card.
@@ -574,6 +638,16 @@ mod tests {
         let file = dir.join(".pi").join("SYSTEM.md");
         write(&file, "You are careful.").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "You are careful.");
+        std::fs::write(&file, "one\r\n").unwrap();
+        let mut draft = Draft::read(&file, 0.0);
+        draft.text.push_str("two\n");
+        std::fs::write(&file, "theirs\r\n").unwrap();
+        draft.save(&file, 0.0);
+        assert!(draft.error.is_some() && std::fs::read(&file).unwrap() == b"theirs\r\n", "someone else's change is not written over");
+        let mut draft = Draft::read(&file, 0.0);
+        draft.text.push_str("mine\n");
+        draft.save(&file, 0.0);
+        assert!(!draft.changed() && std::fs::read(&file).unwrap() == b"theirs\r\nmine\r\n", "one kind of line end");
         write(&file, "  \n").unwrap();
         assert!(!file.exists(), "blank: Pi goes back to its own prompt");
         write(&file, "").unwrap();

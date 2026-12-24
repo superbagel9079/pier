@@ -103,6 +103,21 @@ function label(m: any): string {
 	return `${accountName(m.provider)} › ${m.id}`;
 }
 
+/** The role's models `failed` is one of: vision's for a request with an image it was given, else the role's own. */
+function chainOf(registry: any, model: string, failed: any, messages: readonly any[]): any[] {
+	if (model === "auto" && hasImage(messages)) {
+		const vision = chain(registry, "vision");
+		if (vision.some((m) => keyOf(m) === keyOf(failed))) return vision;
+	}
+	return chain(registry, model === "auto" ? "orchestrator" : model);
+}
+
+/** The model after `failed` that may take a request up again; vision's models all out, the orchestrator's. */
+function after(registry: any, model: string, failed: any, messages: readonly any[]): any | undefined {
+	const then = next(registry, chainOf(registry, model, failed, messages), failed);
+	return then ?? (model === "auto" ? next(registry, chain(registry, "orchestrator"), failed) : undefined);
+}
+
 /** The role a request of `model` goes to. */
 function roleFor(model: string, request: any): string {
 	if (model !== "auto") return model;
@@ -164,7 +179,7 @@ export default function (pi: any) {
 					const why = exhausted(request.failed.message?.errorMessage ?? "");
 					if (why) {
 						out.set(keyOf(failed), Date.now() + RESTING_MS);
-						const then = next(registry, list, failed);
+						const then = after(registry, model, failed, request.messages);
 						if (then) {
 							ctx.ui?.notify?.(`${label(failed)} ${why}: carrying on with ${label(then)}.`, "info");
 							return { model: then, thinkingLevel: level };
@@ -214,8 +229,7 @@ export default function (pi: any) {
 		const failed = last.provider && last.model ? registry.find(last.provider, last.model) : undefined;
 		if (!why || !failed) return;
 		out.set(keyOf(failed), Date.now() + RESTING_MS);
-		const role = ctx.model.id === "auto" ? "orchestrator" : ctx.model.id;
-		const then = next(registry, chain(registry, role), failed);
+		const then = after(registry, ctx.model.id, failed, event.messages ?? []);
 		if (then) pending = { failed, then, why };
 	});
 	pi.on("agent_settled", async (event: any, ctx: any) => {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::checkpoint::Repo;
+use crate::session::transcript::Entry;
 
 #[test]
 fn the_session_name_titles_the_tab() {
@@ -69,8 +70,8 @@ fn a_message_pi_refuses_comes_back_with_its_images() {
     let mut tab = Tab::offline("a");
     let image = ImageContent { kind: "image", data: "AAAA".into(), mime_type: "image/png".into() };
     // As if sent: Pier's own mode switch first, then the user's message; Pi answers in order.
-    tab.t.prompt_sent(None);
-    tab.t.prompt_sent(Some(("fix the bug".into(), vec![image.clone()])));
+    tab.t.prompt_sent(String::new(), None);
+    tab.t.prompt_sent(String::new(), Some(("fix the bug".into(), vec![image.clone()])));
     let refused = r#"{"type":"response","command":"prompt","success":false,"error":"busy"}"#;
     tab.t.apply_event(&parse_line(r#"{"type":"response","command":"prompt","success":true}"#.as_bytes()).unwrap().unwrap());
     tab.t.apply_event(&parse_line(refused.as_bytes()).unwrap().unwrap());
@@ -83,7 +84,7 @@ fn a_message_pi_refuses_comes_back_with_its_images() {
     // A refusal of Pier's own prompt gives nothing back.
     tab.input.clear();
     tab.images.clear();
-    tab.t.prompt_sent(None);
+    tab.t.prompt_sent(String::new(), None);
     tab.t.apply_event(&parse_line(refused.as_bytes()).unwrap().unwrap());
     tab.update(Instant::now());
     assert!(tab.input.is_empty() && tab.images.is_empty());
@@ -92,9 +93,9 @@ fn a_message_pi_refuses_comes_back_with_its_images() {
 #[test]
 fn messages_pi_never_answered_come_back_when_it_exits() {
     let mut tab = Tab::offline("a");
-    tab.t.prompt_sent(Some(("one".into(), vec![])));
-    tab.t.prompt_sent(None);
-    tab.t.prompt_sent(Some(("two".into(), vec![])));
+    tab.t.prompt_sent(String::new(), Some(("one".into(), vec![])));
+    tab.t.prompt_sent(String::new(), None);
+    tab.t.prompt_sent(String::new(), Some(("two".into(), vec![])));
     tab.t.apply(crate::pi::process::Incoming::Exited);
     tab.update(Instant::now());
     assert_eq!(tab.input, "one\ntwo");
@@ -281,14 +282,83 @@ fn checkpoints_pair_with_their_message_by_text_even_after_stop() {
         settle(&mut tab);
     }
     let pairs = tab.checkpoints_by_message();
-    let a = pairs.get("A").copied().expect("A has its checkpoint");
-    let b = pairs.get("B").copied().expect("B has its checkpoint");
-    assert_ne!(a, b, "B is not paired with A's checkpoint");
-    assert!(!pairs.contains_key("X"), "the message taken back owns no checkpoint");
+    assert!(pairs.is_empty(), "Pi has read none of them yet");
     let orphan = tab.t.entries.iter().filter(|e| e.text == "Files saved (message not sent)").count();
     assert_eq!(orphan, 1);
     drop(tab);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_same_words_sent_twice_keep_each_their_checkpoint() {
+    let mut tab = Tab::offline("a");
+    let entry = |kind, text: &str| Entry::new(kind, text);
+    let saved =
+        |id: &str, before: &str| Entry { checkpoint: Some(id.into()), before: Some(before.into()), ..Entry::new(Kind::Checkpoint, "") };
+    tab.t.entries = vec![
+        entry(Kind::User, "continue"), // from a resumed conversation: no checkpoint of its own
+        saved("c1", "continue"),
+        entry(Kind::User, "continue"),
+        saved("lost", "continue"), // taken back before Pi read it…
+        saved("c2", "continue"),   // …then sent again
+        entry(Kind::User, "continue"),
+    ];
+    let pairs = tab.checkpoints_by_message();
+    assert_eq!((pairs.get(&0), pairs.get(&2), pairs.get(&5)), (None, Some(&"c1"), Some(&"c2")));
+    tab.edit_message("continue", 1, true);
+    assert_eq!(tab.edit_pending.as_ref().unwrap().checkpoint.as_deref(), Some("c1"));
+}
+
+#[test]
+fn answers_out_of_order_give_back_the_message_refused() {
+    let mut tab = Tab::offline("a");
+    tab.t.prompt_sent("pier-1".into(), Some(("first".into(), vec![])));
+    assert!(tab.busy() && tab.run_going(), "the next one is queued, not refused");
+    tab.t.prompt_sent("pier-2".into(), Some(("second".into(), vec![])));
+    for line in [
+        r#"{"id":"pier-2","type":"response","command":"prompt","success":false,"error":"busy"}"#,
+        r#"{"id":"pier-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}"#,
+    ] {
+        tab.t.apply_event(&crate::pi::process::parse_line(line.as_bytes()).unwrap().unwrap());
+    }
+    tab.update(Instant::now());
+    assert_eq!(tab.input, "second");
+    assert!(!tab.busy());
+}
+
+#[test]
+fn a_queued_messages_images_come_back_on_stop_or_exit_unless_read() {
+    use crate::pi::protocol::ImageContent;
+    let queued = || {
+        let mut tab = Tab::offline("a");
+        let image = ImageContent { kind: "image", data: "AAAA".into(), mime_type: "image/png".into() };
+        tab.t.prompt_sent("p".into(), Some(("look".into(), vec![image])));
+        feed(&mut tab, r#"{"id":"p","type":"response","command":"prompt","success":true,"data":{"disposition":"queued"}}"#);
+        feed(&mut tab, r#"{"type":"queue_update","steering":["look"],"followUp":[]}"#);
+        tab
+    };
+    fn feed(tab: &mut Tab, line: &str) {
+        tab.t.apply_event(&crate::pi::process::parse_line(line.as_bytes()).unwrap().unwrap());
+    }
+    let mut stopped = queued();
+    feed(&mut stopped, r#"{"type":"response","command":"clear_queue","success":true,"data":{"steering":["look"],"followUp":[]}}"#);
+    stopped.update(Instant::now());
+    assert_eq!((stopped.input.as_str(), stopped.images.len()), ("look", 1));
+
+    let mut dead = queued();
+    dead.t.apply(crate::pi::process::Incoming::Exited);
+    dead.update(Instant::now());
+    assert_eq!((dead.input.as_str(), dead.images.len()), ("look", 1));
+
+    let mut read = queued();
+    // Made smaller by Pi: neither the words nor the picture are quite those sent.
+    feed(
+        &mut read,
+        r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"look\n\n[Image: original 4000x2000]"},{"type":"image","data":"BBBB","mimeType":"image/png"}]}}"#,
+    );
+    feed(&mut read, r#"{"type":"response","command":"clear_queue","success":true,"data":{"steering":[],"followUp":[]}}"#);
+    read.update(Instant::now());
+    assert!(read.images.is_empty(), "Pi has read it");
 }
 
 #[test]

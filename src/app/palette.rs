@@ -212,7 +212,10 @@ impl PierApp {
                         style::paint_icon(ui, item.icon, icon, 16.0, t.dim);
                         let font = egui::TextStyle::Body.resolve(ui.style());
                         let small = egui::TextStyle::Small.resolve(ui.style());
-                        let note = ui.painter().layout_no_wrap(item.note.clone(), small, t.dim);
+                        // At most half the row: a long path leaves the title readable.
+                        let mut note = egui::text::LayoutJob::simple_singleline(item.note.clone(), small, t.dim);
+                        note.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() * 0.5 - 26.0);
+                        let note = ui.painter().layout_job(note);
                         let room = rect.width() - 52.0 - note.size().x - 12.0;
                         let mut job = egui::text::LayoutJob::simple_singleline(item.title.clone(), font, t.fg);
                         job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(40.0));
@@ -253,14 +256,14 @@ impl PierApp {
             close = !matches!(target, Target::SearchMessages);
             match target {
                 Target::Tab(i) => {
-                    self.ws.active = i;
-                    self.new_page = None;
+                    self.show_tab(i);
                 }
                 Target::Saved(path) => {
                     self.open_here(Launch::Resume(&path), &ctx);
-                    self.new_page = None;
+                    self.show_tab(self.ws.active);
                 }
                 Target::Folder(folder) => {
+                    self.settings_open = false;
                     self.new_page = Some(super::new_page::NewPage { folder: Some(folder), ..Default::default() });
                 }
                 Target::Settings(key) => {

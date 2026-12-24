@@ -236,6 +236,15 @@ function plainArgument(arg: string): boolean {
 	return /^[A-Za-z0-9_.,+=@\/-]+$/.test(arg) && !arg.startsWith("/") && !arg.split("/").includes("..");
 }
 
+/** Whether an argument names a protected place, alone or glued to an option: `-o=.git/hooks/x`, `-t.git/hooks`,
+ *  `-rt.git/hooks`. Naming one to leave it out (`--exclude-dir=.git`) is fine. */
+function protectedArgument(cwd: string, arg: string): boolean {
+	if (/^--(exclude|ignore)[a-z-]*=/.test(arg)) return false;
+	const letters = /^-([A-Za-z]+)/.exec(arg)?.[1].length ?? 0;
+	const glued = Array.from({ length: letters }, (_, i) => arg.slice(i + 2));
+	return [arg, ...arg.split("="), ...glued].some((p) => p !== "" && isProtected(cwd, p, false));
+}
+
 /** The allowlist entry that lets `command` pass without asking, if any: it must start with the entry, word by word,
  *  and every following word must be a plain argument. */
 function allowedBy(command: string, cwd: string): string | null {
@@ -244,7 +253,7 @@ function allowedBy(command: string, cwd: string): string | null {
 	const entry = allowlist().find((e) => words(e).every((w, i) => have[i] === w));
 	// Arguments land nowhere protected either: an entry `cp` must not let `cp x .git/hooks/pre-commit` through.
 	const rest = entry === undefined ? [] : have.slice(words(entry).length);
-	return entry !== undefined && rest.every((a) => plainArgument(a) && !isProtected(cwd, a, false)) ? entry : null;
+	return entry !== undefined && rest.every((a) => plainArgument(a) && !protectedArgument(cwd, a)) ? entry : null;
 }
 
 /** A program's name as Windows finds it: `Python.EXE` is `python`. */
@@ -282,7 +291,7 @@ function allowAs(command: string, cwd: string): string | null {
 	// A path to a program (`./x`, `C:\x\y`) runs whatever is there.
 	if (!program || /[\\/:]/.test(program)) return null;
 	const name = programName(program);
-	if (RUNNERS.has(name) || !all.slice(1).every((a) => plainArgument(a) && !isProtected(cwd, a, false))) return null;
+	if (RUNNERS.has(name) || !all.slice(1).every((a) => plainArgument(a) && !protectedArgument(cwd, a))) return null;
 	if (LISTERS.has(name)) return program;
 	// Own keys only: `constructor` is not a program with subcommands.
 	return sub && Object.hasOwn(SUBCOMMANDS, name) && SUBCOMMANDS[name].includes(sub) ? `${program} ${sub}` : null;

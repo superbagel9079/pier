@@ -12,6 +12,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// A JSON file Pier keeps. `None` when there is none yet. A byte order mark at its start is fine (PowerShell 5.1,
+/// Notepad). One that cannot be read as such is copied aside first (`x.invalid.json`), as the next save writes over it;
+/// the error says where.
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).map(Some).map_err(|e| {
+        let kept = path.with_extension("invalid.json");
+        let note = match std::fs::copy(path, &kept) {
+            Ok(_) => format!("; it was kept as {}", kept.display()),
+            Err(_) => String::new(),
+        };
+        format!("{} is invalid, defaults used: {e}{note}", path.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

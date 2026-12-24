@@ -16,6 +16,13 @@ pub enum Status {
     Failed,
 }
 
+impl Status {
+    /// Not ended yet.
+    pub fn is_going(self) -> bool {
+        matches!(self, Status::Waiting | Status::Running)
+    }
+}
+
 /// One agent of a call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Agent {

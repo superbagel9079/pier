@@ -111,8 +111,23 @@ pub(super) fn rows<'a>() -> Vec<Row<'a>> {
     rows
 }
 
-/// A role's models, right to left as the row lays them out: `+`, then the last that carries on … the first.
+/// A role's models, right to left as the row lays them out: `+`, then the last that carries on … the first. Three or
+/// more do not fit beside the title: one under the other then, from the first.
 fn role(ui: &mut egui::Ui, role: &'static str) {
+    if current().chain(role).len() > 2 {
+        ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.spacing_mut().item_spacing.y = style::space::XS;
+            ui.add_space(style::space::L);
+            role_models(ui, role, true);
+            ui.add_space(style::space::L);
+        });
+    } else {
+        role_models(ui, role, false);
+    }
+}
+
+fn role_models(ui: &mut egui::Ui, role: &'static str, down: bool) {
     let chain = current().chain(role).to_vec();
     let unset = match role {
         "orchestrator" => "Not set",
@@ -121,18 +136,28 @@ fn role(ui: &mut egui::Ui, role: &'static str) {
     };
     let id = egui::Id::NULL.with(("role", role));
     let mut new: Option<Vec<String>> = None;
-    if !chain.is_empty() && chain.len() < CHAIN_MAX {
-        let add = catalog::add_picker(ui, "+", id.with("add"));
-        if let Some(key) = add {
-            new = Some(chain.iter().cloned().chain([key]).collect());
+    let more = |ui: &mut egui::Ui, new: &mut Option<Vec<String>>| {
+        if !chain.is_empty()
+            && chain.len() < CHAIN_MAX
+            && let Some(key) = catalog::add_picker(ui, "+", id.with("add"))
+        {
+            *new = Some(chain.iter().cloned().chain([key]).collect());
         }
+    };
+    let then = |ui: &mut egui::Ui| ui.label(RichText::new("then").small().color(style::theme(ui).dim));
+    if !down {
+        more(ui, &mut new);
     }
     if chain.is_empty()
         && let Some(Some(key)) = catalog::picker(ui, None, unset, id)
     {
         new = Some(vec![key]);
     }
-    for i in (0..chain.len()).rev() {
+    for k in 0..chain.len() {
+        let i = if down { k } else { chain.len() - 1 - k };
+        if down && i > 0 {
+            then(ui);
+        }
         let remove = if chain.len() > 1 { "Remove" } else { unset };
         if let Some(pick) = catalog::picker(ui, Some(&chain[i]), remove, id.with(i)) {
             let mut models = chain.clone();
@@ -144,9 +169,12 @@ fn role(ui: &mut egui::Ui, role: &'static str) {
             }
             new = Some(models);
         }
-        if i > 0 {
-            ui.label(RichText::new("then").small().color(style::theme(ui).dim));
+        if !down && i > 0 {
+            then(ui);
         }
+    }
+    if down {
+        more(ui, &mut new);
     }
     if let Some(models) = new {
         let set = !models.is_empty();

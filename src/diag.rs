@@ -258,6 +258,20 @@ pub fn redact(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        // `https://user:password@host`: who signs in, and with what.
+        if chars[i..].starts_with(&[':', '/', '/']) {
+            out.push_str("://");
+            i += 3;
+            let end = chars[i..]
+                .iter()
+                .position(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+                .map_or(chars.len(), |n| i + n);
+            if let Some(at) = chars[i..end].iter().rposition(|c| *c == '@') {
+                out.push_str("[hidden]");
+                i += at;
+            }
+            continue;
+        }
         // A run of token characters: a word, a key, a blob.
         if is_token(chars[i]) {
             let start = i;
@@ -442,6 +456,8 @@ mod tests {
         assert!(!r.contains("eyJ"), "{r}");
         let r = redact("using sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV and ghp_1234567890abcdefghij");
         assert!(!r.contains("ABCDEFGHIJ") && !r.contains("1234567890abc"), "{r}");
+        assert_eq!(redact("git clone https://bob:hunter2@host/x.git now"), "git clone https://[hidden]@host/x.git now");
+        assert_eq!(redact("see https://host/a@b?c"), "see https://host/a@b?c");
         let r = redact("OPENAI_API_KEY=supersecretvalue other=fine");
         assert!(!r.contains("supersecretvalue") && r.contains("other=fine"), "{r}");
         let blob = "A".repeat(5000);

@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 const MAX: usize = 10;
+/// Kept in the file, the folders not there for now among them.
+const STORED: usize = 40;
 
 pub fn path() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("recent.json")
@@ -25,12 +27,23 @@ pub fn is_no_folder(folder: &Path) -> bool {
 }
 
 /// A missing or unreadable file gives an empty list: it is a convenience, losing it costs one folder pick.
-/// Folders that no longer exist are left out.
+/// Folders that are not there are left out.
 pub fn load(file: &Path) -> Vec<PathBuf> {
+    present(stored(file))
+}
+
+fn present(mut list: Vec<PathBuf>) -> Vec<PathBuf> {
+    list.retain(|p| p.is_dir());
+    list.truncate(MAX);
+    list
+}
+
+/// The list as the file has it, the folders not there too: a drive unplugged comes back.
+fn stored(file: &Path) -> Vec<PathBuf> {
     let list: Vec<PathBuf> = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     // One entry per folder, however it was written (a `/` path from Git Bash beside the `\` one).
     let mut out: Vec<PathBuf> = Vec::new();
-    for p in list.into_iter().filter(|p| p.is_dir()) {
+    for p in list {
         if !out.iter().any(|o| same(o, &p)) {
             out.push(native(&p));
         }
@@ -50,26 +63,35 @@ pub fn native(folder: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(folder.to_string_lossy().replace('/', "\\")) } else { folder.to_path_buf() }
 }
 
-/// Puts `folder` first, without duplicates, keeps at most `MAX`, and saves. Returns the new list.
-pub fn remember(file: &Path, folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut list = load(file);
+/// Of `list`, what is shown now. The disk is not asked again: a network drive gone would hold the window each time.
+fn still(mut list: Vec<PathBuf>, shown: &[PathBuf]) -> Vec<PathBuf> {
+    list.retain(|p| shown.iter().any(|s| same(s, p)));
+    list.truncate(MAX);
+    list
+}
+
+/// Puts `folder` first, without duplicates, and saves. `shown`: the list as it was. Returns the new one, of at most
+/// `MAX`.
+pub fn remember(file: &Path, folder: &Path, shown: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
+    let mut list = stored(file);
     list.retain(|p| !same(p, folder));
     list.insert(0, folder.to_path_buf());
-    list.truncate(MAX);
+    list.truncate(STORED);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     // Atomic: another Pier window may read or write the list at the same moment.
     crate::files::write_atomic(file, &serde_json::to_vec_pretty(&list)?)?;
-    Ok(list)
+    let shown: Vec<PathBuf> = shown.iter().cloned().chain([folder.to_path_buf()]).collect();
+    Ok(still(list, &shown))
 }
 
 /// Takes `folder` out of the list, and saves. Returns the new list.
-pub fn forget(file: &Path, folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut list = load(file);
+pub fn forget(file: &Path, folder: &Path, shown: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
+    let mut list = stored(file);
     list.retain(|p| !same(p, folder));
     crate::files::write_atomic(file, &serde_json::to_vec_pretty(&list)?)?;
-    Ok(list)
+    Ok(still(list, shown))
 }
 
 #[cfg(test)]
@@ -86,9 +108,9 @@ mod tests {
         }
         assert!(load(&file).is_empty(), "no file yet");
         for d in &dirs {
-            remember(&file, d).unwrap();
+            remember(&file, d, &load(&file)).unwrap();
         }
-        let list = remember(&file, &dirs[5]).unwrap();
+        let list = remember(&file, &dirs[5], &load(&file)).unwrap();
         assert_eq!(list.len(), MAX);
         assert_eq!(list[0], dirs[5], "reopened folder moves to the top");
         assert_eq!(list.iter().filter(|p| **p == dirs[5]).count(), 1);
@@ -96,6 +118,9 @@ mod tests {
 
         std::fs::remove_dir(&dirs[11]).unwrap();
         assert!(!load(&file).contains(&dirs[11]), "deleted folders are left out");
+        remember(&file, &dirs[0], &load(&file)).unwrap();
+        std::fs::create_dir(&dirs[11]).unwrap();
+        assert!(load(&file).contains(&dirs[11]), "back once it is there again (a drive plugged in)");
         std::fs::write(&file, "not json").unwrap();
         assert!(load(&file).is_empty(), "a broken file is not fatal");
         std::fs::remove_dir_all(&root).unwrap();

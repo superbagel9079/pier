@@ -324,10 +324,14 @@ pub fn remove_server(scope: &Scope, name: &str) -> Result<(), String> {
     })
 }
 
-/// Adds `name` with `entry` (a server's configuration), replacing one of that name.
+/// Adds `name` with `entry` (a server's configuration). Another server of that name keeps its place, and the keys given
+/// to it.
 pub fn add_server(scope: &Scope, name: &str, entry: Value) -> Result<(), String> {
     if !valid_server_name(name) {
         return Err(format!("\"{name}\" is not a server name: letters, digits, _ and - only"));
+    }
+    if servers(scope)?.iter().any(|s| s.name == name) {
+        return Err(format!("A server named \"{name}\" is already there: remove it first"));
     }
     edit_servers(scope, |list| {
         list.insert(name.to_owned(), entry);
@@ -582,9 +586,12 @@ impl McpEntry {
         self.remote.is_some() || self.package.is_some()
     }
 
-    /// The name it gets in mcp.json: the last part of its registry name.
+    /// The name it gets in mcp.json: the last part of its registry name, or who made it when that says nothing
+    /// (`com.notion/mcp` is `notion`).
     pub fn server_name(&self) -> String {
-        let last = self.id.rsplit('/').next().unwrap_or(&self.id);
+        let (maker, last) = self.id.rsplit_once('/').unwrap_or(("", &self.id));
+        let maker = maker.rsplit('.').next().unwrap_or_default();
+        let last = if matches!(last, "mcp" | "server" | "mcp-server") && !maker.is_empty() { maker } else { last };
         let name: String = last.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
         if name.is_empty() { "server".into() } else { name }
     }
@@ -827,6 +834,7 @@ mod tests {
         std::fs::create_dir_all(folder.join(".pi")).unwrap();
         std::fs::write(folder.join(".pi/mcp.json"), r#"{"$schema":"x","mcpServers":{"docs":{"url":"https://e.com/mcp"}}}"#).unwrap();
         add_server(&scope, "fs", entry_from_text("npx -y server-fs .").unwrap()).unwrap();
+        assert!(add_server(&scope, "docs", json!({ "command": "x" })).is_err(), "the first one keeps its place");
         set_server_enabled(&scope, "docs", false).unwrap();
         let list = servers(&scope).unwrap();
         assert_eq!(list.iter().map(|s| (s.name.as_str(), s.enabled)).collect::<Vec<_>>(), vec![("docs", false), ("fs", true)]);
@@ -854,7 +862,7 @@ mod tests {
         assert_eq!(entry["args"], json!(["-y", "@upstash/context7-mcp@2.0.0"]));
         assert_eq!(entry["env"]["API_KEY"], "k");
         assert_eq!(list[1].config(&[]).unwrap()["url"], "https://mcp.notion.com/mcp");
-        assert_eq!(list[1].server_name(), "mcp");
+        assert_eq!(list[1].server_name(), "notion");
         assert!(!list[2].installable());
     }
 

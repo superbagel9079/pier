@@ -242,13 +242,20 @@ fn said((ok, text): (bool, String)) -> Result<(), String> {
 
 /// Installs the forge's tool with winget, in a window the user watches (winget may ask to accept its terms).
 pub fn install(forge: Forge) -> Result<(), String> {
-    console(&format!("Install {}", forge.cli()), &["winget", "install", "--id", forge.winget(), "-e", "--source", "winget"])
+    console(forge, &format!("Install {}", forge.cli()), &["winget", "install", "--id", forge.winget(), "-e", "--source", "winget"])
 }
 
 /// Runs `args` in a console window of its own, left open at the end so its last words can be read.
-fn console(title: &str, args: &[&str]) -> Result<(), String> {
+fn console(forge: Forge, title: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("cmd.exe");
     cmd.args(["/c", "start", title, "cmd.exe", "/k"]).args(args);
+    // Installed since Pier started, it is not on Pier's PATH: its folder first.
+    if let Some(dir) = find(forge).as_deref().and_then(std::path::Path::parent) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path))) {
+            cmd.env("PATH", path);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -461,8 +468,8 @@ fn window_sign_in(forge: Forge, host: &str, before: &[String]) -> Result<String,
     }
     let title = format!("Sign in to {}", forge.name());
     match forge {
-        Forge::GitLab => console(&title, &[forge.cli(), "auth", "login", "--hostname", host, "--git-protocol", "https"])?,
-        _ => console(&title, &[forge.cli(), "logins", "add", "--url", &format!("https://{host}")])?,
+        Forge::GitLab => console(forge, &title, &[forge.cli(), "auth", "login", "--hostname", host, "--git-protocol", "https"])?,
+        _ => console(forge, &title, &[forge.cli(), "logins", "add", "--url", &format!("https://{host}")])?,
     }
     set_phase(Phase::Window);
     let started = Instant::now();

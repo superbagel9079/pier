@@ -232,6 +232,16 @@ struct Work {
     busy: bool,
     /// What merging or discarding gave: "Merged into main", "Discarded", or git's reason.
     outcome: Option<Result<String, String>>,
+    /// Whether it is still on disk, and when that was looked at.
+    on_disk: Option<(Instant, bool)>,
+}
+
+/// Whether the worktree is still there, looked at every two seconds rather than at every frame.
+fn on_disk(w: &Worktree) -> bool {
+    with_work(&w.path, |s| match s.on_disk {
+        Some((at, there)) if at.elapsed() < Duration::from_secs(2) => there,
+        _ => s.on_disk.insert((Instant::now(), w.path.exists())).1,
+    })
 }
 
 static WORK: Mutex<Option<HashMap<PathBuf, Work>>> = Mutex::new(None);
@@ -245,7 +255,7 @@ fn with_work<R>(path: &std::path::Path, f: impl FnOnce(&mut Work) -> R) -> R {
 fn read_changes(ctx: &egui::Context, w: &Worktree) {
     let due = with_work(&w.path, |s| {
         let stale = s.read_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
-        let due = !s.reading && !s.busy && s.outcome.is_none() && stale;
+        let due = !s.reading && !s.busy && !matches!(s.outcome, Some(Ok(_))) && stale;
         s.reading |= due;
         due
     });
@@ -317,7 +327,7 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
         branch_line(ui, "· its own copy of the repository");
         return;
     }
-    if !w.path.exists() {
+    if !on_disk(w) {
         branch_line(ui, "· no longer on disk (merged or discarded)");
         return;
     }
@@ -356,7 +366,8 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
         }
     }
     let shown = egui::Id::NULL.with(("agent diff", &w.path));
-    let armed = egui::Id::NULL.with(("agent discard", &w.path));
+    // Of this place alone: the right column may show the same agent, and a click here is no click there.
+    let armed = ui.make_persistent_id(("agent discard", &w.path));
     let show_diff = ui.data(|d| d.get_temp::<bool>(shown)).unwrap_or(false);
     let discard_armed = ui.data(|d| d.get_temp::<bool>(armed)).unwrap_or(false);
     ui.add_space(2.0);
@@ -409,7 +420,7 @@ pub fn section(tab: &Tab, ui: &mut egui::Ui) {
     let all: Vec<&Agent> = calls.iter().flat_map(|c| c.agents.iter()).collect();
     let running = all.iter().filter(|a| a.status == Status::Running).count();
     // The conversation shows each agent's line already: here only while one works, or one's copy waits to be merged.
-    let waiting = all.iter().any(|a| a.worktree.as_ref().is_some_and(|w| w.path.exists()));
+    let waiting = all.iter().any(|a| a.worktree.as_ref().is_some_and(on_disk));
     if running == 0 && !waiting {
         return;
     }

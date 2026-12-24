@@ -123,6 +123,9 @@ pub struct Page {
     seen: Arc<Mutex<Seen>>,
     /// The address to open once the view exists.
     start: Option<String>,
+    /// The view could not be made: tried again when an address is entered, not at every frame.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    failed: bool,
     /// The holes cut in the page for what Pier shows over it (menus, tips), in its own pixels, as last set.
     #[cfg(windows)]
     holes: (Vec<[i32; 4]>, [i32; 2]),
@@ -161,11 +164,12 @@ impl Page {
     fn go(&mut self, typed: &str) {
         let url = target(typed);
         if let Err(why) = allowed(&url) {
-            pier::diag::info(pier::diag::Source::Browser, format!("blocked: {why}: {url}"));
+            pier::diag::info(pier::diag::Source::Browser, format!("blocked: {why}: {}", site(&url)));
             self.seen().blocked = Some(format!("{why}: {url}"));
             return;
         }
         self.address = url.clone();
+        self.failed = false;
         #[cfg(windows)]
         match &self.view {
             Some(view) => {
@@ -210,6 +214,7 @@ impl Browsers {
             rect: None,
             seen: Arc::default(),
             start: None,
+            failed: false,
             #[cfg(windows)]
             holes: (Vec::new(), [0, 0]),
             radius: 0.0,
@@ -262,7 +267,7 @@ impl Browsers {
         for page in &mut self.pages {
             let rect = page.rect.take().filter(|r| r.width() > 8.0 && r.height() > 8.0);
             if page.view.is_none() {
-                let Some(r) = rect else { continue };
+                let Some(r) = rect.filter(|_| !page.failed) else { continue };
                 let first = self.context.is_none();
                 let context = self.context.get_or_insert_with(|| wry::WebContext::new(Some(data_folder())));
                 if first {
@@ -272,12 +277,14 @@ impl Browsers {
                 match build(ctx, frame, context, page, r, ppp, port) {
                     Ok(view) => {
                         page.view = Some(view);
+                        page.start = None;
                         pier::diag::info(pier::diag::Source::Browser, format!("page opened, Pi reaches it on port {port}"));
                         DEBUG_PORT.store(port, Ordering::Relaxed);
                     }
                     Err(e) => {
                         pier::diag::error(pier::diag::Source::Browser, format!("WebView2 did not start: {e}"));
                         page.seen().blocked = Some(format!("The browser could not start: {e}"));
+                        page.failed = true;
                         continue;
                     }
                 }
@@ -383,7 +390,7 @@ fn build(
     let on_nav = move |url: String| match allowed(&url) {
         Ok(()) => true,
         Err(why) => {
-            pier::diag::info(pier::diag::Source::Browser, format!("blocked: {why}: {url}"));
+            pier::diag::info(pier::diag::Source::Browser, format!("blocked: {why}: {}", site(&url)));
             seen.lock().unwrap_or_else(|e| e.into_inner()).blocked = Some(format!("{why}: {url}"));
             repaint.request_repaint();
             false
@@ -394,7 +401,7 @@ fn build(
         let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
         s.loading = matches!(event, wry::PageLoadEvent::Started);
         if !s.loading {
-            pier::diag::info(pier::diag::Source::Browser, format!("loaded {url}"));
+            pier::diag::info(pier::diag::Source::Browser, format!("loaded {}", site(&url)));
         }
         s.url = url;
         repaint.request_repaint();
@@ -412,12 +419,12 @@ fn build(
     };
     let (seen, repaint) = (page.seen.clone(), ctx.clone());
     let on_download = move |url: String, _: &mut std::path::PathBuf| {
-        pier::diag::info(pier::diag::Source::Browser, format!("download refused: {url}"));
+        pier::diag::info(pier::diag::Source::Browser, format!("download refused: {}", site(&url)));
         seen.lock().unwrap_or_else(|e| e.into_inner()).blocked = Some(format!("Downloads are off in Pier's browser: {url}"));
         repaint.request_repaint();
         false
     };
-    let start = page.start.take().unwrap_or_else(|| "about:blank".into());
+    let start = page.start.clone().unwrap_or_else(|| "about:blank".into());
     wry::WebViewBuilder::new_with_web_context(context)
         .with_url(start)
         .with_bounds(wry::Rect {
@@ -470,6 +477,12 @@ pub fn target(typed: &str) -> String {
 }
 
 /// This computer: what the browser may reach of what is not on the internet (a project's dev server).
+/// What the log says of a page: its site alone. The address can hold a sign-in code or what was searched, and the
+/// browser promises to forget.
+fn site(url: &str) -> &str {
+    host(url).unwrap_or(url.split(':').next().unwrap_or_default())
+}
+
 fn local(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.")
@@ -673,6 +686,12 @@ mod tests {
         assert_eq!(target("https://a.b/c"), "https://a.b/c");
         assert_eq!(target("rust egui"), "https://duckduckgo.com/?q=rust+egui");
         assert_eq!(target(""), "about:blank");
+    }
+
+    #[test]
+    fn the_log_says_the_site_and_not_the_address() {
+        assert_eq!(site("https://app.example/callback?code=abc#t"), "app.example");
+        assert_eq!(site("about:blank"), "about");
     }
 
     #[test]

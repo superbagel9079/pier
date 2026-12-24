@@ -104,7 +104,7 @@ pub fn save(path: &Path, c: &Custom, was: Option<&str>) -> Result<(), String> {
     let providers = file.entry("providers").or_insert_with(|| json!({}));
     let Some(providers) = providers.as_object_mut() else { return Err(format!("{}: providers is not an object", path.display())) };
     let id = c.id.trim().to_owned();
-    if was.is_none() && providers.contains_key(&id) {
+    if was != Some(id.as_str()) && providers.contains_key(&id) {
         return Err(format!("A provider \"{id}\" is already in models.json."));
     }
     let mut entry = was.and_then(|w| providers.remove(w)).and_then(|v| v.as_object().cloned()).unwrap_or_default();

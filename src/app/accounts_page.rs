@@ -256,8 +256,8 @@ pub(super) fn sign_in_card(ui: &mut egui::Ui) -> bool {
     let Some(s) = forge::sign_in_state() else { return false };
     let t = style::theme(ui);
     if s.running() {
-        // The spinner turns at the screen's pace.
-        ui.ctx().request_repaint();
+        // Its next step is looked for four times a second (a spinner, when there is one, asks for its own frames).
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     } else {
         // The new account shows in the list: read once more when it ends.
         let id = egui::Id::NULL.with(("sign-in read", s.started));

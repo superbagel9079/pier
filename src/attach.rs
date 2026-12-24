@@ -120,6 +120,25 @@ impl Image {
     }
 }
 
+/// The longest side of a picture the graphics card takes (Pier's device asks for no more): beyond, drawing it would
+/// end Pier.
+const SIDE_MAX: u32 = 8192;
+
+/// A picture file's bytes, made smaller when it is too wide or tall to draw (a whole page's screenshot).
+pub fn drawable(bytes: Vec<u8>) -> Vec<u8> {
+    let read = || image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok();
+    let Some((w, h)) = read().and_then(|r| r.into_dimensions().ok()) else { return bytes }; // an SVG: drawn to size
+    if w <= SIDE_MAX && h <= SIDE_MAX {
+        return bytes;
+    }
+    let small = read().and_then(|r| r.decode().ok()).map(|i| i.resize(SIDE_MAX, SIDE_MAX, image::imageops::FilterType::Triangle));
+    let mut out = std::io::Cursor::new(Vec::new());
+    match small.map(|i| i.write_to(&mut out, image::ImageFormat::Png)) {
+        Some(Ok(())) => out.into_inner(),
+        _ => Vec::new(), // cannot be read: nothing to draw, rather than too much
+    }
+}
+
 /// The files and folders named at the start of a message (`@src/main.rs @"my docs/"`, as Pier puts them when it
 /// sends the + menu's files), and the rest of the message.
 pub fn leading_mentions(text: &str) -> (Vec<Attached>, &str) {
@@ -194,6 +213,20 @@ pub fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_too_tall_to_draw_is_made_smaller() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let size = |b: &[u8]| image::load_from_memory(b).map(|i| (i.width(), i.height())).unwrap();
+        assert_eq!(size(&drawable(png(100, 9000))), (91, SIDE_MAX));
+        let small = png(10, 10);
+        assert_eq!(drawable(small.clone()), small, "as it is");
+        assert_eq!(drawable(b"<svg/>".to_vec()), b"<svg/>");
+    }
 
     #[test]
     fn files_are_named_from_the_project_and_images_keep_a_thumbnail() {

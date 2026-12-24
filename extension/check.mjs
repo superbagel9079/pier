@@ -475,7 +475,11 @@ for (const command of [
   m = await modeCall("bash", { command });
   check(m.asked, `allowlist: ${JSON.stringify(command)} asks`);
 }
-for (const command of ["git grep foo", "git grep -o foo", "go build ./...", "npm test"]) {
+for (const command of ["go build -o=.git/hooks/pre-commit ./x", "go build -o .git/hooks/pre-commit ./x", "find -t.git/hooks x", "find -rt.git/hooks x", "find --to=.pi/extensions x"]) {
+  m = await modeCall("bash", { command });
+  check(m.asked, `allowlist: ${JSON.stringify(command)} asks (a protected place glued to an option)`);
+}
+for (const command of ["git grep foo", "git grep -o foo", "go build ./...", "go build -o=bin/app ./x", "find . --exclude-dir=.git", "npm test"]) {
   m = await modeCall("bash", { command });
   check(!m.asked, `allowlist: ${JSON.stringify(command)} still passes`);
 }

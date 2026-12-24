@@ -1113,9 +1113,34 @@ fn galley_from_rows(
         }
         max_row_height = point_scale.round_to_pixel(max_row_height);
 
+        // Pier: texts of several sizes at the bottom of one row share its baseline, the tallest one's (a name and its
+        // keys, "Allow Alt+Y"): each font leaves its own room under its letters, and their bottoms are not level.
+        let baseline = |glyph: &Glyph| {
+            glyph.font_ascent
+                + (max_row_height - glyph.line_height)
+                + 0.5 * (glyph.line_height - glyph.font_height)
+        };
+        let at_bottom = |glyph: &Glyph| {
+            job.sections[glyph.section_index as usize].format.valign == Align::BOTTOM
+        };
+        let shared = row
+            .glyphs
+            .iter()
+            .filter(|glyph| at_bottom(glyph))
+            .max_by(|a, b| {
+                (a.line_height, a.font_height)
+                    .partial_cmp(&(b.line_height, b.font_height))
+                    .unwrap_or(core::cmp::Ordering::Equal)
+            })
+            .map(baseline);
+
         // Now position each glyph vertically:
         for glyph in &mut row.glyphs {
             let format = &job.sections[glyph.section_index as usize].format;
+            let to_baseline = match shared {
+                Some(shared) if format.valign == Align::BOTTOM => shared - baseline(glyph),
+                _ => 0.0,
+            };
 
             glyph.pos.y = glyph.font_face_ascent
 
@@ -1130,7 +1155,8 @@ fn galley_from_rows(
 
                 // When mixing different `FontImpl` (e.g. latin and emojis),
                 // we always center the difference:
-                + 0.5 * (glyph.font_height - glyph.font_face_height);
+                + 0.5 * (glyph.font_height - glyph.font_face_height)
+                + to_baseline;
 
             glyph.pos.y = point_scale.round_to_pixel(glyph.pos.y);
         }
@@ -1275,7 +1301,12 @@ fn add_row_backgrounds(point_scale: PointScale, job: &LayoutJob, row: &Row, mesh
     for glyph in &row.glyphs {
         let format = &job.sections[glyph.section_index as usize].format;
         let color = format.background;
-        let rect = glyph.logical_rect();
+        // Pier: as tall as the letters, not as the line: with a line height of its own, `logical_rect` starts at the
+        // top of the letters and ends under the line, over the next one's background.
+        let rect = Rect::from_min_size(
+            glyph.pos - vec2(0.0, glyph.font_ascent),
+            vec2(glyph.advance_width, glyph.font_height),
+        );
 
         if color == Color32::TRANSPARENT {
             end_run(run_start.take(), last_rect.right());

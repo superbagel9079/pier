@@ -104,9 +104,10 @@ impl Entry {
     }
 
     /// A tool call made whole: its text, and the target read from it once.
+    /// Read before the text is cut: a written file's content comes before its path.
     fn set_call(&mut self, text: String) {
-        self.target = Some(tool_summary(&text).1);
-        self.text = text;
+        self.target = Some(cap(tool_summary(&text).1));
+        self.text = cap(text);
     }
 }
 
@@ -118,6 +119,9 @@ const TOOL_TEXT_MAX: usize = 2000;
 /// Stderr lines kept, and the length of one: an unreadable event is logged whole.
 const STDERR_LINES: usize = 200;
 const STDERR_LINE_MAX: usize = 2000;
+
+/// A message the user wrote: its text and images.
+pub(crate) type Written = (String, Vec<ImageContent>);
 
 fn cap(text: String) -> String {
     crate::text::cap_bytes(text, TOOL_TEXT_MAX)
@@ -139,9 +143,14 @@ pub struct Transcript {
     pub(crate) restored: Vec<String>,
     /// Images of a message handed back with its text in `restored` (Pi refused it, or exited before answering).
     pub(crate) restored_images: Vec<ImageContent>,
-    /// Prompts sent and not yet answered, oldest first (Pi answers them in order): what goes back to the editor if
-    /// Pi refuses one; `None` for Pier's own (`/pier-mode`), which the user did not write.
-    prompts_sent: VecDeque<Option<(String, Vec<ImageContent>)>>,
+    /// Prompts sent and not yet answered, oldest first, by the id they left with (Pi may refuse the second before it
+    /// accepts the first): what goes back to the editor if Pi refuses one; `None` for Pier's own (`/pier-mode`),
+    /// which the user did not write.
+    prompts_sent: VecDeque<(String, Option<Written>)>,
+    /// Images of the messages waiting in Pi's queue: Pi gives back the texts alone.
+    queued_images: Vec<Written>,
+    /// Images of the message a fork starts from, for the editor once Pi has forked.
+    pub(crate) fork_images: Vec<ImageContent>,
     /// The queue taken back from Pi to be edited; Pi reads none of it until it is sent back.
     pub(crate) queue_draft: Option<Vec<QueueItem>>,
     /// The next `clear_queue` answer is for editing, not for the editor.
@@ -465,13 +474,25 @@ impl Transcript {
         self.entries.len() - 1
     }
 
-    /// A prompt has left for Pi. `back`: the user's text and images, handed back if Pi refuses it; `None` for Pier's own.
-    pub(crate) fn prompt_sent(&mut self, back: Option<(String, Vec<ImageContent>)>) {
-        self.prompts_sent.push_back(back);
+    /// A prompt has left for Pi as `id`. `back`: the user's text and images, handed back if Pi refuses it; `None` for
+    /// Pier's own.
+    pub(crate) fn prompt_sent(&mut self, id: String, back: Option<Written>) {
+        self.prompts_sent.push_back((id, back));
+    }
+
+    /// The prompt Pi answered (the oldest when the answer has no id).
+    fn answered(&mut self, id: Option<&str>) -> Option<Written> {
+        let at = id.map_or(Some(0), |id| self.prompts_sent.iter().position(|(sent, _)| sent == id))?;
+        self.prompts_sent.remove(at)?.1
+    }
+
+    /// A message of the user's has left and Pi has not said yet what it does with it: its run may be about to start.
+    pub(crate) fn unanswered(&self) -> bool {
+        self.prompts_sent.iter().any(|(_, back)| back.is_some())
     }
 
     /// Puts a message the user wrote back in the editor (`restored`); false when there is none (Pier's own).
-    pub(crate) fn give_back(&mut self, sent: Option<(String, Vec<ImageContent>)>) -> bool {
+    pub(crate) fn give_back(&mut self, sent: Option<Written>) -> bool {
         let Some((text, images)) = sent else { return false };
         if !text.is_empty() {
             self.restored.push(text); // an image alone has no text: no empty line in the editor
@@ -496,18 +517,29 @@ impl Transcript {
             }
             Incoming::Exited => {
                 self.state = State::Crashed;
-                self.queued.clear();
                 self.drop_approvals(false);
+                // Its agents went with it: none works any more.
+                for call in self.entries.iter_mut().filter_map(|e| e.agents.as_mut()) {
+                    if call.agents.iter().any(|a| a.status.is_going()) {
+                        for a in std::sync::Arc::make_mut(call).agents.iter_mut().filter(|a| a.status.is_going()) {
+                            a.status = crate::session::agents::Status::Failed;
+                            a.error.get_or_insert_with(|| "Pi exited".into());
+                        }
+                    }
+                }
                 self.journal.push(Record::PiExited);
                 self.push(Kind::Error, "The Pi process exited.");
                 // Never answered: most likely never read. Back to the editor rather than lost.
                 // Every one is given back: no `any`, which would stop at the first.
-                let mut back = false;
-                for sent in std::mem::take(&mut self.prompts_sent) {
+                // What waited in Pi's queue died with it, unread.
+                let mut back = !self.queued.is_empty();
+                self.restored.extend(self.queued.drain(..).map(|q| q.text));
+                self.restored_images.extend(self.queued_images.drain(..).flat_map(|(_, images)| images));
+                for (_, sent) in std::mem::take(&mut self.prompts_sent) {
                     back |= self.give_back(sent);
                 }
                 if back {
-                    self.push(Kind::Notice, "Messages Pi had not answered are back in the editor.");
+                    self.push(Kind::Notice, "Messages Pi had not read are back in the editor.");
                 }
             }
         }
@@ -521,7 +553,10 @@ impl Transcript {
     pub fn apply_event_at(&mut self, ev: &Event, at: Instant) {
         if *ev == Event::AgentStart {
             self.run_failed = false;
-            self.run_started = Some(at);
+            // Pi starts again by itself after an error or a compaction: still the same run.
+            if !self.state.is_running() {
+                self.run_started = Some(at);
+            }
             self.journal.push(Record::RunStarted);
         }
         self.state = self.state.on_event(ev, self.run_failed);
@@ -538,6 +573,9 @@ impl Transcript {
             if let Some(start) = self.run_started {
                 self.run_times.push((self.entries.len(), at.saturating_duration_since(start)));
             }
+            if self.queued.is_empty() {
+                self.queued_images.clear(); // nothing waits any more
+            }
             // Something may have switched the session file meanwhile; the "already open" guard needs the current one.
             self.outbox.extend([Command::GetState, Command::GetSessionStats]);
         }
@@ -550,6 +588,16 @@ impl Transcript {
                 Role::User => {
                     let i = self.push(Kind::User, message.content.text());
                     self.entries[i].images = message.content.images();
+                    // Read: its images wait no more. By the text (Pi adds a line to it when it makes a picture smaller), or
+                    // by the picture when Pi rewrote the text (a template).
+                    let read = &self.entries[i];
+                    let same = |(text, images): &Written| {
+                        let words = read.text.strip_prefix(text.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n["));
+                        !read.images.is_empty() && (words || images.first().zip(read.images.first()).is_some_and(|(a, b)| a.data == **b))
+                    };
+                    if let Some(k) = self.queued_images.iter().position(same) {
+                        self.queued_images.remove(k);
+                    }
                 }
                 Role::Assistant => self.blocks.clear(),
                 Role::Other => {}
@@ -591,7 +639,7 @@ impl Transcript {
             Event::AutoRetryStart { attempt } => {
                 self.push(Kind::Notice, format!("Retry {attempt}…"));
             }
-            Event::Response { command, success: false, error, .. } => {
+            Event::Response { id, command, success: false, error, .. } => {
                 if command == "clear_queue" {
                     self.queue_edit_pending = false; // or Edit queue stays disabled, and the next Stop goes astray
                 }
@@ -599,17 +647,24 @@ impl Transcript {
                 self.push(Kind::Error, format!("{command}: {err}"));
                 // The editor was emptied when it left: a refused message comes back instead of being lost.
                 if command == "prompt"
-                    && let Some(sent) = self.prompts_sent.pop_front()
-                    && self.give_back(sent)
+                    && let Some(sent) = self.answered(id.as_deref())
+                    && self.give_back(Some(sent))
                 {
                     self.push(Kind::Notice, "Not sent: your message is back in the editor.");
                 }
             }
-            Event::Response { command, .. } if command == "prompt" => {
-                self.prompts_sent.pop_front(); // accepted
+            Event::Response { id, command, data, .. } if command == "prompt" => {
+                // Accepted. Put in the queue: its images are kept until Pi reads it, or it is taken back.
+                if let Some((text, images)) = self.answered(id.as_deref())
+                    && data["disposition"] == "queued"
+                    && !images.is_empty()
+                {
+                    self.queued_images.push((text, images));
+                }
             }
             Event::Response { command, data, .. } if command == "clear_queue" => {
                 let q: ClearedQueue = serde_json::from_value(data.clone()).unwrap_or_default();
+                let images = std::mem::take(&mut self.queued_images);
                 if std::mem::take(&mut self.queue_edit_pending) {
                     let taken = items(&q.steering, &q.follow_up);
                     if taken.is_empty() {
@@ -620,6 +675,7 @@ impl Transcript {
                 } else {
                     // Appended: a second Stop's empty answer must not erase what the first one gave back.
                     self.restored.extend(texts(&q.steering, &q.follow_up));
+                    self.restored_images.extend(images.into_iter().flat_map(|(_, images)| images));
                 }
             }
             Event::Response { command, data, .. } if command == "get_state" => {
@@ -700,7 +756,7 @@ impl Transcript {
                             AssistantPart::Thinking { thinking } => self.push(Kind::Thinking, thinking),
                             AssistantPart::ToolCall { id, name, arguments } => {
                                 let i = self.push(Kind::Tool, String::new());
-                                self.entries[i].set_call(cap(format!("{name} {arguments}")));
+                                self.entries[i].set_call(format!("{name} {arguments}"));
                                 self.entries[i].tool_id = id;
                                 i
                             }
@@ -782,6 +838,7 @@ impl Transcript {
     /// Pi switched to a fork: the transcript starts over from the fork's history, and the message it was forked
     /// from goes back to the editor, to be edited and sent again.
     fn forked_to(&mut self, data: &serde_json::Value) {
+        let images = std::mem::take(&mut self.fork_images);
         if data["cancelled"].as_bool() == Some(true) {
             self.push(Kind::Notice, "Fork cancelled by an extension.");
             return;
@@ -794,8 +851,11 @@ impl Transcript {
             .rposition(|e| matches!(e.kind, Kind::Checkpoint | Kind::User | Kind::Assistant | Kind::Tool | Kind::ToolResult));
         self.carried = last.filter(|&i| self.entries[i].kind == Kind::Checkpoint).map(|i| self.entries[i].clone());
         self.entries.clear();
+        self.run_times.clear();
         self.blocks.clear();
         self.queued.clear();
+        self.queued_images.clear();
+        self.restored_images.extend(images);
         self.fork_messages.clear();
         self.stats = None;
         self.forked = true;
@@ -805,8 +865,6 @@ impl Transcript {
         self.outbox.extend([Command::GetState, Command::GetMessages, Command::GetSessionStats]);
     }
 
-    /// A tool finished: marks its call entry and adds a result line tagged with the call id.
-    /// An edit's exact patch goes on the result line, where the transcript shows it.
     /// The agents of a `subagent` call, onto its step.
     fn set_agents(&mut self, id: Option<&str>, details: &serde_json::Value) {
         let Some(call) = crate::session::agents::Call::from_details(details) else { return };
@@ -815,6 +873,8 @@ impl Transcript {
         }
     }
 
+    /// A tool finished: marks its call entry and adds a result line tagged with the call id.
+    /// An edit's exact patch goes on the result line, where the transcript shows it.
     fn tool_result(&mut self, id: Option<&str>, tool_name: &str, is_error: bool, patch: Option<String>, images: Vec<std::sync::Arc<str>>) {
         if let Some(id) = id
             && let Some(call) = self.entries.iter_mut().rev().find(|e| e.tool_id.as_deref() == Some(id) && e.ok.is_none())
@@ -865,7 +925,7 @@ impl Transcript {
             }
             StreamEvent::ToolcallEnd { content_index, tool_call } => {
                 if let Some(&i) = self.blocks.get(content_index) {
-                    self.entries[i].set_call(cap(format!("{} {}", tool_call.name, tool_call.arguments)));
+                    self.entries[i].set_call(format!("{} {}", tool_call.name, tool_call.arguments));
                 }
             }
             StreamEvent::Other => {}

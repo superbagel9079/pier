@@ -232,7 +232,9 @@ impl Process {
         let stderr = child.stderr.take().expect("piped stderr");
         let (err_tx, err_wake) = (tx.clone(), wake.clone());
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            // By bytes: a line in Windows' own code page (a French cmd's error) is no UTF-8, and must not end the reading.
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).trim_end().to_owned();
                 let kind = if line.to_ascii_lowercase().contains("error") { crate::diag::Kind::Error } else { crate::diag::Kind::Info };
                 crate::diag::log(crate::diag::Source::Pi, kind, format!("stderr: {line}"));
                 if err_tx.send(Incoming::Stderr(line)).is_err() {
@@ -267,7 +269,8 @@ impl Process {
     }
 
     /// Queues a command for Pi. Fails only once the writer has stopped (Pi gone or its stdin broken).
-    pub fn send(&mut self, cmd: &Command) -> std::io::Result<()> {
+    /// The id it left with, which Pi's answer repeats.
+    pub fn send(&mut self, cmd: &Command) -> std::io::Result<String> {
         let mut cmd = serde_json::to_value(cmd)?;
         // Replies (extension_ui_response) must echo the request id; only commands get a fresh one.
         if cmd.get("id").is_none() {
@@ -281,7 +284,8 @@ impl Process {
         let mut line = serde_json::to_vec(&cmd)?;
         line.push(b'\n');
         let writer = self.writer.as_ref().ok_or(std::io::ErrorKind::BrokenPipe)?;
-        writer.send(line).map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+        writer.send(line).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(cmd["id"].as_str().unwrap_or_default().to_owned())
     }
 
     /// OS id of the launcher, the root of the tab's process tree.

@@ -126,9 +126,14 @@ pub fn path() -> PathBuf {
 }
 
 impl Projects {
-    /// A missing or broken file starts with no order: projects then come as they are first seen.
+    /// A missing or broken file (copied aside) starts with no order: projects then come as they are first seen.
     pub fn load(file: PathBuf) -> Self {
-        let mut stored: Stored = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut stored: Stored = crate::files::read_json(&file)
+            .unwrap_or_else(|e| {
+                crate::diag::error(crate::diag::Source::Pier, e);
+                None
+            })
+            .unwrap_or_default();
         // One place per folder, however it was written.
         let mut seen: Vec<PathBuf> = Vec::new();
         stored.order.retain(|f| {

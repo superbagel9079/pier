@@ -84,9 +84,17 @@ static ON_PICTURE: AtomicBool = AtomicBool::new(false);
 static PICTURE_ACCENT: AtomicU32 = AtomicU32::new(0);
 static PICTURE_ACCENT_DRAWN: AtomicU32 = AtomicU32::new(0);
 
-/// The backdrop picture's colour, found as it is read (`None`: grey, nothing to take).
-pub fn set_picture_accent(rgb: Option<[u8; 3]>) {
+/// The greys the picture goes from and to, darkest and lightest (0xFF00DDLL; 0: none read), as read and as drawn with.
+static PICTURE_RANGE: AtomicU32 = AtomicU32::new(0);
+static PICTURE_RANGE_DRAWN: AtomicU32 = AtomicU32::new(0);
+/// The Intensity setting: how much of the picture shows, so what text is read against.
+static INTENSITY: AtomicU8 = AtomicU8::new(0);
+
+/// The backdrop picture's colour, found as it is read (`None`: grey, nothing to take), and its darkest and lightest
+/// greys (`None`: no picture).
+pub fn set_picture(rgb: Option<[u8; 3]>, range: Option<[u8; 2]>) {
     PICTURE_ACCENT.store(rgb.map_or(0, packed), Ordering::Relaxed);
+    PICTURE_RANGE.store(range.map_or(0, |[d, l]| packed([0, d, l])), Ordering::Relaxed);
 }
 
 /// Whether the picture read last had a colour to take (`false` too before one is read).
@@ -261,12 +269,22 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
 
 /// What text is read against: WCAG AA asks 4.5:1 for normal text.
 const READABLE: f32 = 4.5;
+/// What the main text keeps over the backdrop picture: more, so the secondary text, at `READABLE`, still reads as
+/// fainter.
+const OVER_PICTURE: f32 = 6.5;
+/// How far white (black, in a light theme) stays from the picture's hardest part: room for both kinds of text.
+const PICTURE_ROOM: f32 = 9.0;
 
 /// `c`, moved toward `toward` just enough to read at `READABLE` on every one of `on`; its hue kept as far as it goes.
 fn readable_on(c: Color32, toward: Color32, on: &[Color32]) -> Color32 {
+    reaching(READABLE, c, toward, on)
+}
+
+/// `readable_on`, at another contrast.
+fn reaching(least: f32, c: Color32, toward: Color32, on: &[Color32]) -> Color32 {
     let mut out = c;
     for step in 1..=20 {
-        if on.iter().all(|b| contrast(out, *b) >= READABLE) {
+        if on.iter().all(|b| contrast(out, *b) >= least) {
             break;
         }
         out = lerp_color(c, toward, step as f32 / 20.0);
@@ -297,11 +315,16 @@ fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
 impl Theme {
     /// Text, secondary text and links readable on the background and on cards (WCAG AA, 4.5:1): an editor's palette
     /// whose greys are too faint gets them a little nearer the text colour, the text a little nearer black or white.
-    fn readable(mut self) -> Self {
-        let on = [self.bg, self.card];
+    fn readable(self) -> Self {
+        self.readable_over(&[])
+    }
+
+    /// `readable`, on `also` too.
+    fn readable_over(mut self, also: &[Color32]) -> Self {
+        let on = [&[self.bg, self.card], also].concat();
         let dark = luminance(self.bg) < 0.2;
         let extreme = if dark { Color32::WHITE } else { Color32::BLACK };
-        self.fg = readable_on(self.fg, extreme, &on);
+        self.fg = reaching(OVER_PICTURE, readable_on(self.fg, extreme, &on), extreme, also);
         self.dim = readable_on(self.dim, self.fg, &on);
         self.link = readable_on(self.link, self.fg, &on);
         // The states are read as text too ("Signed in", an error, "Waiting for you"): as readable as the links, and
@@ -361,7 +384,7 @@ impl Theme {
     /// The settings' theme, as it will be once a change has finished.
     pub fn settled(dark: bool) -> Self {
         // Asked a few hundred times a frame (every row, every tip) for the same answer: worked out once per change.
-        type Key = (u8, u32, bool, bool, u32);
+        type Key = (u8, u32, bool, bool, u32, u32, u8);
         thread_local! {
             static SETTLED: std::cell::RefCell<[Option<(Key, Theme)>; 2]> = const { std::cell::RefCell::new([None, None]) };
         }
@@ -371,6 +394,8 @@ impl Theme {
             FROM_PICTURE.load(Ordering::Relaxed),
             ON_PICTURE.load(Ordering::Relaxed),
             PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed),
+            PICTURE_RANGE_DRAWN.load(Ordering::Relaxed),
+            INTENSITY.load(Ordering::Relaxed),
         );
         SETTLED.with_borrow_mut(|kept| {
             let slot = &mut kept[usize::from(dark)];
@@ -408,7 +433,31 @@ impl Theme {
             (t.green, t.red) = (harmonize(t.green, m), harmonize(t.red, m));
             t.yellow = attention(m, t.yellow, dark);
         }
-        t.readable()
+        let t = t.readable();
+        match t.over_picture(INTENSITY.load(Ordering::Relaxed)) {
+            Some((_, under)) => t.readable_over(&[under]),
+            None => t,
+        }
+    }
+
+    /// Over the backdrop picture: how much of it shows at `intensity`, and what is then hardest to read against, its
+    /// lightest part (its darkest, in a light theme) through the veil. Held back when no text would stand
+    /// out well there: a white cloud under grey words left them unseen. `None`: no picture.
+    fn over_picture(&self, intensity: u8) -> Option<(f32, Color32)> {
+        let range = unpacked(PICTURE_RANGE_DRAWN.load(Ordering::Relaxed)).filter(|_| ON_PICTURE.load(Ordering::Relaxed))?;
+        Some(self.over([range.g(), range.b()], intensity))
+    }
+
+    /// `over_picture`, for a picture going from one grey to another.
+    fn over(&self, [darkest, lightest]: [u8; 2], intensity: u8) -> (f32, Color32) {
+        let dark = is_dark(self);
+        let hardest = Color32::from_gray(if dark { lightest } else { darkest });
+        let mut share = picture_share(dark, intensity);
+        let ink = if dark { Color32::WHITE } else { Color32::BLACK };
+        while share > 0.05 && contrast(ink, lerp_color(self.bg, hardest, share)) < PICTURE_ROOM {
+            share -= 0.01;
+        }
+        (share, lerp_color(self.bg, hardest, share))
     }
 
     /// A look's colors, without the accent chosen in the settings (the theme gallery shows each look's own).
@@ -1112,7 +1161,9 @@ pub fn paint_background(ui: &egui::Ui, at: egui::layers::ShapeIdx, s: &Settings,
         {
             // Windows' wallpaper: the part of it behind the window, as if Pier were a pane of frosted glass on the desktop.
             let behind = s.backdrop_image.is_none().then(|| super::picture::behind_window(texture.size())).flatten();
-            let tint = Color32::WHITE.gamma_multiply(share * picture_share(&t, s));
+            let shown =
+                t.over_picture(s.gradient_intensity).map_or_else(|| picture_share(is_dark(&t), s.gradient_intensity), |(shown, _)| shown);
+            let tint = Color32::WHITE.gamma_multiply(share * shown);
             shapes.push(match behind {
                 Some(uv) => {
                     // `lit` may be only part of the window (the conversation): its part of the window's share.
@@ -1180,9 +1231,9 @@ struct GradientKey {
 
 /// How much of the picture shows through the theme's veil: from the Intensity setting, less over a light background
 /// (a picture lit up to white turns grey).
-fn picture_share(t: &Theme, s: &Settings) -> f32 {
-    let amount = f32::from(s.gradient_intensity) / 100.0;
-    if is_dark(t) { (0.1 + 1.2 * amount).min(0.85) } else { (0.08 + 0.8 * amount).min(0.6) }
+fn picture_share(dark: bool, intensity: u8) -> f32 {
+    let amount = f32::from(intensity) / 100.0;
+    if dark { (0.1 + 1.2 * amount).min(0.85) } else { (0.08 + 0.8 * amount).min(0.6) }
 }
 
 /// `texture` over `rect`, covering it: cut to its proportions, centred.
@@ -1662,6 +1713,23 @@ pub fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
     }
 }
 
+/// At the end of each frame: the field with the keyboard and whether a menu is open. egui takes the focus off a field
+/// and closes a menu on Escape before Pier sees the key, so asking then says "nothing".
+pub fn remember_keys(ctx: &egui::Context) {
+    let kept = (ctx.memory(|m| m.focused()), egui::Popup::is_any_open(ctx));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("keys before"), kept));
+}
+
+/// The field that had the keyboard when this frame's keys were pressed, and whether a menu was open.
+pub fn keys_before(ctx: &egui::Context) -> (Option<egui::Id>, bool) {
+    ctx.data(|d| d.get_temp(egui::Id::NULL.with("keys before"))).unwrap_or_default()
+}
+
+/// Escape pressed for what is under it: no field nor menu had it.
+pub fn escape(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape)) && keys_before(ctx) == (None, false)
+}
+
 /// How lit a control is under the pointer, 0 to 1: a hover's tint fades in, and out a little slower.
 pub fn hover_fade(ui: &egui::Ui, response: &egui::Response, on: bool) -> f32 {
     super::motion::hover(ui.ctx(), response.id.with("pier_hover"), on)
@@ -1786,7 +1854,9 @@ pub fn paint_project_mark_as(
     let galley = painter.layout_no_wrap(letter, font, Color32::WHITE);
     let ink = galley.rows.first().map(|r| r.visuals.mesh_bounds).filter(|b| b.is_positive());
     let middle = ink.map_or(galley.rect.center(), |b| b.center());
-    painter.galley((rect.center() - middle.to_vec2()).round(), galley, Color32::WHITE);
+    // To a pixel of the screen, not a point: at 150 %, a point is a pixel and a half.
+    let px = painter.ctx().pixels_per_point();
+    painter.galley(((rect.center() - middle.to_vec2()).to_vec2() * px).round().to_pos2() / px, galley, Color32::WHITE);
 }
 
 /// A project's picture as a texture, read once (a small PNG `import_picture` made); `None` when it can't be read.
@@ -2076,6 +2146,8 @@ pub fn apply_settings(ctx: &egui::Context, s: &Settings) {
     FROM_PICTURE.store(s.accent_from_picture, Ordering::Relaxed);
     ON_PICTURE.store(s.backdrop == Backdrop::Picture, Ordering::Relaxed);
     PICTURE_ACCENT_DRAWN.store(PICTURE_ACCENT.load(Ordering::Relaxed), Ordering::Relaxed);
+    PICTURE_RANGE_DRAWN.store(PICTURE_RANGE.load(Ordering::Relaxed), Ordering::Relaxed);
+    INTENSITY.store(s.gradient_intensity, Ordering::Relaxed);
     let radius = s.corners.radius();
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true, radius));
     ctx.set_visuals_of(egui::Theme::Light, visuals(false, radius));
@@ -2111,10 +2183,11 @@ pub fn tick(ctx: &egui::Context, s: &Settings) -> bool {
     // changes, as the wallpaper does), the theme fades to it.
     if s.accent_from_picture || s.backdrop == Backdrop::Picture {
         let _ = super::picture::texture(ctx, s.backdrop_image.as_deref());
-        let found = PICTURE_ACCENT.load(Ordering::Relaxed);
-        if found != PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed) {
+        let found = (PICTURE_ACCENT.load(Ordering::Relaxed), PICTURE_RANGE.load(Ordering::Relaxed));
+        if found != (PICTURE_ACCENT_DRAWN.load(Ordering::Relaxed), PICTURE_RANGE_DRAWN.load(Ordering::Relaxed)) {
             let from = Theme::of(ctx.global_style().visuals.dark_mode);
-            PICTURE_ACCENT_DRAWN.store(found, Ordering::Relaxed);
+            PICTURE_ACCENT_DRAWN.store(found.0, Ordering::Relaxed);
+            PICTURE_RANGE_DRAWN.store(found.1, Ordering::Relaxed);
             if !super::motion::reduced() {
                 *FADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Fade { from, start: std::time::Instant::now() });
             } else {
@@ -2593,14 +2666,39 @@ mod tests {
 #[cfg(test)]
 mod contrast_tests {
     use super::*;
+    use pier::settings::Look::*;
+
+    const LOOKS_TESTED: [Look; 18] = [
+        Pier, Graphite, Paper, Midnight, Nord, Catppuccin, Gruvbox, TokyoNight, RosePine, Everforest, Solarized, Github, Dracula, OneDark,
+        Kanagawa, Ayu, Monokai, Flexoki,
+    ];
+
+    /// The user's wallpaper had white clouds, and Flexoki's greys were lost on them.
+    #[test]
+    fn text_reads_over_any_picture_in_every_look() {
+        for look in LOOKS_TESTED {
+            for dark in [true, false] {
+                let t = Theme::of_look(look, dark);
+                let (share, under) = t.over([0, 255], 100);
+                assert!(share > 0.1, "{look:?}: the picture still shows ({share})");
+                let t = t.readable_over(&[under]);
+                for (name, c) in
+                    [("text", t.fg), ("grey", t.dim), ("links", t.link), ("green", t.green), ("red", t.red), ("yellow", t.yellow)]
+                {
+                    let r = contrast(c, under);
+                    let least = if name == "text" { OVER_PICTURE } else { READABLE };
+                    assert!(r >= least - 0.05, "{look:?} ({}): {name} at {r:.2}:1", if dark { "dark" } else { "light" });
+                }
+                // A picture already dark (light, in a light theme) is not held back.
+                let calm = if dark { [0, 20] } else { [235, 255] };
+                assert_eq!(t.over(calm, 60).0, picture_share(dark, 60), "{look:?}");
+            }
+        }
+    }
 
     #[test]
     fn every_look_reads_at_aa() {
-        use pier::settings::Look::*;
-        for look in [
-            Pier, Graphite, Paper, Midnight, Nord, Catppuccin, Gruvbox, TokyoNight, RosePine, Everforest, Solarized, Github, Dracula,
-            OneDark, Kanagawa, Ayu, Monokai, Flexoki,
-        ] {
+        for look in LOOKS_TESTED {
             for dark in [true, false] {
                 let t = Theme::of_look(look, dark);
                 let states = [("green", t.green), ("red", t.red), ("yellow", t.yellow)];

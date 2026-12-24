@@ -218,7 +218,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             let run = &runs[runs.partition_point(|r| r.user < last).checked_sub(1)?];
             let mut end = run_end(entries, run);
             end.took = tab.t.run_time(run.user, run.end);
-            end.checkpoint = checkpoints.get(entries[run.user].text.trim()).map(|c| (*c).to_owned());
+            end.checkpoint = checkpoints.get(&run.user).map(|c| (*c).to_owned());
             Some(end)
         };
         for (h, p) in heights.rows.iter_mut().zip(&places) {
@@ -668,7 +668,7 @@ struct Actions<'a> {
     can_restore: bool,
     can_edit: bool,
     /// Message text to the checkpoint taken before it.
-    checkpoints: &'a std::collections::HashMap<&'a str, &'a str>,
+    checkpoints: &'a std::collections::HashMap<usize, &'a str>,
     /// The checkpoint whose Restore was clicked, waiting for the user to confirm.
     confirming: Option<String>,
     restore: Option<String>,
@@ -797,7 +797,7 @@ fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str, by: Option<&str>) {
         let (slot, _) = ui.allocate_exact_size(egui::vec2(22.0, 28.0), egui::Sense::hover());
         let rect = egui::Rect::from_min_size(slot.min - egui::vec2(6.0, 0.0), egui::vec2(28.0, 28.0));
         let sensed = ui.interact(rect, ui.make_persistent_id(("answer_copy", i)), egui::Sense::click());
-        let id = egui::Id::NULL.with(("answer_copied", i, text.len()));
+        let id = ui.make_persistent_id(("answer_copied", i, text.len()));
         let now = ui.input(|t| t.time);
         let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.5);
         let (icon, hint) = if copied { (icons::CHECK, "Copied") } else { (icons::COPY, "Copy the answer") };
@@ -909,7 +909,7 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
     match e.kind {
         Kind::User => {
             ui.add_space(14.0);
-            let checkpoint = act.checkpoints.get(e.text.trim()).map(|c| c.to_string());
+            let checkpoint = act.checkpoints.get(&i).map(|c| c.to_string());
             // Your words on the right, in a tinted bubble as wide as they are, at most most of the column.
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -951,7 +951,7 @@ fn entry(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
                 }
                 let row = egui::Rect::from_min_max(egui::pos2(rect.left() - 30.0 * actions.len() as f32 - 8.0, rect.top()), rect.max);
                 // Faded in and slid a few pixels toward the bubble, then out a little slower.
-                let shown = super::motion::hover(ui.ctx(), egui::Id::NULL.with(("message_actions", i)), ui.rect_contains_pointer(row));
+                let shown = super::motion::hover(ui.ctx(), egui::Id::NULL.with(("message_actions", act.tab_id, i)), ui.rect_contains_pointer(row));
                 if act.can_edit && shown > 0.0 {
                     let fork = "A new conversation goes on from just before this message, with its text back in the editor. This one stays in History.";
                     for (k, (icon, name, restore)) in actions.into_iter().enumerate() {
