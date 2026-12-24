@@ -139,6 +139,11 @@ pub struct Settings {
     /// Text drawn per sub-pixel (red, green, blue), as Windows' ClearType: sharper on a 100 % screen. From the next start.
     pub subpixel_text: bool,
     pub corners: Corners,
+    /// Hover help lets a little of what is behind it through, rather than cover it.
+    pub translucent_tips: bool,
+    /// The conversations column folded, the pointer on the rail brings the whole column over the page, rather than one
+    /// project's list beside its mark.
+    pub peek_column: bool,
     pub motion: Motion,
     /// A finished run's steps fold into one line.
     pub fold_runs: bool,
@@ -198,6 +203,8 @@ impl Default for Settings {
             text_size: 100,
             subpixel_text: true,
             corners: Corners::Square,
+            translucent_tips: false,
+            peek_column: false,
             motion: Motion::System,
             fold_runs: true,
             wrap_files: true,

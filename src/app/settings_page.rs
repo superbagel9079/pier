@@ -528,6 +528,8 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
         text_size,
         subpixel_text,
         corners,
+        translucent_tips,
+        peek_column,
         motion,
         fold_runs,
         wrap_files,
@@ -759,6 +761,22 @@ fn rows<'a>(s: &'a mut Settings, error: &'a mut Option<String>) -> Vec<Row<'a>> 
             "Buttons, menus, cards and fields.",
             Box::new(move |ui| {
                 style::segmented(ui, corners, &[(Corners::Square, "Square"), (Corners::Slight, "Slight"), (Corners::Round, "Round")]);
+            }),
+        ),
+        under(
+            "Window",
+            "Folded conversations",
+            "With the column folded, what the pointer on a project's mark shows: its conversations beside it, or the whole column over the page.",
+            Box::new(move |ui| {
+                style::segmented(ui, peek_column, &[(false, "List"), (true, "Column")]);
+            }),
+        ),
+        under(
+            "Window",
+            "Hover help",
+            "The boxes that say what a button does. Translucent lets a little of what is behind them through.",
+            Box::new(move |ui| {
+                style::segmented(ui, translucent_tips, &[(false, "Solid"), (true, "Translucent")]);
             }),
         ),
         under(

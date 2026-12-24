@@ -392,6 +392,11 @@ impl FilePage {
     }
 }
 
+/// `path`'s text; why not, when it cannot be shown as text.
+pub fn text_of(path: &Path) -> Result<String, String> {
+    FilePage::load(path).map(|(text, _)| text)
+}
+
 /// The pictures no open file shows any more (its tab closed, the file read again) are let go: each keeps its pixels in
 /// memory otherwise.
 pub fn drop_pictures(ctx: &egui::Context, files: &[FilePage]) {

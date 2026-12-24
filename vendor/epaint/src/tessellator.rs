@@ -2974,9 +2974,11 @@ fn tessellate_band_stroke_kind() {
     );
 }
 
-/// Pier: `rect` moved to start on a physical pixel and sized a whole number of them.
+/// Pier: `rect` moved to start on a physical pixel and sized a whole number of them. Halfway between two pixels, it goes
+/// up rather than down: an icon of 14 points is 21 pixels at 150 %, and sat a pixel under the middle of its text.
 fn snap_picture(rect: Rect, pixels_per_point: f32) -> Rect {
-    let min = (rect.min.to_vec2() * pixels_per_point).round() / pixels_per_point;
+    let at = rect.min.to_vec2() * pixels_per_point - Vec2::new(0.0, 0.05);
+    let min = at.round() / pixels_per_point;
     let size = (rect.size() * pixels_per_point).round().max(Vec2::splat(1.0)) / pixels_per_point;
     Rect::from_min_size(min.to_pos2(), size)
 }

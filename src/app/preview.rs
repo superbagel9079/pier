@@ -65,7 +65,11 @@ fn sample_tab(live: bool) -> Tab {
 
 /// A conversation where Pi called three agents in parallel: one done, one running, one failed.
 fn agents_tab() -> Tab {
-    let mut tab = Tab::offline("C:/work/blog");
+    agents_tab_in("C:/work/blog")
+}
+
+fn agents_tab_in(folder: &str) -> Tab {
+    let mut tab = Tab::offline(folder);
     let call = r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"id":"s1","name":"subagent","arguments":{"tasks":[]}}}}"#;
     let results = r#"[
         {"agent":"scout","task":"Find every place that reads the config file.","status":"completed","exitCode":0,"model":"anthropic/claude-haiku-4-5","usage":{"cost":0.012,"contextTokens":8200,"turns":3},
@@ -526,11 +530,12 @@ fn preview() {
     // Pier's menus open: options that say what they do (Material), the permission mode with its help and action.
     // In Square and in Round corners: the menu, its rows and the segmented controls follow the setting.
     for (name, corners) in [("menu-material", pier::settings::Corners::Square), ("menu-material-round", pier::settings::Corners::Round)] {
-        let mut material = harness(egui::vec2(1200.0, 1900.0), true, page("appearance"), move |app| {
+        let mut material = harness(egui::vec2(1200.0, 2600.0), true, page("appearance"), move |app| {
             app.settings_open = true;
             app.settings.corners = corners;
         });
-        material.get_by_label("Solid").click();
+        // Material's, a menu's button; Hover help has a "Solid" of its own, above it.
+        material.get_all_by_label("Solid").last().expect("Material's").click();
         material.run_steps(3);
         save(&mut material, name);
     }
@@ -1235,10 +1240,118 @@ fn preview_icons_beside_text() {
     save(&mut talk, "icons150-conversation");
     let mut agents = harness_at(1.5, size, true, |_| {}, |app| app.ws.tabs = vec![agents_tab()]);
     save(&mut agents, "icons150-agents");
+    let mut changes = harness_at(1.5, size, true, super::info::choose_changes, |app| app.ws.tabs = vec![agents_tab()]);
+    save(&mut changes, "icons150-changes");
+    // The Changes page: a file an agent wrote, shown as it is on disk, and Pi's own edit.
+    let folder = std::env::temp_dir().join(format!("pier-preview-changes-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(
+        folder.join("src/config.rs"),
+        "pub fn read() -> String {\n    std::fs::read_to_string(\"blog.toml\").unwrap_or_default()\n}\n",
+    )
+    .unwrap();
+    let mut review = harness_at(
+        1.5,
+        size,
+        true,
+        |_| {},
+        |app| {
+            app.settings.look = pier::settings::Look::Flexoki;
+            app.ws.tabs = vec![agents_tab_in(&folder.to_string_lossy())];
+            app.review = Some(app.ws.tabs[0].id);
+        },
+    );
+    save(&mut review, "icons150-changes-page");
+    drop(review);
+    let _ = std::fs::remove_dir_all(&folder);
+    // The column folded, the pointer on a project: its list, then the whole column.
+    for (name, column) in [("rail-peek-list", false), ("rail-peek-column", true)] {
+        let mut rail = harness_at(
+            1.5,
+            size,
+            true,
+            |_| {},
+            |app| {
+                tabs(true)(app);
+                app.sidebar_open = true;
+                app.settings.look = pier::settings::Look::Flexoki;
+                app.settings.peek_column = column;
+            },
+        );
+        let mark = rail.get_by_label("blog, 2 conversations open").rect().center();
+        rail.hover_at(mark);
+        rail.run_steps(40);
+        save(&mut rail, name);
+    }
+    // Hover help, solid then translucent, beside the rail and over text.
+    for (name, translucent) in [("tip-solid", false), ("tip-translucent", true)] {
+        let mut tip = harness_at(
+            1.5,
+            size,
+            true,
+            |_| {},
+            |app| {
+                tabs(true)(app);
+                app.settings.look = pier::settings::Look::Flexoki;
+                app.settings.translucent_tips = translucent;
+            },
+        );
+        tip.hover_at(egui::pos2(30.0, 100.0));
+        tip.run_steps(40);
+        save(&mut tip, name);
+    }
     let mut settings = harness_at(1.5, size, true, page("models"), |app| app.settings_open = true);
     save(&mut settings, "icons150-settings");
     let mut palette = harness_at(1.5, size, true, super::palette::open, tabs(false));
     save(&mut palette, "icons150-palette");
+}
+
+/// The column folded: the pointer on a project's mark brings its conversations; one chosen there shows, and they go.
+#[test]
+fn a_folded_projects_conversations_are_a_hover_away() {
+    let folded = |column: bool| {
+        harness(
+            egui::vec2(1000.0, 600.0),
+            true,
+            |_| {},
+            move |app| {
+                tabs(false)(app);
+                app.sidebar_open = true;
+                app.settings.peek_column = column;
+            },
+        )
+    };
+    let mut window = folded(false);
+    let shown = |window: &Harness<'_>| window.query_by_label("New conversation in api").is_some();
+    let mark = window.get_by_label("api, 1 conversation open").rect().center();
+    window.hover_at(mark);
+    window.run_steps(2);
+    assert!(!shown(&window), "not at once: the pointer may only pass by");
+    window.run_steps(30);
+    assert!(shown(&window));
+    // Down its list, off the mark: it stays; away from both: it goes.
+    window.hover_at(mark + egui::vec2(120.0, 40.0));
+    window.run_steps(40);
+    assert!(shown(&window));
+    let row = window.get_all_by_role_and_label(egui::accesskit::Role::ListItem, "New session").next().expect("its conversation");
+    row.click();
+    window.run_steps(3);
+    assert!(!shown(&window), "a conversation chosen: the list goes");
+    window.hover_at(mark + egui::vec2(700.0, 300.0));
+    window.run_steps(2);
+    window.hover_at(mark);
+    window.run_steps(30);
+    assert!(shown(&window));
+    window.hover_at(mark + egui::vec2(700.0, 300.0));
+    window.run_steps(40);
+    assert!(!shown(&window));
+
+    let mut whole = folded(true);
+    whole.hover_at(mark);
+    whole.run_steps(40);
+    assert!(whole.query_by_label("Keep the conversations open").is_some(), "the whole column");
+    let rows = |window: &Harness<'_>| window.query_all_by_role_and_label(egui::accesskit::Role::ListItem, "New session").count();
+    assert_eq!(rows(&whole), 1, "the project under the pointer is unfolded");
 }
 
 /// A long error with its code and Retry, in a narrow window at 150 %: the code and Retry stay inside the card.

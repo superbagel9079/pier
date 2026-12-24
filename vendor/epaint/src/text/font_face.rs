@@ -613,13 +613,11 @@ impl FontFace {
         let descent = (font_data.metrics.descent * pt_scale_factor).round_ui();
         let line_gap = (font_data.metrics.leading * pt_scale_factor).round_ui();
         let row_height = ascent - descent + line_gap;
-        // Pier: the letters in the middle of their line, as an icon beside them is: between a capital's middle and a small
-        // letter's, nearer the capital's, which most labels start with. Fonts leave more room above than below, each its own (Segoe UI's letters sat 0.114 em low).
-        // The line is as tall as it was; the baseline alone moves.
-        let ascent = match (font_data.metrics.cap_height, font_data.metrics.x_height) {
-            (Some(cap), Some(x)) if cap > 0.0 && x > 0.0 => {
-                (row_height / 2.0 + (3.0 * cap + x) / 8.0 * pt_scale_factor).round_ui()
-            }
+        // Pier: the tall letters in the middle of their line, as an icon beside them is: nearly every word has one, and
+        // the eye sets it against the icon. Fonts leave more room above than below, each its own (Segoe UI's letters sat
+        // 0.064 em low). The line is as tall as it was; the baseline alone moves.
+        let ascent = match font_data.metrics.cap_height {
+            Some(cap) if cap > 0.0 => (row_height / 2.0 + cap / 2.0 * pt_scale_factor).round_ui(),
             _ => ascent,
         };
 

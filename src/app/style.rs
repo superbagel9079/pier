@@ -1831,6 +1831,9 @@ pub fn paint_project_mark_as(
     icon: Option<&str>,
     picture: Option<&std::path::Path>,
 ) {
+    // On whole pixels, up when halfway, as the icons are (vendor/epaint): level with the name beside it.
+    let px = painter.ctx().pixels_per_point();
+    let rect = rect.translate(egui::vec2(0.0, (rect.top() * px - 0.05).round() / px - rect.top()));
     // The user's picture, filling the mark: over the colour and the icon.
     if let Some(texture) = picture.and_then(|p| project_picture(painter.ctx(), p)) {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -2148,6 +2151,7 @@ pub fn apply_settings(ctx: &egui::Context, s: &Settings) {
     PICTURE_ACCENT_DRAWN.store(PICTURE_ACCENT.load(Ordering::Relaxed), Ordering::Relaxed);
     PICTURE_RANGE_DRAWN.store(PICTURE_RANGE.load(Ordering::Relaxed), Ordering::Relaxed);
     INTENSITY.store(s.gradient_intensity, Ordering::Relaxed);
+    TRANSLUCENT_TIPS.store(s.translucent_tips, Ordering::Relaxed);
     let radius = s.corners.radius();
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true, radius));
     ctx.set_visuals_of(egui::Theme::Light, visuals(false, radius));
@@ -2257,9 +2261,10 @@ impl Tip for egui::Response {
     }
 }
 
-/// Where the help goes relative to the widget, and how far: room for the point.
-const TIP_GAP: f32 = 9.0;
-const TIP_POINT: f32 = 6.0;
+/// The setting's "Translucent" hover help.
+static TRANSLUCENT_TIPS: AtomicBool = AtomicBool::new(false);
+/// How far the help is from its widget.
+const TIP_GAP: f32 = 6.0;
 const TIP_WIDTH: f32 = 280.0;
 /// A first line longer than this is not a title: the help is read as plain text.
 const TIP_TITLE_MAX: usize = 48;
@@ -2312,6 +2317,22 @@ struct TipSeen {
 
 fn tip_key() -> egui::Id {
     egui::Id::NULL.with("pier_tip_seen")
+}
+
+/// A box over the page (hover help, a project's conversations): a card of the theme's, as the menus are, with a fine
+/// edge, solid or translucent as the setting says.
+pub fn floating(ctx: &egui::Context) -> egui::Frame {
+    let dark = ctx.global_style().visuals.dark_mode;
+    let t = Theme::of(dark);
+    let translucent = TRANSLUCENT_TIPS.load(Ordering::Relaxed);
+    let shadow = Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 30 }) };
+    egui::Frame::new()
+        .fill(if translucent { t.card.gamma_multiply(0.88) } else { t.card })
+        .stroke(Stroke::new(1.0, if dark { mix(t.card, t.fg, 0.16) } else { t.line }))
+        // The Corners setting's radius, as every box.
+        .corner_radius(ctx.global_style().visuals.widgets.noninteractive.corner_radius)
+        // Seen through the box, its shadow would only darken it.
+        .shadow(if translucent { Shadow::NONE } else { shadow })
 }
 
 fn show_tip(response: &egui::Response, text: &str) {
@@ -2379,18 +2400,8 @@ fn show_tip(response: &egui::Response, text: &str) {
     };
     let dark = ctx.global_style().visuals.dark_mode;
     let t = Theme::of(dark);
-    // The theme's card lit with its accent, as what is chosen is: every theme shows in it, the neutral ones too.
-    let fill = mix(if dark { mix(t.card, t.fg, 0.05) } else { t.card }, t.accent, if dark { 0.14 } else { 0.08 });
-    // A neutral edge: the colour is in the fill only.
-    let edge = Stroke::new(1.0, if dark { mix(fill, t.fg, 0.07) } else { t.line });
-    // The Corners setting's radius, as every box.
     let corner = ctx.global_style().visuals.widgets.noninteractive.corner_radius;
-    let frame = egui::Frame::new()
-        .fill(fill)
-        .stroke(edge)
-        .corner_radius(corner)
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .shadow(Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 36 }) });
+    let frame = floating(ctx).inner_margin(egui::Margin::symmetric(10, 6));
     tip.popup = tip.popup.anchor(anchor).align(aligns[0]).align_alternatives(aligns).frame(frame);
     let (main, detail, keys) = tip_parts(text);
     let shown = tip.show(|ui| {
@@ -2408,7 +2419,7 @@ fn show_tip(response: &egui::Response, text: &str) {
                 for k in &keys {
                     let g = ui.painter().layout_no_wrap(k.clone(), egui::FontId::proportional(text::MICRO), t.dim);
                     let (r, _) = ui.allocate_exact_size(egui::vec2((g.size().x + 10.0).max(18.0), 18.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, corner.nw.min(4), mix(fill, t.accent, 0.22));
+                    ui.painter().rect_filled(r, corner.nw.min(4), t.wash(0.10));
                     ui.painter().galley(r.center() - g.size() / 2.0, g, t.dim);
                 }
             }
@@ -2424,32 +2435,6 @@ fn show_tip(response: &egui::Response, text: &str) {
         if arrived < 1.0 {
             ctx.request_repaint();
         }
-    }
-    // The point, from whichever side the help ended up on, towards the widget.
-    if let Some(shown) = shown {
-        let b = shown.response.rect;
-        let room = 6.0 + TIP_POINT;
-        let (tip_at, base) = if b.left() >= anchor.right() - 0.5 {
-            let y = anchor.center().y.clamp(b.top() + room, b.bottom() - room);
-            (egui::pos2(b.left() - TIP_POINT, y), [egui::pos2(b.left(), y - TIP_POINT), egui::pos2(b.left(), y + TIP_POINT)])
-        } else if b.right() <= anchor.left() + 0.5 {
-            let y = anchor.center().y.clamp(b.top() + room, b.bottom() - room);
-            (egui::pos2(b.right() + TIP_POINT, y), [egui::pos2(b.right(), y - TIP_POINT), egui::pos2(b.right(), y + TIP_POINT)])
-        } else if b.top() >= anchor.bottom() - 0.5 {
-            let x = anchor.center().x.clamp(b.left() + room, b.right() - room);
-            (egui::pos2(x, b.top() - TIP_POINT), [egui::pos2(x - TIP_POINT, b.top()), egui::pos2(x + TIP_POINT, b.top())])
-        } else {
-            let x = anchor.center().x.clamp(b.left() + room, b.right() - room);
-            (egui::pos2(x, b.bottom() + TIP_POINT), [egui::pos2(x - TIP_POINT, b.bottom()), egui::pos2(x + TIP_POINT, b.bottom())])
-        };
-        // The point shows as its box does: never alone, before the box is placed and faded in.
-        let mut painter = ctx.layer_painter(shown.response.layer_id);
-        painter.multiply_opacity(shown.inner);
-        // Half a pixel into the box, so its border does not show across the point's base.
-        let inset = (base[0].lerp(base[1], 0.5) - tip_at).normalized();
-        painter.add(egui::Shape::convex_polygon(vec![base[0] + inset, tip_at, base[1] + inset], fill, Stroke::NONE));
-        painter.line_segment([base[0], tip_at], edge);
-        painter.line_segment([tip_at, base[1]], edge);
     }
 }
 

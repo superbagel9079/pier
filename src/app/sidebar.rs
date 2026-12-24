@@ -22,6 +22,8 @@ pub struct History {
     palette_for: Option<(PathBuf, usize)>,
     /// The projects' order and folding, as the user left them (loaded on first use).
     pub(super) projects: Option<Projects>,
+    /// The project whose mark brought the column over the page: unfolded there, however the user keeps it.
+    peeked: Option<PathBuf>,
     /// The active conversation's folder last frame: a conversation started elsewhere unfolds its project.
     active_folder: Option<PathBuf>,
     /// The list was drawn once: the conversations Pier starts with do not unfold their projects.
@@ -87,6 +89,33 @@ impl Room {
             ui.add_space(space);
             self.opened += space;
         }
+    }
+}
+
+/// What the pointer on the folded rail has brought: see `PierApp::peek`.
+#[derive(Clone, Default)]
+struct Peek {
+    /// The project whose list shows (empty: the whole column), and its mark in the rail.
+    open: Option<(PathBuf, egui::Rect)>,
+    /// The project the pointer is on, and since when.
+    wants: Option<(PathBuf, f64)>,
+    /// When the pointer was last on it.
+    left: f64,
+    /// Nothing comes until the pointer has left the mark: it was just clicked.
+    blocked: bool,
+}
+
+impl Peek {
+    fn id() -> egui::Id {
+        egui::Id::NULL.with("rail peek")
+    }
+
+    fn kept(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(Self::id())).unwrap_or_default()
+    }
+
+    fn keep(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::id(), self));
     }
 }
 
@@ -228,12 +257,18 @@ impl PierApp {
             }
             if list.clicked() {
                 self.sidebar_open = !self.sidebar_open;
+                // Just folded, with the pointer still there: the column does not come straight back.
+                Peek { blocked: true, ..Default::default() }.keep(ui.ctx());
             }
             if style::icon_button(ui, icons::SEARCH, "Search (Ctrl+K)", false).clicked() {
                 super::palette::open(ui.ctx());
             }
             let waiting = self.ws.waiting_approvals();
-            let hint = if waiting == 0 { "Waiting for you: nothing".to_owned() } else { format!("Waiting for you: {waiting}") };
+            let hint = match waiting {
+                0 => "Waiting for you\nNothing for now".to_owned(),
+                1 => "Waiting for you\n1 conversation".to_owned(),
+                n => format!("Waiting for you\n{n} conversations"),
+            };
             let inbox = style::icon_button(ui, icons::INBOX, &hint, false);
             style::badge(ui, inbox.rect, waiting);
             if inbox.clicked()
@@ -244,7 +279,15 @@ impl PierApp {
             }
             let bottom = ui.max_rect().bottom() - 28.0 - 16.0;
             if !sidebar_shown {
-                self.rail_projects(ui, bottom);
+                let mut under = self.rail_projects(ui, bottom);
+                if self.settings.peek_column {
+                    // One column, whatever the pointer is on; the project it is on unfolded.
+                    if let Some((folder, _)) = &under {
+                        self.history.peeked = Some(folder.clone());
+                    }
+                    under = under.map(|(_, rect)| rect).or(list.hovered().then_some(list.rect)).map(|rect| (PathBuf::new(), rect));
+                }
+                self.peek(ui, under);
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 if style::icon_button(ui, icons::SETTINGS, "Settings (Ctrl+,)", false).clicked() {
@@ -274,7 +317,8 @@ impl PierApp {
     /// The list folded: the projects, as the list has them, as marks under the rail's buttons (as many as fit above
     /// `bottom`). A click goes to the project's conversation (the one shown last), or starts one in a project with
     /// none open; the active one has a bar.
-    fn rail_projects(&mut self, ui: &mut egui::Ui, bottom: f32) {
+    /// Returns the mark under the pointer and its project.
+    fn rail_projects(&mut self, ui: &mut egui::Ui, bottom: f32) -> Option<(PathBuf, egui::Rect)> {
         let mut present: Vec<PathBuf> = Vec::new();
         for folder in self.ws.tabs.iter().map(|t| &t.folder).chain(&self.ws.recent) {
             if !present.iter().any(|p| pier::recent::same(p, folder)) {
@@ -283,7 +327,7 @@ impl PierApp {
         }
         present.retain(|folder| self.listed(ui.ctx(), folder));
         if present.is_empty() {
-            return;
+            return None;
         }
         let projects = self.history.projects.get_or_insert_with(|| Projects::load_folded(pier::projects::path()));
         let folders = projects.arrange(&present);
@@ -300,6 +344,7 @@ impl PierApp {
             ui.data_mut(|d| d.insert_temp(id, tab_id));
         }
         let (mut go, mut start) = (None, None);
+        let mut under = None;
         // Taken by the pointer, a mark moves among the others, as a project does in the list.
         let mut room = Room::new(self.history.dragging.as_ref(), true, 28.0 + ui.spacing().item_spacing.y);
         let mut middles = Vec::new();
@@ -323,11 +368,17 @@ impl PierApp {
             let tabs: Vec<usize> = (0..self.ws.tabs.len()).filter(|&i| pier::recent::same(&self.ws.tabs[i].folder, folder)).collect();
             let name = if pier::recent::is_no_folder(folder) { "No folder".to_owned() } else { super::folder_name(folder) };
             let count = tabs.len();
-            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).tip(match count {
-                0 => format!("{name} · start a conversation"),
-                1 => format!("{name} · 1 conversation open"),
-                n => format!("{name} · {n} conversations open"),
-            });
+            // Its conversations show beside it (`peek`): no help over them, its words are for screen readers.
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let label = match count {
+                0 => format!("{name}, start a conversation"),
+                1 => format!("{name}, 1 conversation open"),
+                n => format!("{name}, {n} conversations open"),
+            };
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+            if r.hovered() {
+                under = Some((folder.clone(), rect));
+            }
             let on = match &self.new_page {
                 Some(page) => page.folder.as_ref().is_some_and(|f| pier::recent::same(f, folder)),
                 None => active.as_ref().is_some_and(|a| pier::recent::same(a, folder)),
@@ -368,17 +419,145 @@ impl PierApp {
         } else if let Some(folder) = start {
             self.new_page = Some(super::new_page::NewPage { folder: Some(folder), ..Default::default() });
         }
+        under
+    }
+
+    /// The column folded: the conversations of the project `under` the pointer beside its mark, or the whole column over
+    /// the page (setting). They come after a moment, so a pointer passing by opens nothing, and go a moment after it
+    /// has left them.
+    fn peek(&mut self, ui: &mut egui::Ui, under: Option<(PathBuf, egui::Rect)>) {
+        const COMES: f64 = 0.25;
+        const GOES: f64 = 0.3;
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        let soon = |secs: f64| ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs.max(0.0) + 0.01));
+        let mut p = Peek::kept(&ctx);
+        if self.history.dragging.as_ref().is_some_and(|d| d.rail) {
+            p = Peek { blocked: true, ..Default::default() };
+        }
+        match &under {
+            None => (p.blocked, p.wants) = (false, None),
+            Some(_) if p.blocked => {}
+            // Open already: from one mark to the next at once.
+            Some(at) if p.open.is_some() => p.open = Some(at.clone()),
+            Some(at) => {
+                let since = p.wants.as_ref().filter(|(f, _)| *f == at.0).map_or(now, |(_, since)| *since);
+                p.wants = Some((at.0.clone(), since));
+                if now - since >= COMES {
+                    (p.open, p.left) = (Some(at.clone()), now);
+                } else {
+                    soon(COMES - (now - since));
+                }
+            }
+        }
+        if let Some((folder, mark)) = p.open.clone() {
+            let state = |app: &Self| (app.ws.tabs.get(app.ws.active).map(|t| t.id), app.new_page.is_some(), app.sidebar_open);
+            let before = state(self);
+            let (rect, chosen) =
+                if self.settings.peek_column { (self.peek_column(ui), false) } else { self.peek_list(&ctx, &folder, mark) };
+            let way = egui::Rect::from_x_y_ranges(mark.left()..=rect.left(), mark.y_range());
+            let near = ctx.pointer_hover_pos().is_some_and(|q| rect.expand(10.0).contains(q) || way.contains(q));
+            // A menu of a row's, the question before a deletion, a project being moved: the list stays under them.
+            let busy = egui::Popup::is_any_open(&ctx) || self.history.deleting.is_some() || self.history.dragging.is_some();
+            if chosen || state(self) != before {
+                p = Peek { blocked: under.is_some(), ..Default::default() };
+            } else if under.is_some() || near || busy {
+                p.left = now;
+            } else if now - p.left >= GOES || ctx.input(|i| i.pointer.any_pressed()) {
+                p.open = None;
+            } else {
+                soon(GOES - (now - p.left));
+            }
+        }
+        if p.open.is_none() && under.is_none() {
+            self.history.peeked = None;
+        }
+        if p.open.is_none() || !self.settings.peek_column {
+            super::motion::place(&ctx, Peek::id().with("slide"), 0.0);
+            self.delete_confirm(ui); // the column asks it itself
+        }
+        p.keep(&ctx);
+    }
+
+    /// `folder`'s conversations beside its `mark` in the rail: its name and +, then what the column has under it.
+    /// Returns where it is, and whether a conversation was chosen in it.
+    fn peek_list(&mut self, ctx: &egui::Context, folder: &PathBuf, mark: egui::Rect) -> (egui::Rect, bool) {
+        let (mut select, mut close, mut rename, mut start) = (None, None, None, false);
+        let window = ctx.content_rect();
+        let area = egui::Area::new(Peek::id().with("list"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(mark.right() + 14.0, mark.top() - 6.0))
+            .constrain_to(window.shrink(8.0));
+        let shown = area.show(ctx, |ui| {
+            style::floating(ctx).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.set_width(268.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let t = style::theme(ui);
+                ui.allocate_ui_with_layout(egui::vec2(268.0, HEAD), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let name = folder_name(folder);
+                    start = style::icon_button(ui, icons::PLUS, &format!("New conversation in {name}"), false).clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_space(EDGE);
+                        ui.add(egui::Label::new(RichText::new(name).small().color(t.dim)).truncate());
+                    });
+                });
+                let most = (window.height() - 80.0).min(420.0);
+                super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(most), [false, true], |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.folder_contents(ui, folder, (&mut select, &mut close, &mut rename));
+                });
+            });
+        });
+        let chosen = select.is_some() || start;
+        if let Some((i, name)) = rename {
+            self.ws.tabs[i].rename(&name);
+        }
+        if let Some(i) = select {
+            self.show_tab(i);
+        }
+        if start {
+            self.new_page = Some(super::new_page::NewPage { folder: Some(folder.clone()), ..Default::default() });
+        }
+        if let Some(i) = close {
+            self.close_tab(ctx, i);
+        }
+        (shown.response.rect, chosen)
+    }
+
+    /// The whole column, slid over the page beside the rail. Returns where it is.
+    fn peek_column(&mut self, ui: &egui::Ui) -> egui::Rect {
+        const WIDTH: f32 = 244.0;
+        let ctx = ui.ctx().clone();
+        let window = ctx.content_rect();
+        let k = super::motion::glide(&ctx, Peek::id().with("slide"), 1.0, 0.14);
+        let left = ui.max_rect().right() + 8.0;
+        let top = ui.max_rect().top() - 6.0 - window.top();
+        let area = egui::Area::new(Peek::id().with("column"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(left - 24.0 * (1.0 - k), window.top()))
+            .constrain(false);
+        let shown = area.show(&ctx, |ui| {
+            ui.multiply_opacity(k);
+            style::floating(&ctx).corner_radius(0).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                ui.set_width(WIDTH - 16.0);
+                ui.set_height(window.height());
+                ui.add_space(top); // its title where the column's is
+                self.conversations(ui, true);
+            });
+        });
+        shown.response.rect
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
         let frame = style::clear(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 });
         egui::Panel::left("conversations").resizable(true).default_size(236.0).size_range(200.0..=420.0).frame(frame).show(ui, |ui| {
-            self.conversations(ui);
+            self.conversations(ui, false);
         });
     }
 
     /// The column's contents: its head, the search, the list; "Keeping the PC awake" at the bottom while it is.
-    pub(super) fn conversations(&mut self, ui: &mut egui::Ui) {
+    /// `over`: shown over the page for a moment, with a pin to keep it.
+    pub(super) fn conversations(&mut self, ui: &mut egui::Ui, over: bool) {
         ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
         ui.allocate_ui_with_layout(egui::vec2(width, 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -386,6 +565,10 @@ impl PierApp {
             ui.label(style::strong("Conversations"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                if over && style::icon_button(ui, icons::PIN, "Keep the conversations open", false).clicked() {
+                    self.sidebar_open = !self.sidebar_open;
+                    self.history.peeked = None;
+                }
                 self.options_menu(ui);
                 if style::icon_button(ui, icons::PLUS, "Open a folder…", false).clicked()
                     && let Some(folder) = pick_folder()
@@ -565,7 +748,8 @@ impl PierApp {
             room.before(ui, Some(folder));
             let projects = self.history.projects.as_mut().expect("loaded above");
             // Folded until the user unfolds it (Pier starts with every project folded).
-            let open = projects.open_state(folder).unwrap_or(false);
+            let peeked = self.history.peeked.as_ref().is_some_and(|p| pier::recent::same(p, folder));
+            let open = peeked || projects.open_state(folder).unwrap_or(false);
             let top = ui.cursor().top();
             let (head, new_in) = folder_row(ui, folder, Some(open));
             // Right-click: its page in the settings (name, icon, colour, what Pi is told there, Remove).
@@ -601,6 +785,9 @@ impl PierApp {
                 start_in = Some(folder.clone());
             } else if head.clicked() {
                 projects.set_open(folder, !open);
+                if peeked {
+                    self.history.peeked = None;
+                }
             }
             // Taken by its row to a new place among the projects: room opens where it was.
             if head.drag_started()
