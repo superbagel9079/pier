@@ -180,9 +180,12 @@ fn client_on_window(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-        WM_NCCALCSIZE,
+        WM_NCCALCSIZE, WM_PAINT,
     };
     unsafe extern "system" fn calc_size(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+        if message == WM_PAINT {
+            hand_on_timers();
+        }
         if message != WM_NCCALCSIZE || wparam == 0 {
             // SAFETY: the message as Windows sent it, passed on.
             return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
@@ -270,6 +273,27 @@ pub fn opened_see_through() -> bool {
     OPENED_SEE_THROUGH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Hands on the timers that are due, before a frame is drawn. Windows gives a thread its timers after its paints, so while
+/// Pier drew one frame after another they waited. The glide of a touchpad, once the fingers left it, came with them:
+/// nothing for 0.3 s, then thousands of points in one frame.
+#[cfg(windows)]
+fn hand_on_timers() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_TIMER};
+    /// The timers of Windows' own controls and gestures (not in its headers).
+    const WM_SYSTIMER: u32 = 0x0118;
+    // SAFETY: MSG is plain data; PeekMessageW fills it before it is dispatched, on the thread that owns the window.
+    unsafe {
+        let mut due: MSG = std::mem::zeroed();
+        // A few at most: a slow one, due again by its end, must not hold the frame.
+        for _ in 0..8 {
+            if PeekMessageW(&mut due, std::ptr::null_mut(), WM_TIMER, WM_SYSTIMER, PM_REMOVE) == 0 {
+                break;
+            }
+            DispatchMessageW(&due);
+        }
+    }
+}
+
 /// A see-through window is presented through DirectComposition, whose swap chain does not wait for the screen: left
 /// alone, Pier drew 600 frames a second for a screen showing 60 to 240. Before each frame, waits until one refresh of
 /// the window's screen has passed since the last (a little less, so the screen's own pace still leads).
@@ -341,6 +365,30 @@ mod tests {
     use eframe::egui::{self, ViewportCommand, ViewportId};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+
+    /// The timers due go on before a frame, and nothing else is taken out of its turn.
+    #[cfg(windows)]
+    #[test]
+    fn a_frame_hands_on_the_timers_that_wait() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW, SetTimer, WM_APP};
+        static RANG: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn ring(_: windows_sys::Win32::Foundation::HWND, _: u32, _: usize, _: u32) {
+            RANG.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: a timer and a message of this test's own thread, and a MSG PeekMessageW fills.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE); // gives the thread its queue
+            let timer = SetTimer(std::ptr::null_mut(), 0, 10, Some(ring));
+            assert!(PostThreadMessageW(windows_sys::Win32::System::Threading::GetCurrentThreadId(), WM_APP, 0, 0) != 0);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            super::hand_on_timers();
+            KillTimer(std::ptr::null_mut(), timer);
+            assert!(RANG.load(Ordering::Relaxed) > 0, "the timer went on");
+            assert!(PeekMessageW(&mut msg, std::ptr::null_mut(), WM_APP, WM_APP, PM_REMOVE) != 0, "the rest waits for its turn");
+        }
+    }
 
     /// The buttons send Windows' commands: what winit does with them is the window's own.
     #[test]

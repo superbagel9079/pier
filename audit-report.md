@@ -578,3 +578,11 @@ Sept lots de fonctions, cinq lots de nettoyage, puis une relecture par dix relec
 - Un test cherche des mots dessinés l'un sur l'autre dans les pages de réglages, un fichier, une conversation, Changes, la palette et deux panneaux, de 427 à 1200 points de large. Pas couverts : la vue Git et la connexion à un compte.
 - Le nom du langage d'un bloc de code n'est plus collé au bord droit.
 - 208 tests (cœur) et 177 (fenêtre) réussis.
+
+### 11.12 Défilement au pavé tactile
+
+- Mesuré à 240 Hz : les images étaient régulières (4,2 ms), mais l'élan du geste arrivait en retard et d'un seul coup, jusqu'à 5 000 points en une image, environ 0,3 s après que les doigts avaient quitté le pavé.
+- Cause : Windows livre les minuteurs après les demandes de dessin. Reproduit à part : aucun minuteur livré en une seconde d'images continues, 62 avec la correction.
+- Pier livre maintenant les minuteurs dus avant chaque image. `frames.csv` note aussi ce que Windows envoie.
+- Confirmé sur le vrai pavé : l'élan arrive toutes les 20 ms environ. Plus grand saut en une image : 482 points, contre 1 062 avant.
+- 208 tests (cœur) et 178 (fenêtre) réussis.

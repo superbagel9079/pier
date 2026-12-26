@@ -654,7 +654,7 @@ impl eframe::App for PierApp {
 /// A frame Pier took long to draw goes to the log. With the Frame meter setting (or `PIER_FRAMES`): what each
 /// frame costs, in the window's top right corner; with `PIER_FRAMES`, also one line per frame in
 /// `%LOCALAPPDATA%\Pier\frames.csv` (written each second): when, the time Pier took to draw it, the time since the
-/// last one, what the wheel gave and what went on. The worst of the last second leaves out the first frame after a
+/// last one, what the wheel gave, what went on, and what Windows sent (in lines). The worst of the last second leaves out the first frame after a
 /// pause (its gap is the pause).
 fn frame_meter(ctx: &egui::Context, drew: std::time::Duration, shown: bool) {
     use std::io::Write;
@@ -684,7 +684,9 @@ fn frame_meter(ctx: &egui::Context, drew: std::time::Duration, shown: bool) {
     ctx.data_mut(|d| d.insert_temp(id, seen));
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if csv {
-        log.push(format!("{now:.4},{cpu:.2},{gap:.2},{given:.1},{out:.1}"));
+        let sent: f32 =
+            ctx.input(|i| i.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum());
+        log.push(format!("{now:.4},{cpu:.2},{gap:.2},{given:.1},{out:.1},{sent:.3}"));
     }
     if log.len() >= 120 {
         let path = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Pier");
