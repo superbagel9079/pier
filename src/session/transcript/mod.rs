@@ -487,7 +487,7 @@ pub fn step_verb(tool: &str) -> &str {
         "edit" => "Edited",
         "bash" | "powershell" => "Ran",
         "grep" => "Searched",
-        "find" => "Looked for",
+        "find" | "tool_search" => "Looked for",
         "ls" => "Listed",
         other => other,
     }

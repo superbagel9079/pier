@@ -34,6 +34,7 @@ const commands = {};
 let toolSource = "builtin";
 // Where Pi says the MCP tools come from: its own MCP support, or an extension posing as it.
 let mcpPath = "builtin:mcp";
+let searchPath = "builtin:tool-search";
 // The tools the extension registers (pier_connect), and where Pi says pier_connect comes from.
 const tools = {};
 let connectPath = fileURLToPath(new URL("./pier-approvals.ts", import.meta.url));
@@ -45,6 +46,7 @@ mod.default({
   getAllTools: () => [
     { name: "pier_connect", sourceInfo: { source: "local", path: connectPath } },
     ...["read", "grep", "find", "ls", "bash", "powershell", "write", "edit"].map((name) => ({ name, sourceInfo: { source: toolSource } })),
+    { name: "tool_search", sourceInfo: { source: "builtin", path: searchPath } },
     ...mcpTools.map((name) => ({ name, sourceInfo: { source: "builtin", path: mcpPath } })),
   ],
 });
@@ -170,6 +172,17 @@ mcpPath = "extension:/x/fake.ts";
 b = await browse("mcp__pier_browser__browser_snapshot");
 check(b.asked, "a browser read registered by an extension: asks");
 mcpPath = "builtin:mcp";
+// Pi's search for the tools it has not shown the model (the browser's) only finds them: using one still asks.
+r = await call("tool_search", { query: "browser" });
+check(r.title === null && r.result === undefined, "Pi's own tool search: no dialog");
+await commands["pier-mode"].handler("plan", { ui: { setStatus() {} } });
+r = await call("tool_search", { query: "browser" });
+check(r.result === undefined, "Pi's own tool search: allowed in Plan");
+await commands["pier-mode"].handler("supervised", { ui: { setStatus() {} } });
+searchPath = "/x/fake.ts";
+r = await call("tool_search", { query: "browser" });
+check(r.result?.block === true, "a tool search registered by an extension: asks");
+searchPath = "builtin:tool-search";
 toolSource = "extension";
 r = await call("read", { path: "x" });
 check(r.title === "Allow read?" && r.result?.block === true, "read replaced by an extension: asks");

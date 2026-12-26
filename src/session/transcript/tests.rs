@@ -805,6 +805,7 @@ fn runs_group_steps_and_say_what_they_did() {
     assert_eq!(r[0].summary.text(), "Thought once, read 2 files, ran 1 command, 1 failed");
     assert_eq!((r[1].first_step, r[1].summary.text()), (None, String::new()), "no step: no summary line");
     assert_eq!(step_verb("bash"), "Ran");
+    assert_eq!(step_verb("tool_search"), "Looked for");
     assert_eq!(step_verb("mcp__x"), "mcp__x");
 }
 

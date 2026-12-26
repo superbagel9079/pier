@@ -594,3 +594,12 @@ Sept lots de fonctions, cinq lots de nettoyage, puis une relecture par dix relec
 - Relecture, corrigé : la liste restait petite quand la conversation avait grandi, le mauvais message restait allumé après Alt+Haut ou un envoi, et la liste ne partait pas quand la souris était sur la barre. Tests ajoutés, qui échouaient avant.
 - Coût : 0,60 ms par image sur 2 000 messages, dans les valeurs d'avant.
 - 208 tests (cœur) et 180 (fenêtre) réussis.
+
+### 11.14 Moins de tokens par demande
+
+- Mesuré sur 10 conversations (78 appels) : la description des outils du navigateur faisait environ 43 % des tokens lus, même sans s'en servir.
+- Pi les charge maintenant au besoin, avec sa recherche d'outils. Celui qui ouvre une page reste visible : une recherche ordinaire ne le trouvait pas.
+- Vérifié avec le vrai Pi 1.12.0 et un faux modèle local : la première demande passe de 27 300 à 10 200 caractères. Ouvrir une page demande toujours l'autorisation.
+- La recherche d'outils de Pi passe sans demander, aussi en mode Plan : elle ne fait que trouver. Celle d'une extension demande.
+- Confirmé dans Pier avec Haiku 4.5 : la première demande passe de 9 100 à 3 499 tokens (0,0123 $ à 0,0043 $). Une seule recherche a suffi pour lire, cliquer et capturer.
+- Pas vérifié : à quel point un modèle pense au navigateur quand on ne le demande pas.

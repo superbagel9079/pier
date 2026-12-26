@@ -665,7 +665,7 @@ fn verb_now(tool: &str) -> &str {
         "edit" => "Editing",
         "bash" | "powershell" => "Running",
         "grep" => "Searching",
-        "find" => "Looking for",
+        "find" | "tool_search" => "Looking for",
         "ls" => "Listing",
         other => other,
     }
@@ -1458,7 +1458,7 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
                 "bash" | "powershell" => icons::TERMINAL,
                 "read" => icons::FILE_TEXT,
                 "write" | "edit" => icons::PENCIL,
-                "grep" | "find" => icons::SEARCH,
+                "grep" | "find" | "tool_search" => icons::SEARCH,
                 "ls" => icons::FOLDER,
                 _ => icons::ZAP,
             };

@@ -454,6 +454,13 @@ function isBrowserRead(pi: any, name: string, input: any): boolean {
 	return tool?.sourceInfo?.source === "builtin" && tool?.sourceInfo?.path === "builtin:mcp";
 }
 
+/** Pi's own search for tools the model has not been shown (Pier's browser's): it only finds them, using one still asks. */
+function isToolSearch(pi: any, name: string): boolean {
+	if (name !== "tool_search") return false;
+	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
+	return tool?.sourceInfo?.source === "builtin" && tool?.sourceInfo?.path === "builtin:tool-search";
+}
+
 /** Pi's own built-in, not an extension tool registered under the same name. */
 function isBuiltin(pi: any, name: string): boolean {
 	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
@@ -651,6 +658,7 @@ export default function (pi: any) {
 			// A read of a network path asks: just touching `\\host\x` can send the user's credentials to that host.
 			const networkRead = typeof input.path === "string" && isNetworkPath(normalize(input.path));
 			if (READ_ONLY.has(event.toolName) && isBuiltin(pi, event.toolName) && !networkRead) return undefined;
+			if (isToolSearch(pi, event.toolName)) return undefined;
 			// Asking to sign in asks the user by itself (even in plan mode: it changes nothing in the folder).
 			if (isOwnConnect(pi, event.toolName)) return undefined;
 			const what = detail(event.toolName, input, true);
