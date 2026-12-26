@@ -34,6 +34,9 @@ struct Heights {
     /// How far down it was scrolled when last drawn.
     offset: f32,
     going: Option<Goal>,
+    /// The message chosen in the list of the user's, until the conversation is scrolled: near the end, it cannot come up
+    /// to the top.
+    chosen: Option<usize>,
     /// The answers drawn last, by entry.
     docs: std::collections::HashMap<usize, super::markdown::Doc>,
 }
@@ -422,6 +425,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
         let mark = style::paint_mark(ui);
         let view = ui.available_height();
         if let Some(to) = ui.data_mut(|d| d.remove_temp::<Go>(go_id(tab.id))) {
+            heights.chosen = None;
             let mut under = TOP;
             let tops = heights.rows.iter().enumerate().map(|(i, h)| {
                 under += seen(i, *h);
@@ -537,24 +541,45 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                 });
             });
         });
-        heights.offset = area.state.clamped_offset().y;
+        let offset = area.state.clamped_offset().y;
+        if heights.going.is_none() && (offset - heights.offset).abs() > 0.5 {
+            heights.chosen = None;
+        }
+        heights.offset = offset;
         heights.scrolled_up = area.content_size.y - area.inner_rect.height() - heights.offset > 1.0;
         heights.going = heights.going.filter(|goal| gone_to.is_none_or(|o| (offset_of(*goal, &heights.rows) - o).abs() > 0.5));
         if heights.going.is_some() {
             ui.ctx().request_repaint();
         }
         style::fade_scrolled(ui, mark, &area, 24.0);
-        // A mark beside the bar for each of the user's messages: where to look in a long conversation.
-        let mut y = TOP;
-        let mut asked = Vec::new();
-        for (i, e) in entries.iter().enumerate() {
-            if e.kind == Kind::User {
-                asked.push(y);
-            }
-            y += seen(i, heights.rows[i]);
+        let bar = style::scroll_rail(ui, &area, [false, true]);
+        // The user's messages beside the bar, to find one in a long conversation. The current one: the last to have reached
+        // the top of the view, or nearly.
+        let asked: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].kind == Kind::User).collect();
+        let reached = if heights.scrolled_up {
+            let mut y = TOP;
+            entries
+                .iter()
+                .zip(&heights.rows)
+                .enumerate()
+                .take_while(|(i, (_, h))| {
+                    let top = y;
+                    y += seen(*i, **h);
+                    top - TOP <= offset + 40.0
+                })
+                .filter(|(_, (e, _))| e.kind == Kind::User)
+                .count()
+        } else {
+            asked.len()
+        };
+        let chosen = heights.chosen.and_then(|entry| asked.binary_search(&entry).ok());
+        let title = |n: usize| asked_title(&entries[asked[n]]);
+        let id = heights_id.with("asked");
+        if let Some(n) = super::asked::show(ui, id, area.inner_rect, bar, asked.len(), chosen.unwrap_or(reached.saturating_sub(1)), title) {
+            heights.going = Some(Goal { entry: asked[n], below: TOP });
+            heights.chosen = Some(asked[n]);
+            ui.ctx().request_repaint();
         }
-        let marks = if asked.len() > 1 { &asked[..] } else { &[] };
-        style::scroll_rail_marked(ui, &area, [false, true], marks);
         if let Some((user, open)) = toggled {
             // Clicked again halfway, it turns back from where it is.
             if folding != Some(user) {
@@ -582,7 +607,8 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                 }
                 // Under a long answer they open out of sight: the first one comes under the eyes.
                 let entry = end.diffs[0];
-                d.get_temp_mut_or_default::<Heights>(heights_id).going = Some(Goal { entry, below: TOP });
+                let heights = d.get_temp_mut_or_default::<Heights>(heights_id);
+                (heights.going, heights.chosen) = (Some(Goal { entry, below: TOP }), None);
             });
         }
         // The message text and which occurrence of it: what Pi's list is matched by.
@@ -1279,6 +1305,19 @@ fn without_picture_notes(text: &str) -> &str {
         text = text[..at].trim_end();
     }
     text
+}
+
+/// A message of the user's in one line: its first words, else the files or the pictures it was sent with.
+fn asked_title(e: &Entry) -> String {
+    let text = if e.images.is_empty() { &e.text } else { without_picture_notes(&e.text) };
+    // Asked at every frame the list shows: of a long paste, only the start.
+    let title = pier::attach::titled(&text[..text.floor_char_boundary(1000)]);
+    match title.lines().map(str::trim).find(|l| !l.is_empty()) {
+        // More than the list is wide.
+        Some(line) => line.chars().take(120).collect(),
+        None if e.images.len() == 1 => "1 picture".to_owned(),
+        None => format!("{} pictures", e.images.len()),
+    }
 }
 
 /// Your words on the right, in a tinted bubble as wide as they are, at most most of the column.

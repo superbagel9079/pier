@@ -586,3 +586,11 @@ Sept lots de fonctions, cinq lots de nettoyage, puis une relecture par dix relec
 - Pier livre maintenant les minuteurs dus avant chaque image. `frames.csv` note aussi ce que Windows envoie.
 - Confirmé sur le vrai pavé : l'élan arrive toutes les 20 ms environ. Plus grand saut en une image : 482 points, contre 1 062 avant.
 - 208 tests (cœur) et 178 (fenêtre) réussis.
+
+### 11.13 Sommaire de la conversation
+
+- La barre de défilement est seule. Les traits dessinés dessus deviennent des tirets réguliers à côté, un par message envoyé (24 au plus, chacun en vaut alors plusieurs). Le message en cours est plus clair.
+- La souris posée 0,15 s sur les tirets ouvre la liste des messages ; un clic y va. Un simple passage vers la barre n'ouvre rien.
+- Relecture, corrigé : la liste restait petite quand la conversation avait grandi, le mauvais message restait allumé après Alt+Haut ou un envoi, et la liste ne partait pas quand la souris était sur la barre. Tests ajoutés, qui échouaient avant.
+- Coût : 0,60 ms par image sur 2 000 messages, dans les valeurs d'avant.
+- 208 tests (cœur) et 180 (fenêtre) réussis.

@@ -132,13 +132,9 @@ const RAIL_LINGER: f64 = 0.9;
 
 /// Pier's scroll bar over a scroll area that has just been shown, on the axes it scrolls (`[across, down]`): a slim
 /// pill in the theme's accent, there only while you scroll or point at the area. Pointed at, it widens on a faint
-/// track, and lights up fully while dragged.
-pub fn scroll_rail<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axes: [bool; 2]) {
-    scroll_rail_marked(ui, out, axes, &[]);
-}
-
-/// `scroll_rail`, with a small mark at each of `marks` (heights in the content) down the vertical one.
-pub fn scroll_rail_marked<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axes: [bool; 2], marks: &[f32]) {
+/// track, and lights up fully while dragged. Returns how visible the vertical one is, 0 to 1.
+pub fn scroll_rail<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axes: [bool; 2]) -> f32 {
+    let mut visible = 0.0;
     let view = out.inner_rect;
     let t = theme(ui);
     let ctx = ui.ctx();
@@ -180,6 +176,9 @@ pub fn scroll_rail_marked<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaO
         if shown <= 0.0 {
             continue;
         }
+        if d == 1 {
+            visible = shown;
+        }
         let len = (track.span() * size / content).clamp(32.0_f32.min(track.span()), track.span());
         let max = (content - size).max(1.0);
         let start = track.min + (track.span() - len) * (out.state.clamped_offset()[d] / max).clamp(0.0, 1.0);
@@ -197,21 +196,11 @@ pub fn scroll_rail_marked<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaO
         if wide > 0.0 {
             painter.rect_filled(rect(track.min, track.max), CornerRadius::same(4), t.wash(0.06 * wide * shown));
         }
-        let mut last = f32::MIN;
-        for y in marks.iter().filter(|_| d == 1) {
-            let y = track.min + track.span() * (y / content).clamp(0.0, 1.0);
-            // Hundreds of them would be one long line, drawn at every frame.
-            if y - last < 5.0 {
-                continue;
-            }
-            last = y;
-            let line = egui::Rect::from_x_y_ranges(view.right() - 9.0..=view.right() - 1.0, y - 1.0..=y + 1.0);
-            painter.rect_filled(line, 1, t.fg.gamma_multiply(0.35 * shown));
-        }
         let dragging = down && on_bar;
         let color = mix(mix(t.dim, t.accent, 0.55), t.accent, if dragging { 1.0 } else { wide });
         painter.rect_filled(rect(start, start + len), CornerRadius::same(4), color.gamma_multiply(shown));
     }
+    visible
 }
 
 /// A message on a band of its colour (`t.yellow` a warning, `t.red` an error): the alert icon, the words, then

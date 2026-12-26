@@ -722,6 +722,93 @@ fn keys_go_through_a_conversation_from_the_message_box() {
 }
 
 #[test]
+fn the_dashes_beside_a_conversation_open_the_list_of_its_messages() {
+    let (mut h, _app) = long_talk();
+    let role = egui::accesskit::Role::ListItem;
+    let row = |h: &Harness<'_>, n: usize| {
+        h.query_by_role_and_label(role, &format!("Message {n}"))
+            .map(|r| (r.rect(), r.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)))
+    };
+    let top = |h: &Harness<'_>, n: usize| h.query_all_by_label_contains(&format!("Message {n}\n")).next().map(|m| m.rect().top());
+    let view = h.get_all_by_label_contains("Message 11\n").next().unwrap().rect();
+    // Past the bubble's margin: the dashes, in the middle of the conversation, then the scroll bar.
+    let (away, dashes, bar) = (egui::pos2(500.0, 170.0), egui::pos2(view.right() + 26.0, 170.0), egui::pos2(view.right() + 37.0, 170.0));
+    h.hover_at(away);
+    h.run_steps(30);
+    h.hover_at(dashes);
+    h.run_steps(3);
+    h.hover_at(bar);
+    h.run_steps(60);
+    assert_eq!(row(&h, 11), None, "on its way to the scroll bar, the pointer opens nothing");
+    h.hover_at(dashes);
+    h.run_steps(60);
+    assert!(row(&h, 11).expect("the list, on the message being read").1);
+    // The last ones cannot come up to the top: the one chosen is still the one lit.
+    for n in [10, 8] {
+        let at = row(&h, n).unwrap().0.center();
+        click_at(&mut h, at);
+        h.run_steps(30);
+        assert!(row(&h, n).unwrap().1 && !row(&h, 11).unwrap().1, "message {n}");
+    }
+    let place = top(&h, 8).expect("in sight");
+    let six = row(&h, 6).unwrap().0.center();
+    click_at(&mut h, six);
+    h.run_steps(30);
+    assert!((top(&h, 6).expect("in sight") - place).abs() < 1.0, "each at the top of the view");
+    wheel(&mut h, -3000.0);
+    assert_eq!(row(&h, 6), None, "the pointer gone, the list goes");
+    h.hover_at(dashes);
+    h.run_steps(60);
+    assert!(row(&h, 11).unwrap().1, "scrolled to the end, the last one is lit again");
+    // Left by a key instead: the one gone to is lit, not the one clicked before.
+    let nine = row(&h, 9).unwrap().0.center();
+    click_at(&mut h, nine);
+    h.run_steps(30);
+    press(&mut h, Modifiers::ALT, Key::ArrowUp);
+    h.run_steps(30);
+    assert!(row(&h, 8).unwrap().1 && !row(&h, 9).unwrap().1);
+    // On the scroll bar beside it, the pointer has left the list.
+    h.hover_at(egui::pos2(bar.x, row(&h, 8).unwrap().0.center().y));
+    h.run_steps(60);
+    assert_eq!(row(&h, 8), None);
+}
+
+#[test]
+fn the_list_of_messages_grows_with_them_and_forgets_a_pointer_long_gone() {
+    let talk = |n: usize| {
+        let text = format!("Message {n}\n{}", "a long line of words ".repeat(60));
+        serde_json::json!({"type": "message_start", "message": {"role": "user", "content": text}}).to_string()
+    };
+    let (mut h, app) = moving([1000.0, 700.0], |app| app.ws.tabs = vec![ready_tab(), ready_tab()]);
+    (0..4).for_each(|n| feed(&app, &talk(n)));
+    h.run_steps(60);
+    let rows = |h: &Harness<'_>| h.query_all_by_role(egui::accesskit::Role::ListItem).filter(|r| r.rect().left() > 600.0).count();
+    let away = egui::pos2(500.0, 200.0);
+    let bubble = h.get_all_by_label_contains("Message 3\n").next().unwrap().rect();
+    let dashes = egui::pos2(bubble.right() + 26.0, 316.0);
+    let open = |h: &mut Harness<'_>| {
+        h.hover_at(away);
+        h.run_steps(60);
+        assert_eq!(rows(h), 0);
+        h.hover_at(dashes);
+        h.run_steps(60);
+        rows(h)
+    };
+    assert_eq!(open(&mut h), 4);
+    h.hover_at(away);
+    h.run_steps(60);
+    (4..12).for_each(|n| feed(&app, &talk(n)));
+    h.run_steps(60);
+    assert_eq!(open(&mut h), 12, "all of them have room");
+    // Another conversation meanwhile: back in this one, the list has to be asked for again.
+    app.borrow_mut().ws.active = 1;
+    h.run_steps(60);
+    app.borrow_mut().ws.active = 0;
+    h.run_steps(3);
+    assert_eq!(rows(&h), 0);
+}
+
+#[test]
 fn a_message_sent_from_higher_up_shows_with_its_answer() {
     let (mut h, app) = long_talk();
     wheel(&mut h, 3000.0);

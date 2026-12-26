@@ -5,6 +5,7 @@ mod accounts_page;
 mod addons_page;
 mod agents_view;
 mod approvals;
+mod asked;
 #[cfg(test)]
 mod behaviour;
 mod browser;

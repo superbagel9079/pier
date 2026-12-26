@@ -2179,6 +2179,38 @@ fn preview_talk() {
         app.settings.text_size = 150;
         app.ws.tabs = vec![failed_tab()];
     });
+    // The user's messages beside the scroll bar: dashes, and the list they open into.
+    for (name, width, dark, messages) in [("asked", 1090.0, true, 11), ("asked-light", 1090.0, false, 11), ("asked-many", 520.0, true, 90)]
+    {
+        let ask = |n: usize| match n % 5 {
+            0 => "Summarize this project in three sentences".to_owned(),
+            1 => "Add a test for empty names, then run every test there is in the folder".to_owned(),
+            2 => "Why does it fail?".to_owned(),
+            3 => "@src/parser.py\n\nFix it".to_owned(),
+            _ => format!("Explain part {n}"),
+        };
+        let mut tab = Tab::offline("C:/work/blog");
+        for n in 0..messages {
+            let answer =
+                "A line of an answer long enough to fill the column from one side to the other, more or less.\n\n".repeat(2 + n % 4);
+            for message in [
+                serde_json::json!({ "type": "message_start", "message": { "role": "user", "content": ask(n) } }),
+                serde_json::json!({ "type": "message_start", "message": { "role": "assistant" } }),
+                serde_json::json!({ "type": "message_update", "assistantMessageEvent": { "type": "text_start", "contentIndex": 0 } }),
+                serde_json::json!({ "type": "message_update", "assistantMessageEvent": { "type": "text_delta", "contentIndex": 0, "delta": answer } }),
+                serde_json::json!({ "type": "agent_settled" }),
+            ] {
+                tab.t.apply_event(&parse_line(message.to_string().as_bytes()).expect("a line").expect("an event"));
+            }
+        }
+        let mut h = harness(egui::vec2(width, 700.0), dark, |_| {}, |app| app.ws.tabs = vec![tab]);
+        h.hover_at(egui::pos2(width / 2.0, 300.0));
+        h.run_steps(20);
+        save(&mut h, name);
+        h.hover_at(egui::pos2(width - 24.0, 320.0));
+        h.run_steps(60);
+        save(&mut h, &format!("{name}-open"));
+    }
     shoot("talk-quit", egui::vec2(1100.0, 700.0), true, |app| app.ws.tabs = vec![quit]);
 }
 

@@ -27,7 +27,8 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
   Changes page or the tab (only when idle), Ctrl+Tab / Ctrl+Shift+Tab next / previous tab, Ctrl+1…8 a tab and Ctrl+9 the
   last, Ctrl+, settings, / search in the settings, Ctrl+K search, Ctrl+F find in the conversation or the open file,
   Ctrl+S save the open file, Ctrl+O choose the folder of a new conversation, Ctrl+L the browser's address, Page up / Page
-  down move the conversation, Alt+Up / Alt+Down go to your previous / next message, Escape stops the run.
+  down move the conversation, Alt+Up / Alt+Down go to your previous / next message, Escape stops the run. With the mouse,
+  the dashes beside the scroll bar open the list of your messages.
 - **Permission modes** per tab, from the menu under the message box: **Supervised** (default), **Accept edits** (`write`
   and `edit` inside the folder pass without asking; outside it and commands still ask), **Plan** (read-only: anything
   that writes or runs is refused without asking). Each automatic decision shows in the transcript and the journal.
