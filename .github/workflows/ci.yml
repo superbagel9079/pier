@@ -36,10 +36,10 @@ jobs:
         with:
           node-version: 22
 
-      # The self-check needs Pi's own diff code: the version Pier is tested with, from npm.
+      # The self-check needs Pi's own diff code and types: the last version it passed with, from npm.
       - name: Extension self-check
         shell: pwsh
         run: |
-          npm install --prefix "$env:RUNNER_TEMP\pi" --no-audit --no-fund --ignore-scripts @earendil-works/pi-coding-agent@1.5.2
+          npm install --prefix "$env:RUNNER_TEMP\pi" --no-audit --no-fund --ignore-scripts @earendil-works/pi-coding-agent@1.11.0
           $env:PIER_PI_PACKAGE = "$env:RUNNER_TEMP\pi\node_modules\@earendil-works\pi-coding-agent\dist\index.js"
           node --experimental-strip-types extension/check.mjs
