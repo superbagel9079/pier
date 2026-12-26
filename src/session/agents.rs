@@ -156,16 +156,23 @@ fn files(messages: &[Value]) -> Vec<String> {
     out
 }
 
-/// Only what Pier's agents extension makes: Merge and Discard pass these to git (`branch -D`, `worktree remove
-/// --force`), and a session file or another extension must not make them name the user's own branch or folder.
+impl Worktree {
+    /// Made by Pier: Merge and Discard pass these to git (`branch -D`, `worktree remove --force`), and a session file or
+    /// another extension must not make them name the user's own branch or folder.
+    pub(crate) fn is_piers(&self) -> bool {
+        self.branch.starts_with("pier/")
+            && crate::git::valid_branch(&self.branch)
+            && self.base.bytes().all(|b| b.is_ascii_hexdigit())
+            && !self.path.components().any(|c| c == std::path::Component::ParentDir)
+            && self.path.parent().and_then(Path::parent).is_some_and(|p| p.ends_with(Path::new("pier").join("worktrees")))
+    }
+}
+
+/// The worktree an agent's result names, when Pier made it.
 fn worktree(w: &Value) -> Option<Worktree> {
     let text = |k: &str| w.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let w = Worktree { path: text("path")?.into(), branch: text("branch")?, base: text("base")?, repo: text("repo")?.into() };
-    let ours = w.branch.starts_with("pier/")
-        && crate::git::valid_branch(&w.branch)
-        && w.base.bytes().all(|b| b.is_ascii_hexdigit())
-        && w.path.parent().and_then(Path::parent).is_some_and(|p| p.ends_with(Path::new("pier").join("worktrees")));
-    ours.then_some(w)
+    Some(w).filter(Worktree::is_piers)
 }
 
 /// Its last tool call, as a step line says it (`read src/config.rs`).
@@ -273,5 +280,12 @@ mod tests {
         }] }))
         .unwrap();
         assert_eq!(call.agents[0].files, ["hello.txt"]);
+    }
+
+    #[test]
+    fn a_worktree_path_that_climbs_out_is_refused() {
+        let at = |path: &str| worktree(&serde_json::json!({ "path": path, "branch": "pier/a", "base": "abc", "repo": "C:/r" })).is_some();
+        assert!(at("C:/t/pier/worktrees/r/a"));
+        assert!(!at("C:/t/pier/worktrees/../../../Users/pier/worktrees/r/a"));
     }
 }

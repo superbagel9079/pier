@@ -18,7 +18,7 @@ fn maximized(ui: &egui::Ui) -> bool {
 pub fn drag_area(ui: &egui::Ui) {
     let window = ui.ctx().content_rect();
     let strip = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), BUTTON.y));
-    let response = ui.interact(strip, egui::Id::NULL.with("window_drag"), egui::Sense::click_and_drag());
+    let response = ui.interact(strip, egui::Id::NULL.with("window_drag"), egui::Sense::CLICK | egui::Sense::DRAG);
     if response.double_clicked() {
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized(ui)));
     } else if response.drag_started_by(egui::PointerButton::Primary) {
@@ -52,6 +52,7 @@ pub fn controls(ui: &mut egui::Ui) {
             t.dim
         };
         glyph.paint(ui.painter(), rect.center(), color);
+        style::focus_ring(ui, &response, rect);
         if response.clicked() {
             ui.ctx().send_viewport_cmd(match glyph {
                 Glyph::Minimize => ViewportCommand::Minimized(true),
@@ -81,7 +82,7 @@ fn resize_edges(ui: &egui::Ui, w: egui::Rect) {
         (SouthWest, span(w.left(), w.bottom() - c, w.left() + c, w.bottom()), CursorIcon::ResizeNeSw),
     ];
     for (i, (direction, rect, cursor)) in zones.into_iter().enumerate() {
-        let response = ui.interact(rect, egui::Id::NULL.with(("window_edge", i)), egui::Sense::drag()).on_hover_cursor(cursor);
+        let response = ui.interact(rect, egui::Id::NULL.with(("window_edge", i)), egui::Sense::DRAG).on_hover_cursor(cursor);
         if response.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(direction));
         }

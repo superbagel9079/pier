@@ -597,3 +597,142 @@ fn full_pixels(image: &RgbaImage, b: [u32; 4], fg: Color32, bg: Color32) -> u32 
     }
     n
 }
+
+/// How an icon comes beside text in Pier: laid out in a row, in a button, painted.
+const WAYS: [&str; 3] = ["row", "button", "painted"];
+/// The icon's size and the text's, as Pier pairs them.
+const PAIRS: [(f32, egui::TextStyle); 6] = [
+    (12.0, egui::TextStyle::Small),
+    (13.0, egui::TextStyle::Small),
+    (14.0, egui::TextStyle::Small),
+    (14.0, egui::TextStyle::Body),
+    (16.0, egui::TextStyle::Body),
+    (16.0, egui::TextStyle::Small),
+];
+
+/// How far, in pixels, the middle of an icon is under the middle of the capital beside it (over it: negative), for every
+/// text size of the settings on screens of every scale, at three heights between two pixels each. The way, the pair,
+/// the pixels a point, the gap.
+pub fn level() -> Vec<(&'static str, usize, f32, f32)> {
+    use crate::app::{icons, style};
+    eframe::egui::epaint::text::set_subpixel_rgb(true);
+    let mut out = Vec::new();
+    for screen in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        for size in pier::settings::TEXT_SIZES {
+            let settings = pier::settings::Settings { text_size: size, ..Default::default() };
+            type Spots = Vec<(&'static str, usize, egui::Rect, egui::Rect)>;
+            let spots: Rc<RefCell<Spots>> = Rc::default();
+            let seen = spots.clone();
+            let mut harness =
+                Harness::builder().renderer(window_renderer()).with_pixels_per_point(screen).with_size(egui::vec2(260.0, 2900.0)).build_ui(
+                    move |ui| {
+                        if ui.ctx().cumulative_pass_nr() == 0 {
+                            style::apply(ui.ctx(), &settings);
+                        }
+                        ui.ctx().set_theme(egui::Theme::Dark);
+                        ui.painter().rect_filled(ui.ctx().content_rect(), 0, Color32::BLACK);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let mut spots = Vec::new();
+                        for (p, (side, text)) in PAIRS.iter().enumerate() {
+                            for _ in 0..3 {
+                                ui.add_space(0.37); // between two pixels, another place each time
+                                let icon = || style::image(icons::PLUS, *side).tint(Color32::WHITE);
+                                let word = || egui::RichText::new("H").text_style(text.clone()).color(Color32::WHITE);
+                                ui.horizontal(|ui| {
+                                    let i = ui.add(icon()).rect;
+                                    let w = ui.label(word()).rect;
+                                    spots.push((WAYS[0], p, i, w));
+                                });
+                                let r = ui.add(egui::Button::image_and_text(icon(), word()).frame(false)).rect;
+                                let i = egui::Rect::from_min_size(r.min, egui::vec2(side + 2.0, r.height()));
+                                spots.push((WAYS[1], p, i, egui::Rect::from_min_max(egui::pos2(i.right() + 1.0, r.top()), r.max)));
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(60.0, 28.0), egui::Sense::hover());
+                                let i = egui::Rect::from_min_size(r.min, egui::vec2(20.0, r.height()));
+                                style::paint_icon(ui, icons::PLUS, i, *side, Color32::WHITE);
+                                let g = ui.painter().layout_no_wrap("H".into(), text.resolve(ui.style()), Color32::WHITE);
+                                let at = egui::pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0);
+                                let w = egui::Rect::from_min_size(at, g.size());
+                                ui.painter().galley(at, g, Color32::WHITE);
+                                spots.push((WAYS[2], p, i, w));
+                            }
+                        }
+                        *seen.borrow_mut() = spots;
+                    },
+                );
+            harness.run_steps(4);
+            let ppp = harness.ctx.pixels_per_point();
+            let image = harness.render().expect("rendered off screen");
+            // The middle of the light in `r`, down the picture.
+            let middle = |r: egui::Rect| {
+                let (mut sum, mut at) = (0.0, 0.0);
+                for y in (r.top() * ppp - 3.0).max(0.0) as u32..((r.bottom() * ppp + 3.0) as u32).min(image.height()) {
+                    for x in (r.left() * ppp) as u32..((r.right() * ppp) as u32).min(image.width()) {
+                        let light = luma([image[(x, y)][0], image[(x, y)][1], image[(x, y)][2]]);
+                        sum += light;
+                        at += light * (y as f32 + 0.5);
+                    }
+                }
+                at / sum
+            };
+            out.extend(spots.borrow().iter().map(|(way, pair, i, w)| (*way, *pair, ppp, middle(*i) - middle(*w))));
+        }
+    }
+    out
+}
+
+/// Each capital in a project's mark, at every size of mark, text and screen: the letter, the screen's scale, the mark's
+/// side, and how many pixels the letter's middle is right of the mark's, and below it.
+pub fn marks() -> Vec<(char, f32, f32, f32, f32)> {
+    use crate::app::style;
+    const SIDES: [f32; 5] = [14.0, 16.0, 20.0, 28.0, 44.0];
+    eframe::egui::epaint::text::set_subpixel_rgb(true);
+    let mut out = Vec::new();
+    for screen in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        for size in pier::settings::TEXT_SIZES {
+            let settings = pier::settings::Settings { text_size: size, ..Default::default() };
+            let spot = |i: usize, side: usize| {
+                let at = egui::pos2(8.0 + side as f32 * 50.37, 8.0 + i as f32 * 50.37); // between two pixels
+                egui::Rect::from_min_size(at, egui::Vec2::splat(SIDES[side]))
+            };
+            let mut harness =
+                Harness::builder().renderer(window_renderer()).with_pixels_per_point(screen).with_size(egui::vec2(460.0, 2200.0)).build_ui(
+                    move |ui| {
+                        if ui.ctx().cumulative_pass_nr() == 0 {
+                            style::apply(ui.ctx(), &settings);
+                        }
+                        ui.ctx().set_theme(egui::Theme::Dark);
+                        ui.painter().rect_filled(ui.ctx().content_rect(), 0, Color32::BLACK);
+                        for (i, letter) in ('A'..='Z').enumerate() {
+                            for side in 0..SIDES.len() {
+                                let grey = Some([90, 90, 90]);
+                                style::paint_project_mark_as(ui.painter(), spot(i, side), &letter.to_string(), 0, grey, None, None);
+                            }
+                        }
+                    },
+                );
+            harness.run_steps(4);
+            let ppp = harness.ctx.pixels_per_point();
+            let image = harness.render().expect("rendered off screen");
+            for (i, letter) in ('A'..='Z').enumerate() {
+                for (side, points) in SIDES.iter().enumerate() {
+                    let r = spot(i, side);
+                    // The mark's first pixel, and how many it takes: the ground of a black page.
+                    let on = |x: u32, y: u32| image[(x, y)][1] > 30;
+                    let (cx, cy) = ((r.center().x * ppp) as u32, (r.center().y * ppp) as u32);
+                    let (left, top) = ((0..cx).rev().find(|x| !on(*x, cy)).unwrap() + 1, (0..cy).rev().find(|y| !on(cx, *y)).unwrap() + 1);
+                    let n = (left..).find(|x| !on(*x, cy)).unwrap() - left;
+                    let ground = f32::from(image[(left, top)][1]);
+                    let light = |x: u32, y: u32| {
+                        let p = image[(left + x, top + y)];
+                        ((f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 3.0 - ground).max(0.0) / (255.0 - ground)
+                    };
+                    let columns: Vec<f32> = (0..n).map(|x| (0..n).map(|y| light(x, y)).fold(0.0, f32::max)).collect();
+                    let rows: Vec<f32> = (0..n).map(|y| (0..n).map(|x| light(x, y)).fold(0.0, f32::max)).collect();
+                    let off = |lines: &[f32]| style::ink_middle(lines) - n as f32 / 2.0;
+                    out.push((letter, ppp, *points, off(&columns), off(&rows)));
+                }
+            }
+        }
+    }
+    out
+}

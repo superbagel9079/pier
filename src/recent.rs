@@ -7,7 +7,7 @@ const MAX: usize = 10;
 const STORED: usize = 40;
 
 pub fn path() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("recent.json")
+    crate::files::data_dir().join("recent.json")
 }
 
 /// Where a conversation with "No folder" runs: an empty folder of Pier's, as Pi always needs one. Made on first use.
@@ -18,7 +18,7 @@ pub fn no_folder() -> PathBuf {
 }
 
 fn no_folder_path() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("no-folder")
+    crate::files::data_dir().join("no-folder")
 }
 
 /// Whether `folder` is the "No folder" one.
@@ -29,7 +29,7 @@ pub fn is_no_folder(folder: &Path) -> bool {
 /// A missing or unreadable file gives an empty list: it is a convenience, losing it costs one folder pick.
 /// Folders that are not there are left out.
 pub fn load(file: &Path) -> Vec<PathBuf> {
-    present(stored(file))
+    present(stored(file).unwrap_or_default())
 }
 
 fn present(mut list: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -38,9 +38,13 @@ fn present(mut list: Vec<PathBuf>) -> Vec<PathBuf> {
     list
 }
 
-/// The list as the file has it, the folders not there too: a drive unplugged comes back.
-fn stored(file: &Path) -> Vec<PathBuf> {
-    let list: Vec<PathBuf> = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+/// The list as the file has it, the folders not there too: a drive unplugged comes back. An error when the file
+/// cannot be read for now: it must not be written over.
+fn stored(file: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let list: Vec<PathBuf> = match crate::files::read_json(file) {
+        Err(e) if e.held => return Err(std::io::Error::other(e.why)),
+        read => read.ok().flatten().unwrap_or_default(),
+    };
     // One entry per folder, however it was written (a `/` path from Git Bash beside the `\` one).
     let mut out: Vec<PathBuf> = Vec::new();
     for p in list {
@@ -48,7 +52,7 @@ fn stored(file: &Path) -> Vec<PathBuf> {
             out.push(native(&p));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Windows paths ignore case and a trailing separator.
@@ -73,7 +77,7 @@ fn still(mut list: Vec<PathBuf>, shown: &[PathBuf]) -> Vec<PathBuf> {
 /// Puts `folder` first, without duplicates, and saves. `shown`: the list as it was. Returns the new one, of at most
 /// `MAX`.
 pub fn remember(file: &Path, folder: &Path, shown: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
-    let mut list = stored(file);
+    let mut list = stored(file)?;
     list.retain(|p| !same(p, folder));
     list.insert(0, folder.to_path_buf());
     list.truncate(STORED);
@@ -88,7 +92,7 @@ pub fn remember(file: &Path, folder: &Path, shown: &[PathBuf]) -> std::io::Resul
 
 /// Takes `folder` out of the list, and saves. Returns the new list.
 pub fn forget(file: &Path, folder: &Path, shown: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
-    let mut list = stored(file);
+    let mut list = stored(file)?;
     list.retain(|p| !same(p, folder));
     crate::files::write_atomic(file, &serde_json::to_vec_pretty(&list)?)?;
     Ok(still(list, shown))

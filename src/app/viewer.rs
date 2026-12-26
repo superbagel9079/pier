@@ -3,7 +3,7 @@
 //! click beside it closes it.
 
 use super::style::Tip;
-use super::{icons, style};
+use super::{icons, motion, style};
 use eframe::egui::{self, Color32};
 
 #[derive(Clone)]
@@ -14,6 +14,22 @@ struct Open {
     zoom: f32,
     /// The picture's centre, from the window's, in points.
     pan: egui::Vec2,
+    /// When it was closed: it fades out, and takes nothing any more.
+    closed: Option<f64>,
+}
+
+impl Open {
+    /// Its zoom and centre as seen: a double click glides to them, the wheel and a drag are there at once.
+    fn seen(&self, ctx: &egui::Context, at_once: bool) -> (f32, egui::Vec2) {
+        let glide = |name: &str, to: f32| {
+            let key = id().with(name);
+            if at_once {
+                motion::land(ctx, key);
+            }
+            motion::glide(ctx, key, to, motion::MOVE)
+        };
+        (glide("zoom", self.zoom), egui::vec2(glide("x", self.pan.x), glide("y", self.pan.y)))
+    }
 }
 
 fn id() -> egui::Id {
@@ -35,7 +51,8 @@ pub fn open(ctx: &egui::Context, data: &str, caption: impl Into<String>) {
     let size = [rgba.width() as usize, rgba.height() as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     let texture = ctx.load_texture("image_viewer", image, egui::TextureOptions::LINEAR);
-    let open = Open { texture, caption: caption.into(), zoom: 1.0, pan: egui::Vec2::ZERO };
+    let open = Open { texture, caption: caption.into(), zoom: 1.0, pan: egui::Vec2::ZERO, closed: None };
+    open.seen(ctx, true);
     ctx.data_mut(|d| d.insert_temp(id(), Some(open)));
     // The keys are the viewer's while it is open: Enter must not send the message being typed.
     ctx.memory_mut(egui::Memory::stop_text_input);
@@ -44,16 +61,51 @@ pub fn open(ctx: &egui::Context, data: &str, caption: impl Into<String>) {
 
 /// Whether a picture is open over the window.
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<Option<Open>>(id())).flatten().is_some()
+    ctx.data(|d| d.get_temp::<Option<Open>>(id())).flatten().is_some_and(|o| o.closed.is_none())
 }
 
 fn close(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp::<Option<Open>>(id(), None));
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        if let Some(open) = d.get_temp_mut_or_default::<Option<Open>>(id()) {
+            open.closed = Some(now);
+        }
+    });
+    ctx.request_repaint();
+}
+
+/// The picture where it was, fading out: under the pointer, the window answers already.
+fn leave(ctx: &egui::Context, open: &Open, since: f64) {
+    let left = 1.0 - motion::entrance(ctx, since, motion::SHOW);
+    if left <= 0.0 {
+        ctx.data_mut(|d| d.insert_temp::<Option<Open>>(id(), None));
+        return;
+    }
+    let screen = ctx.content_rect();
+    let (zoom, pan) = open.seen(ctx, false);
+    let rect = egui::Rect::from_center_size(screen.center() + pan, fitted(ctx, &open.texture).1 * zoom);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, id().with("leaving")));
+    painter.rect_filled(screen, 0, Color32::from_black_alpha((200.0 * left) as u8));
+    let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(open.texture.id(), rect, whole, Color32::WHITE.gamma_multiply(left));
+}
+
+/// How much smaller than its actual size a picture is when fitted to the window, and its size then.
+fn fitted(ctx: &egui::Context, texture: &egui::TextureHandle) -> (f32, egui::Vec2) {
+    let [w, h] = texture.size().map(|v| v as f32);
+    let actual = egui::vec2(w, h) / ctx.pixels_per_point();
+    let room = ctx.content_rect().shrink2(egui::vec2(48.0, 64.0)).size();
+    let fit = (room.x / actual.x).min(room.y / actual.y).clamp(f32::EPSILON, 1.0);
+    (fit, actual * fit)
 }
 
 /// Draws the open picture, if any. Called before the rest of the window, so the wheel and Escape are its own.
 pub fn show(ctx: &egui::Context) {
     let Some(mut open) = ctx.data(|d| d.get_temp::<Option<Open>>(id())).flatten() else { return };
+    if let Some(since) = open.closed {
+        leave(ctx, &open, since);
+        return;
+    }
     let (escape, wheel, pinch, pointer) = ctx.input_mut(|i| {
         let escape = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         let wheel = std::mem::take(&mut i.smooth_scroll_delta).y;
@@ -64,18 +116,17 @@ pub fn show(ctx: &egui::Context) {
         return;
     }
     let screen = ctx.content_rect();
-    let [w, h] = open.texture.size().map(|v| v as f32);
-    let ppp = ctx.pixels_per_point();
-    let actual = egui::vec2(w, h) / ppp;
-    let room = screen.shrink2(egui::vec2(48.0, 64.0)).size();
-    let fit = (room.x / actual.x).min(room.y / actual.y).clamp(f32::EPSILON, 1.0);
+    let (fit, fitted) = fitted(ctx, &open.texture);
     let most = (MOST / fit).max(1.0);
 
-    let fade = ctx.animate_bool_with_time(id().with("shown"), true, 0.12);
+    // It comes up from a little smaller.
+    let fade = motion::entrance(ctx, motion::since(ctx, id().with("since")), motion::SHOW);
     egui::Area::new(id().with("area")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        // Tab, then Enter, would press a button hidden under it.
+        ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
         let t = style::theme(ui);
         ui.set_min_size(screen.size());
-        let back = ui.interact(screen, id().with("back"), egui::Sense::click_and_drag());
+        let back = ui.interact(screen, id().with("back"), egui::Sense::CLICK | egui::Sense::DRAG);
         ui.painter().rect_filled(screen, 0, Color32::from_black_alpha((200.0 * fade) as u8));
 
         // The wheel (or a pinch, Ctrl+wheel) zooms toward the pointer: the point under it stays under it.
@@ -104,14 +155,16 @@ pub fn show(ctx: &egui::Context) {
                 open.zoom = full;
             }
         }
-        let size = actual * fit * open.zoom;
+        let size = fitted * open.zoom;
         // Kept in sight: a zoomed picture may not leave more than half the window empty.
         let slack = ((size - screen.size()) / 2.0).max(egui::Vec2::ZERO);
         open.pan = open.pan.clamp(-slack, slack);
         if open.zoom <= 1.0 {
             open.pan = egui::Vec2::ZERO;
         }
-        let rect = egui::Rect::from_center_size(screen.center() + open.pan, size);
+        let (zoom, pan) = open.seen(ctx, factor != 1.0 || back.dragged());
+        let size = fitted * zoom * (0.96 + 0.04 * fade);
+        let rect = egui::Rect::from_center_size(screen.center() + pan, size);
         egui::Image::new((open.texture.id(), size)).tint(Color32::WHITE.gamma_multiply(fade)).paint_at(ui, rect);
         if back.hovered() {
             let icon = if open.zoom > 1.0 { egui::CursorIcon::Grab } else { egui::CursorIcon::Default };

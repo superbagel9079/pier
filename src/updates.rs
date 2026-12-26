@@ -2,7 +2,9 @@
 //! packages) and the updates themselves, each started by the user. Checking only looks: it asks npm's registry
 //! and fetches the repository, it changes nothing.
 
+use crate::command::{quiet_command, said};
 use crate::diag::{self, Source};
+use crate::git::git;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -177,31 +179,22 @@ fn pier_behind() -> Result<u32, String> {
     if !dir.join(".git").exists() {
         return Err(format!("{SOURCE} is not a git repository any more"));
     }
-    git(dir, &["fetch", "--quiet", "origin", "main"])?;
-    git(dir, &["rev-list", "--count", "HEAD..origin/main"])?.trim().parse().map_err(|e| format!("git said something else: {e}"))
+    // Nobody asked for this one: no sign-in window.
+    git(dir, &["-c", "credential.interactive=false", "fetch", "--quiet", "origin", "main"])?;
+    // From the commit this Pier was built from: the folder can be ahead of the program that runs.
+    let from = if !COMMIT.is_empty() && git(dir, &["cat-file", "-e", &format!("{COMMIT}^{{commit}}")]).is_ok() { COMMIT } else { "HEAD" };
+    git(dir, &["rev-list", "--count", &format!("{from}..origin/main")])?.trim().parse().map_err(|e| format!("git said something else: {e}"))
 }
 
 fn quiet(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = quiet_command(program);
     cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let out = cmd.output().map_err(|e| format!("cannot run {}: {e}", program.display()))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
-        Err(said.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it failed").trim().to_owned())
+        Err(said(&out).lines().last().unwrap_or("it failed").trim().to_owned())
     }
-}
-
-/// Pier's own git runner: never a credential prompt in a check that runs by itself in the background.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    crate::git::git(dir, args)
 }
 
 /// Cargo: on PATH, or where rustup puts it.
@@ -299,13 +292,7 @@ fn pi_update(args: &[&str], step: &dyn Fn(&str)) -> Result<(), String> {
     step("Pi is updating…");
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let out = crate::pi::process::run(args, &home).map_err(|e| format!("cannot run Pi: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
-        Err(said.trim().lines().last().unwrap_or("Pi could not update").to_owned())
-    }
+    if out.status.success() { Ok(()) } else { Err(said(&out).lines().last().unwrap_or("Pi could not update").to_owned()) }
 }
 
 /// Puts the newest version of the browser server in Pi's mcp.json (Pier keeps a newer one than its own).
@@ -345,18 +332,33 @@ fn pier_update(step: &dyn Fn(&str)) -> Result<Job, String> {
     Ok(Job::Relaunch(built))
 }
 
-/// Once Pier has closed, a helper puts the new build in place of this one and starts it.
-pub fn relaunch(built: &Path) -> Result<(), String> {
+/// The build to start once Pier has closed; `None` when the user kept it open after all.
+static NEXT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn relaunch_at_exit(built: Option<PathBuf>) {
+    *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = built;
+}
+
+/// The window has closed: starts the new build if that is why.
+pub fn at_exit() {
+    let next = NEXT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(built) = next
+        && let Err(e) = relaunch(&built)
+    {
+        diag::error(Source::Pier, e);
+    }
+}
+
+/// Once Pier has ended, a helper puts the new build in place of this one and starts it.
+fn relaunch(built: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(SOURCE));
-    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
     let script = format!(
-        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Copy-Item -LiteralPath {} -Destination {} -Force; Start-Process -FilePath {} -WorkingDirectory {}",
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; {}; Start-Process -FilePath {} -WorkingDirectory {}",
         std::process::id(),
-        q(built),
-        q(&exe),
-        q(&exe),
-        q(&cwd)
+        swap_script(built, &exe),
+        quoted(&exe),
+        quoted(&cwd)
     );
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
@@ -366,8 +368,30 @@ pub fn relaunch(built: &Path) -> Result<(), String> {
         cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
     }
     cmd.spawn().map(drop).map_err(|e| format!("cannot start the helper: {e}"))?;
+    // What it says was found for this build: the next one looks for itself.
+    let _ = std::fs::remove_file(file());
     diag::info(Source::Pier, "relaunching into the new build");
     Ok(())
+}
+
+/// The PowerShell that puts `built` in place of `exe`. The old one is moved aside first: Windows writes over no program
+/// that runs (another Pier window), but it lets it be renamed. It comes back when the new one cannot be copied.
+fn swap_script(built: &Path, exe: &Path) -> String {
+    let (built, old, exe) = (quoted(built), quoted(&exe.with_extension("exe.old")), quoted(exe));
+    format!(
+        "Move-Item -LiteralPath {exe} -Destination {old} -Force; $moved = $?; \
+         Copy-Item -LiteralPath {built} -Destination {exe} -Force; \
+         if ($?) {{ Remove-Item -LiteralPath {old} -Force }} elseif ($moved) {{ Move-Item -LiteralPath {old} -Destination {exe} -Force }}"
+    )
+}
+
+/// A path as PowerShell reads it literally: it ends a quoted text at a curly quote too.
+fn quoted(path: &Path) -> String {
+    let mut quoted = String::from("'");
+    for c in path.display().to_string().chars() {
+        quoted.extend(std::iter::repeat_n(c, if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') { 2 } else { 1 }));
+    }
+    quoted + "'"
 }
 
 #[cfg(test)]
@@ -380,6 +404,32 @@ mod tests {
     fn live_browser_server() {
         download_browser_server(PINNED_MCP).unwrap();
         assert!(download_browser_server("0.0.0-none").is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_new_build_takes_the_place_of_a_program_that_runs() {
+        let dir = std::env::temp_dir().join(format!("pier-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, built) = (dir.join("it's pier.exe"), dir.join("built.exe"));
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("PING.EXE"), &exe).unwrap();
+        std::fs::write(&built, "new").unwrap();
+        let mut ping = std::process::Command::new(&exe);
+        std::os::windows::process::CommandExt::creation_flags(&mut ping, 0x0800_0000); // CREATE_NO_WINDOW
+        let mut runs = ping.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let powershell = system.join("WindowsPowerShell/v1.0/powershell.exe");
+        let swap = |built: &Path| quiet(&powershell, &dir, &["-NoProfile", "-NonInteractive", "-Command", &swap_script(built, &exe)]);
+        let _ = swap(&built);
+        let after = std::fs::read(&exe);
+        // Ended first: the program still running holds the name the old one is moved aside to.
+        let _ = runs.kill();
+        let _ = runs.wait();
+        let _ = swap(&dir.join("none.exe"));
+        let kept = std::fs::read(&exe);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(after.unwrap() == b"new");
+        assert!(kept.unwrap() == b"new", "nothing to copy: the old one comes back");
     }
 
     #[test]

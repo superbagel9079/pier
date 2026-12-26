@@ -16,9 +16,16 @@ pub enum Command {
     },
     ClearQueue,
     Abort,
+    /// Pi goes on from a summary of the conversation, made now. It stops a run first.
+    Compact {
+        /// What the summary must keep, in the user's words.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        custom_instructions: Option<String>,
+    },
     GetState,
-    /// The whole conversation, used to show a resumed session's history.
-    GetMessages,
+    /// The whole session as its file has it, used to show a resumed session's history: with what a summary replaced
+    /// for the model.
+    GetEntries,
     GetAvailableModels,
     SetModel {
         provider: String,
@@ -33,7 +40,7 @@ pub enum Command {
     GetSessionStats,
     /// Extension commands, prompt templates and skills; one runs by sending `/name` as a prompt.
     GetCommands,
-    /// Display name of the session, shown by Resume and by Pi's own /resume.
+    /// Display name of the session, shown in Pier's sidebar and by Pi's own /resume.
     SetSessionName {
         name: String,
     },
@@ -43,23 +50,30 @@ pub enum Command {
     Fork {
         entry_id: String,
     },
-    /// Reply to a dialog; must echo the request id. Set `confirmed` for a confirm, `cancelled` to refuse any dialog.
+    /// Reply to a dialog; must echo the request id. Set `confirmed` for a confirm, `value` for a choice or a text,
+    /// `cancelled` to refuse any dialog.
     ExtensionUiResponse {
         id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         confirmed: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cancelled: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
     },
 }
 
 impl Command {
     pub fn confirm(id: &str, confirmed: bool) -> Self {
-        Command::ExtensionUiResponse { id: id.to_owned(), confirmed: Some(confirmed), cancelled: None }
+        Command::ExtensionUiResponse { id: id.to_owned(), confirmed: Some(confirmed), cancelled: None, value: None }
     }
 
     pub fn cancel_dialog(id: &str) -> Self {
-        Command::ExtensionUiResponse { id: id.to_owned(), confirmed: None, cancelled: Some(true) }
+        Command::ExtensionUiResponse { id: id.to_owned(), confirmed: None, cancelled: Some(true), value: None }
+    }
+
+    pub fn answer_dialog(id: &str, value: String) -> Self {
+        Command::ExtensionUiResponse { id: id.to_owned(), confirmed: None, cancelled: None, value: Some(value) }
     }
 }
 
@@ -136,6 +150,33 @@ pub enum Event {
     AutoRetryStart {
         #[serde(default)]
         attempt: u64,
+        #[serde(default)]
+        max_attempts: u64,
+        /// How long Pi waits before it tries again.
+        #[serde(default)]
+        delay_ms: u64,
+        #[serde(default)]
+        error_message: String,
+    },
+    /// An extension failed: Pi goes on without what it was doing.
+    #[serde(rename_all = "camelCase")]
+    ExtensionError {
+        #[serde(default)]
+        extension_path: String,
+        #[serde(default)]
+        error: String,
+    },
+    /// Pi shortens a long conversation to a summary, which takes a while.
+    CompactionStart {
+        /// `manual` (asked for), `threshold` or `overflow`.
+        #[serde(default)]
+        reason: String,
+    },
+    CompactionEnd {
+        #[serde(default)]
+        aborted: bool,
+        #[serde(default)]
+        error_message: Option<String>,
     },
     ThinkingLevelChanged {
         level: String,
@@ -189,6 +230,9 @@ pub struct Message {
     pub role: Role,
     #[serde(default)]
     pub content: Content,
+    /// An extension's own message is meant for the user, not for Pi alone.
+    #[serde(default)]
+    pub display: bool,
     #[serde(default)]
     pub stop_reason: Option<String>,
     #[serde(default)]
@@ -198,6 +242,9 @@ pub struct Message {
     pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// In milliseconds, kept with the message in the session file.
+    #[serde(default)]
+    pub timestamp: Option<u64>,
 }
 
 impl Message {
@@ -216,6 +263,8 @@ impl Message {
 pub enum Role {
     User,
     Assistant,
+    /// An extension's own message.
+    Custom,
     #[serde(other)]
     Other,
 }
@@ -389,7 +438,7 @@ impl ModelInfo {
     }
 }
 
-/// One message of `get_messages`, i.e. a resumed session's history.
+/// One message of `get_entries`, i.e. a resumed session's history.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "role", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum HistoryMessage {
@@ -416,7 +465,7 @@ pub enum HistoryMessage {
         #[serde(default)]
         content: Content,
     },
-    /// system, bashExecution, custom, summaries: not shown.
+    /// system, bashExecution, summaries: not shown.
     #[serde(other)]
     Other,
 }
@@ -511,6 +560,10 @@ pub enum UiRequest {
     Select {
         id: String,
         title: String,
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default)]
+        timeout: Option<u64>,
     },
     Confirm {
         id: String,
@@ -524,10 +577,16 @@ pub enum UiRequest {
     Input {
         id: String,
         title: String,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        timeout: Option<u64>,
     },
     Editor {
         id: String,
         title: String,
+        #[serde(default)]
+        prefill: Option<String>,
     },
     /// `status_text` absent = clear this key.
     SetStatus {
@@ -570,6 +629,8 @@ mod tests {
 
     #[test]
     fn commands_serialize_to_pi_shapes() {
+        let summary = Command::Compact { custom_instructions: Some("the API".into()) };
+        assert_eq!(serde_json::to_value(summary).unwrap(), json!({"type": "compact", "customInstructions": "the API"}));
         let steer = Command::prompt("go", Some(StreamingBehavior::Steer));
         assert_eq!(serde_json::to_value(steer).unwrap(), json!({"type": "prompt", "message": "go", "streamingBehavior": "steer"}));
         let after = Command::prompt("go", Some(StreamingBehavior::FollowUp));

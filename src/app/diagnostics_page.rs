@@ -36,7 +36,7 @@ pub(super) fn show(ui: &mut egui::Ui) {
     let id = view_id();
     let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     let now = ui.input(|i| i.time);
-    ui.add_space(14.0);
+    ui.add_space(20.0);
     ui.horizontal(|ui| {
         let copied = view.copied.is_some_and(|at| now - at < 2.0);
         let label = if copied { "Copied" } else { "Copy a bug report" };
@@ -87,7 +87,7 @@ pub(super) fn show(ui: &mut egui::Ui) {
         all.iter().filter(|l| !view.hidden.contains(&l.source) && (!view.errors_only || l.kind == Kind::Error)).collect();
     let skipped = shown.len().saturating_sub(SHOWN);
     let mono = egui::FontId::monospace(11.5);
-    style::card(ui).show(ui, |ui| {
+    egui::Frame::new().fill(t.wash(0.04)).corner_radius(style::radius(ui)).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if shown.is_empty() {
             let why = if all.is_empty() { "Nothing written down yet." } else { "No line matches the filters." };

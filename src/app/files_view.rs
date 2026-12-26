@@ -7,6 +7,7 @@ use super::{icons, style};
 use eframe::egui::{self, Color32, RichText, text::LayoutJob};
 use pier::session::transcript::Entry;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Larger files are not opened in Pier (the system's app is offered).
@@ -19,7 +20,7 @@ const RELIST: f64 = 2.0;
 const REFIND: f64 = 5.0;
 /// A search lists at most this many files, walking at most this many.
 const FOUND_MAX: usize = 200;
-const WALK_MAX: usize = 20_000;
+const WALK_MAX: usize = 300_000;
 
 /// How an open file is shown.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -36,13 +37,26 @@ fn request_id() -> egui::Id {
     egui::Id::NULL.with("file_open_request")
 }
 
+/// A file to open: in `mode`, else its usual one; at `line`, in its source.
+#[derive(Clone, Default)]
+pub struct Request {
+    pub path: PathBuf,
+    pub mode: Option<Mode>,
+    pub line: Option<usize>,
+}
+
 /// Asks the window to open `path` (in `mode`, else the file's usual one).
 pub fn request(ctx: &egui::Context, path: PathBuf, mode: Option<Mode>) {
-    ctx.data_mut(|d| d.insert_temp(request_id(), (path, mode)));
+    ctx.data_mut(|d| d.insert_temp(request_id(), Request { path, mode, line: None }));
+}
+
+/// Asks the window to open `path`, at `line` when there is one.
+pub fn request_line(ctx: &egui::Context, path: PathBuf, line: Option<usize>) {
+    ctx.data_mut(|d| d.insert_temp(request_id(), Request { path, mode: None, line }));
 }
 
 /// The file asked for this frame, if any.
-pub fn take_request(ctx: &egui::Context) -> Option<(PathBuf, Option<Mode>)> {
+pub fn take_request(ctx: &egui::Context) -> Option<Request> {
     ctx.data_mut(|d| d.remove_temp(request_id()))
 }
 
@@ -81,6 +95,11 @@ pub fn inside(folder: &Path, path: &Path) -> bool {
     full.ancestors().find_map(|a| std::fs::canonicalize(a).ok()).is_some_and(|p| p.starts_with(&root))
 }
 
+/// Whether a file of `folder` is edited here and not saved.
+pub(super) fn unsaved_in(files: &[FilePage], folder: &Path) -> bool {
+    files.iter().any(|f| f.dirty() && inside_by_name(folder, &f.path))
+}
+
 pub fn is_markdown(path: &Path) -> bool {
     matches!(extension(path).as_str(), "md" | "markdown" | "mdx")
 }
@@ -90,7 +109,7 @@ fn extension(path: &Path) -> String {
 }
 
 /// The language egui colours a file as, by its extension (C-like languages as C++, PowerShell as shell).
-fn language(path: &Path) -> Option<&'static str> {
+pub fn language(path: &Path) -> Option<&'static str> {
     Some(match extension(path).as_str() {
         "rs" => "rs",
         "py" | "pyw" => "py",
@@ -183,6 +202,17 @@ fn markdown_job(text: &str, font: egui::FontId, t: &style::Theme) -> LayoutJob {
     job
 }
 
+/// A text laid out, and what it was laid out for: a hash of its words, width and colours, and a galley the fonts keep for
+/// as long as their glyphs stay where they are (another one: all is laid out again).
+struct Laid {
+    key: u64,
+    fonts: std::sync::Arc<egui::Galley>,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+/// Longer, a line is wrapped whatever the setting says: laid out whole, it would cost each frame as much as a file.
+const LINE_MAX: usize = 10_000;
+
 /// An open file: its text as on disk and as being edited, and how it is shown.
 pub struct FilePage {
     pub path: PathBuf,
@@ -197,14 +227,23 @@ pub struct FilePage {
     /// Counts the buffer's changes: what is worked out from it (your edits' diff) is kept until it moves.
     generation: u64,
     own_diff: Option<(u64, String)>,
+    /// The source as last coloured and laid out, for what `Laid` says.
+    laid: Option<Laid>,
+    /// The frame it was last drawn at.
+    laid_at: u64,
+    /// The line it was opened at, lit until the text changes, and whether it is still to be scrolled to.
+    line: Option<usize>,
+    go: bool,
+    /// What Ctrl+F found, and for which text (`generation`) and words.
+    found: (u64, String, Vec<Range<usize>>),
     /// The Markdown preview's blocks and their heights, so a long file draws only what is in view.
     doc: super::markdown::Doc,
     /// Why the file is not shown as text (too big, not text, unreadable).
     problem: Option<String>,
-    /// A picture (PNG, JPEG, GIF, BMP, WebP, SVG): its bytes, shown as it is rather than as text.
+    /// A picture (PNG, JPEG, BMP, SVG): its bytes, shown as it is rather than as text.
     picture: Option<(String, std::sync::Arc<[u8]>)>,
     save_error: Option<String>,
-    /// The file changed on disk since it was read (someone else's edit): only "Save mine anyway" writes over it.
+    /// The file changed on disk since it was read (someone else's edit): only "Keep mine" writes over it.
     changed_outside: bool,
     /// When it was last saved (egui time), for a moment of "Saved".
     saved_at: Option<f64>,
@@ -214,6 +253,13 @@ pub struct FilePage {
 }
 
 impl FilePage {
+    /// Once a frame: a source no longer drawn lets its layout go (tens of megabytes for a long file).
+    pub fn forget_layout(&mut self, frame: u64) {
+        if self.laid_at + 1 < frame {
+            self.laid = None;
+        }
+    }
+
     pub fn open(path: PathBuf, folder: PathBuf, mode: Option<Mode>) -> Self {
         let mut page = Self {
             mode: mode.unwrap_or(if is_markdown(&path) { Mode::Preview } else { Mode::Source }),
@@ -224,6 +270,11 @@ impl FilePage {
             crlf: false,
             generation: 0,
             own_diff: None,
+            laid: None,
+            laid_at: 0,
+            line: None,
+            go: false,
+            found: Default::default(),
             doc: Default::default(),
             problem: None,
             picture: None,
@@ -242,6 +293,21 @@ impl FilePage {
         if let Some(m) = mode {
             self.mode = m;
         }
+    }
+
+    /// Shows its source with `line` (from 1) in sight and lit.
+    pub fn go_to_line(&mut self, line: usize) {
+        self.mode = Mode::Source;
+        self.line = Some(line);
+        self.go = true;
+    }
+
+    /// Looks for `words` in the text, again only when one of them changed; how many times they are there.
+    fn find(&mut self, words: &str) -> usize {
+        if self.found.0 != self.generation || self.found.1 != words {
+            self.found = (self.generation, words.to_owned(), super::search::hits_in_lines(&self.buffer, words));
+        }
+        self.found.2.len()
     }
 
     /// The file's text from disk, with `\n` line ends; why not, when it cannot be shown as text.
@@ -265,6 +331,8 @@ impl FilePage {
         self.problem = None;
         self.changed_outside = false;
         self.generation += 1;
+        // Still to be shown: the line was asked for in the file as it is now.
+        self.line = self.line.filter(|_| self.go);
         if is_picture(&self.path) {
             // A new address each read, whichever page reads it, so egui decodes the file again rather than showing the
             // old picture.
@@ -328,6 +396,7 @@ impl FilePage {
     /// The editor changed the buffer.
     fn edited(&mut self) {
         self.generation += 1;
+        self.line = None;
     }
 
     /// Your edits as a unified diff, worked out again only when the buffer changed.
@@ -340,7 +409,7 @@ impl FilePage {
     }
     /// The file's name, for its tab.
     pub fn name(&self) -> String {
-        self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+        pier::text::file_name(&self.path)
     }
 
     /// Saves (closing its tab): true once it is on disk.
@@ -421,11 +490,8 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
     let t = style::theme(ui);
     let now = ui.input(|i| i.time);
     let mut close = false;
-    // Escape leaves the file only when nothing had the keyboard: egui takes the focus off a field on Escape before
-    // this runs, so "nothing focused now" would also be true right after leaving the editor.
-    let focus_id = egui::Id::NULL.with("file_page_had_focus");
-    let had_focus = ui.data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false);
     page.follow_disk(now);
+    let search = super::panes::file_id(&page.path);
     // Side by side, the key is for the file being typed in; typing nowhere, for one with edits.
     let focus = ui.memory(|m| m.focused());
     let mine = focus == Some(egui::Id::NULL.with(("file_editor", &page.path))) || (focus.is_none() && page.dirty());
@@ -434,19 +500,17 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
         page.save(now, false);
     }
     egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 24, right: 24, top: 10, bottom: 12 })).show(ui, |ui| {
+        // The modes, Settings' segmented choice: Preview for Markdown only; Changes counts Pi's edits. On a line of their
+        // own when the head is too narrow for them.
+        let edits = if pi_diffs.is_empty() { "Changes".to_owned() } else { format!("Changes {}", pi_diffs.len()) };
+        let mut modes = vec![(Mode::Source, "Source"), (Mode::Changes, edits.as_str())];
+        if is_markdown(&page.path) {
+            modes.insert(0, (Mode::Preview, "Preview"));
+        }
+        let mut modes_fit = true;
         // The head: the file's name and folder, the modes, Save, the system's app, close.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if named {
-                let icon = if is_markdown(&page.path) { icons::FILE_TEXT } else { icons::FILE_CODE };
-                ui.add(style::image(icon, 16.0).tint(kind_color(&page.path, &t)));
-                let rel = page.relative();
-                let (dir, name) = rel.rsplit_once('/').map_or(("", rel.as_str()), |(d, n)| (d, n));
-                ui.label(style::strong(name));
-                if !dir.is_empty() {
-                    ui.label(RichText::new(dir).small().color(t.dim));
-                }
-            }
             // Nothing here comes and goes with an edit: the tab shows the dot, Save is always in its place.
             // Right to left: the file's actions (the system's app, read again, Save), a hairline, then the modes. All
             // of one height (26) and one text size, so the row reads as one bar.
@@ -490,28 +554,40 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
                 if save.clicked() {
                     page.save(now, false);
                 }
-                ui.add_space(8.0);
-                let (bar, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
-                ui.painter().vline(bar.center().x, bar.y_range(), egui::Stroke::new(1.0, t.line));
-                ui.add_space(8.0);
-                // The modes, Settings' segmented choice: Preview for Markdown only; Changes counts Pi's edits.
-                let changes = if pi_diffs.is_empty() { "Changes".to_owned() } else { format!("Changes {}", pi_diffs.len()) };
-                let mut modes = vec![(Mode::Source, "Source"), (Mode::Changes, changes.as_str())];
-                if is_markdown(&page.path) {
-                    modes.insert(0, (Mode::Preview, "Preview"));
+                modes_fit = style::segmented_width(ui, &modes) + 24.0 <= ui.available_width();
+                if modes_fit {
+                    ui.add_space(8.0);
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
+                    ui.painter().vline(bar.center().x, bar.y_range(), egui::Stroke::new(1.0, t.line));
+                    ui.add_space(8.0);
+                    style::segmented(ui, &mut page.mode, &modes);
                 }
-                style::segmented(ui, &mut page.mode, &modes);
+                // Last, in the room left; without enough of it, its tab says the name.
+                if named && ui.available_width() > 90.0 {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add(style::image(file_icon(&page.path), 16.0).tint(kind_color(&page.path, &t)));
+                        let rel = page.relative();
+                        let (dir, name) = rel.rsplit_once('/').map_or(("", rel.as_str()), |(d, n)| (d, n));
+                        ui.add(egui::Label::new(style::strong(name)).truncate());
+                        if !dir.is_empty() && ui.available_width() > 50.0 {
+                            ui.add(egui::Label::new(RichText::new(dir).small().color(t.dim)).truncate());
+                        }
+                    });
+                }
             });
         });
+        if !modes_fit {
+            style::segmented(ui, &mut page.mode, &modes);
+        }
         if page.changed_outside {
             ui.add_space(4.0);
-            let (mine, theirs) =
-                style::notice(ui, t.yellow, "The file changed on disk since it was opened (Pi, or another program).", |ui| {
-                    // Right to left: the safe choice nearest the words.
-                    let mine = ui.button("Save mine anyway").clicked();
-                    let theirs = ui.button("Read it again").clicked();
-                    (mine, theirs)
-                });
+            let (mine, theirs) = style::notice(ui, t.yellow, "Pi or another program changed this file.", |ui| {
+                // Right to left: the safe choice nearest the words.
+                let mine = ui.add(style::button(ui, "Keep mine")).tip("Saves your version over theirs").clicked();
+                let theirs = ui.add(style::button(ui, "Load theirs")).tip("Your edits are lost").clicked();
+                (mine, theirs)
+            });
             if mine {
                 page.save(now, true);
             } else if theirs {
@@ -538,11 +614,15 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(problem).color(t.dim));
-                if ui.button("Open with the system's app").clicked() {
+                if ui.add(style::button(ui, "Open with the system's app")).clicked() {
                     let _ = super::open_in_editor(&page.path);
                 }
             });
             return;
+        }
+        // The search is in the text itself.
+        if super::search::opened(ui.ctx(), search) {
+            page.mode = Mode::Source;
         }
         // The scroll bars go along the card's edges: its margin is inside what scrolls.
         let card = egui::Frame::new().fill(t.wash(0.03)).corner_radius(style::radius(ui).min(8));
@@ -564,25 +644,45 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
                     );
                 });
             }
-            Mode::Source => source(ui, page, card),
+            Mode::Source => source(ui, page, card, search),
             Mode::Changes => changes(ui, page, pi_diffs, body),
         }
     });
-    let focused = ui.ctx().memory(|m| m.focused().is_some());
-    let popup = egui::Popup::is_any_open(ui.ctx());
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !had_focus && !focused && !popup {
-        close = true;
+    // Not the Escape that leaves the editor, nor one that closes a menu.
+    if style::escape(ui.ctx()) {
+        // The search first, wherever it was left.
+        let mut find = super::search::get(ui.ctx(), search);
+        if find.open && page.mode == Mode::Source {
+            find.open = false;
+            super::search::set(ui.ctx(), search, find);
+        } else {
+            close = true;
+        }
     }
-    ui.data_mut(|d| d.insert_temp(focus_id, focused));
+    super::search::drawn(ui.ctx());
     close
 }
 
-/// The text with line numbers, coloured by language, edited in place.
-fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
+/// The text with line numbers, coloured by language, edited in place. `search`: whose Ctrl+F it is.
+fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame, search: u64) {
     let t = style::theme(ui);
+    let room = ui.available_rect_before_wrap();
+    let find = super::search::bar(ui, search, "Find in the file", false, room, |words| page.find(words));
+    let found = if find.open { std::mem::take(&mut page.found.2) } else { Vec::new() };
+    let current = found.get(find.current.min(found.len().saturating_sub(1)));
+    // The letter to bring in sight, once: the match gone to, or the start of the line the file was opened at.
+    let mut go = current.filter(|_| find.jump).map(|hit| hit.start);
+    if std::mem::take(&mut page.go) {
+        page.line = page.line.map(|n| n.clamp(1, page.buffer.split('\n').count()));
+        go = page.line.map(|n| page.buffer.split_inclusive('\n').take(n - 1).map(|line| line.chars().count()).sum());
+    }
+    if find.jump {
+        super::search::jumped(ui.ctx(), search);
+    }
     let lang = language(&page.path);
     let markdown = is_markdown(&page.path);
-    let wrap = pier::settings::WRAP_FILES.load(std::sync::atomic::Ordering::Relaxed);
+    let wrap =
+        pier::settings::WRAP_FILES.load(std::sync::atomic::Ordering::Relaxed) || page.buffer.split('\n').any(|line| line.len() > LINE_MAX);
     let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
     body.show(ui, |ui| {
         super::style::scrolled(ui, scroll.id_salt(("file_source", &page.path)).auto_shrink(false), [!wrap, true], |ui| {
@@ -594,20 +694,38 @@ fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
                 let lines = page.buffer.lines().count().max(1) + usize::from(page.buffer.ends_with('\n'));
                 let digit = ui.fonts_mut(|f| f.glyph_width(&mono, '0'));
                 let gutter_w = digit * lines.to_string().len().max(2) as f32;
+                let mut laid = page.laid.take();
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+                    let width = if wrap { width } else { f32::INFINITY };
+                    let fonts = ui.painter().layout_no_wrap("Pier".to_owned(), mono.clone(), t.fg);
+                    let key = egui::util::hash((
+                        text.as_str(),
+                        width.to_bits(),
+                        &mono,
+                        [t.bg, t.card, t.fg, t.dim, t.accent, t.yellow, t.green, t.link],
+                    ));
+                    if let Some(l) = laid.as_ref()
+                        && l.key == key
+                        && std::sync::Arc::ptr_eq(&l.fonts, &fonts)
+                    {
+                        return l.galley.clone();
+                    }
                     let mut job = if markdown {
                         markdown_job(text.as_str(), mono.clone(), &t)
                     } else if let Some(lang) = lang {
-                        let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
-                        egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, text.as_str(), lang)
+                        style::code(ui, text.as_str(), lang)
                     } else {
                         LayoutJob::simple(text.as_str().to_owned(), mono.clone(), t.fg, f32::INFINITY)
                     };
-                    job.wrap.max_width = if wrap { width } else { f32::INFINITY };
-                    ui.painter().layout_job(job)
+                    job.wrap.max_width = width;
+                    let galley = ui.painter().layout_job(job);
+                    laid = Some(Laid { key, fonts, galley: galley.clone() });
+                    galley
                 };
                 ui.horizontal_top(|ui| {
                     let (gutter, _) = ui.allocate_exact_size(egui::vec2(gutter_w, 0.0), egui::Sense::hover());
+                    // Under the letters: their place is known only once the text is laid out.
+                    let under = ui.painter().add(egui::Shape::Noop);
                     let out = egui::TextEdit::multiline(&mut page.buffer)
                         .id(egui::Id::NULL.with(("file_editor", &page.path)))
                         .code_editor()
@@ -622,12 +740,21 @@ fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
                     if out.response.changed() {
                         page.edited();
                     }
+                    if let Some(at) = go {
+                        let place = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(out.galley_pos.to_vec2());
+                        // With room around it: it comes to the middle, and does not move when it is near it already.
+                        let around = egui::vec2(40.0, (room.height() / 2.0 - place.height()).max(0.0));
+                        ui.scroll_to_rect(place.expand2(around), None);
+                    }
                     // Numbered in order, painted only where they show: a long file has thousands of lines.
                     let color = t.dim.gamma_multiply(0.7);
                     let seen = ui.clip_rect().y_range();
                     let mut line = 1;
                     let mut start = true;
+                    let mut marks = Vec::new();
+                    let mut letters = 0..0;
                     for row in &out.galley.rows {
+                        letters = letters.end..letters.end + row.char_count_including_newline().0;
                         if start {
                             let y = out.galley_pos.y + row.rect().center().y;
                             if y > seen.max + 40.0 {
@@ -640,11 +767,36 @@ fn source(ui: &mut egui::Ui, page: &mut FilePage, body: egui::Frame) {
                             line += 1;
                         }
                         start = row.ends_with_newline;
+                        let band = row.rect().translate(out.galley_pos.to_vec2());
+                        if band.bottom() < seen.min || band.top() > seen.max {
+                            continue;
+                        }
+                        // `line` is the next one's number by now.
+                        if page.line == Some(line - 1) {
+                            let whole = egui::Rect::from_x_y_ranges(room.x_range(), band.y_range());
+                            marks.push(egui::Shape::rect_filled(whole, 0, t.tint(t.accent, 0.14)));
+                        }
+                        let first = found.partition_point(|hit| hit.end <= letters.start);
+                        for hit in found[first..].iter().take_while(|hit| hit.start < letters.end) {
+                            let x = |at: usize| band.left() + row.x_offset(at.saturating_sub(letters.start).into());
+                            let words = egui::Rect::from_x_y_ranges(x(hit.start)..=x(hit.end), band.y_range());
+                            marks.push(egui::Shape::rect_filled(words, 2, t.yellow.gamma_multiply(0.35)));
+                            if Some(hit) == current {
+                                let edge = egui::Stroke::new(1.0, t.yellow);
+                                marks.push(egui::Shape::rect_stroke(words, 2, edge, egui::StrokeKind::Outside));
+                            }
+                        }
                     }
+                    ui.painter().set(under, egui::Shape::Vec(marks));
                 });
+                page.laid = laid;
+                page.laid_at = ui.ctx().cumulative_frame_nr();
             });
         });
     });
+    if find.open {
+        page.found.2 = found;
+    }
 }
 
 /// Pi's changes to the file in this conversation, then yours not saved yet.
@@ -692,7 +844,7 @@ fn changes(ui: &mut egui::Ui, page: &mut FilePage, pi_diffs: &[&str], body: egui
 pub fn pi_diffs<'a>(entries: &'a [Entry], folder: &Path, path: &Path) -> Vec<&'a str> {
     let key = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
     let want = key(path);
-    super::info::touched(entries).into_iter().filter(|f| key(&folder.join(&f.path)) == want).flat_map(|f| f.diffs).collect()
+    super::info::touched(folder, entries).into_iter().filter(|f| key(&folder.join(&f.path)) == want).flat_map(|f| f.diffs).collect()
 }
 
 /// The tree's state for one folder: which folders are unfolded, what each listed (and when), the filter and what it
@@ -703,7 +855,8 @@ struct Tree {
     listed: HashMap<PathBuf, Vec<(String, bool)>>,
     listed_at: f64,
     filter: String,
-    found: Option<(String, bool, f64, Vec<PathBuf>)>,
+    /// The words last searched for.
+    searched: String,
 }
 
 /// Whether to list hidden files and folders (a dot name, Windows' hidden mark, the tools' folders), for every project.
@@ -746,25 +899,29 @@ fn list(dir: &Path, hidden: bool) -> Vec<(String, bool)> {
     out
 }
 
-/// The files whose name holds `filter`, under `root` (a few hundred at most).
-fn find(root: &Path, filter: &str, hidden: bool) -> Vec<PathBuf> {
+/// The search under way: a walk for words changed since stops.
+static SEARCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The files whose name holds `filter`, under `root` (a few hundred at most), the nearest folders first: past `most`
+/// names looked at, what is left out is the deepest. `going`: false to stop.
+fn find(root: &Path, filter: &str, hidden: bool, most: usize, going: impl Fn() -> bool) -> Vec<PathBuf> {
     let filter = filter.to_lowercase();
     let mut found = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut folders = std::collections::VecDeque::from([root.to_path_buf()]);
     let mut walked = 0;
-    while let Some(dir) = stack.pop() {
+    while let Some(dir) = folders.pop_front().filter(|_| going()) {
         for (name, is_dir) in list(&dir, hidden) {
             walked += 1;
             let path = dir.join(&name);
             if is_dir {
-                stack.push(path);
+                folders.push_back(path);
             } else if name.to_lowercase().contains(&filter) {
                 found.push(path);
                 if found.len() >= FOUND_MAX {
                     return found;
                 }
             }
-            if walked > WALK_MAX {
+            if walked > most {
                 return found;
             }
         }
@@ -775,7 +932,7 @@ fn find(root: &Path, filter: &str, hidden: bool) -> Vec<PathBuf> {
 
 /// The project's files, in the right column: folders that unfold, the files Pi changed marked with their +/−; a click
 /// opens a file over the conversation.
-pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize)], current: Option<&Path>) {
+pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize, String)], current: Option<&Path>) {
     let id = egui::Id::NULL.with(("file_tree", folder));
     let mut state: Tree = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
     let mut hidden: bool = ui.data(|d| d.get_temp(hidden_id())).unwrap_or(false);
@@ -787,31 +944,30 @@ pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize)
         state.listed_at = now;
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(RELIST));
-    // The settings' search field, the hidden files' switch beside it. The field first, then the button set on its
-    // middle line: a row lines its items up on its own first height, not on the field's.
-    // The button (28) at the column's right edge, a clear gap from the field.
-    const BUTTON: f32 = 28.0;
-    const GAP: f32 = 10.0;
-    let full = ui.available_width();
-    let field = ui
-        .allocate_ui(egui::vec2(full - BUTTON - GAP, 0.0), |ui| {
-            style::search(ui, &mut state.filter, "Find a file", id.with("filter"), false)
-        })
-        .response
-        .rect;
-    let spot =
-        egui::Rect::from_center_size(egui::pos2(ui.max_rect().left() + full - BUTTON / 2.0, field.center().y), egui::Vec2::splat(BUTTON));
+    let mut flip = false;
     let (icon, hint) =
         if hidden { (icons::EYE, "Hide hidden files and folders") } else { (icons::EYE_OFF, "Show hidden files and folders") };
-    let switch = ui.scope_builder(
-        egui::UiBuilder::new().max_rect(spot).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
-        |ui| style::icon_button(ui, icon, hint, hidden).clicked(),
+    super::info::head(
+        ui,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add(style::image(icons::SEARCH, 14.0).tint(t.dim));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.filter)
+                    .id(id.with("filter"))
+                    .hint_text("Find a file")
+                    .frame(egui::Frame::NONE)
+                    .background_color(Color32::TRANSPARENT)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(f32::INFINITY),
+            );
+        },
+        |ui| flip = style::icon_button(ui, icon, hint, hidden).clicked(),
     );
-    if switch.inner {
+    if flip {
         hidden = !hidden;
         ui.data_mut(|d| d.insert_temp(hidden_id(), hidden));
         state.listed.clear();
-        state.found = None;
     }
     ui.add_space(4.0);
     let mut open_file = None;
@@ -840,25 +996,25 @@ pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize)
             style::paint_icon(ui, icon, chevron, 12.0, t.dim);
         }
         x += 16.0;
-        let icon = if is_dir {
-            if open { icons::FOLDER_OPEN } else { icons::FOLDER }
-        } else if is_markdown(path) {
-            icons::FILE_TEXT
-        } else {
-            icons::FILE_CODE
-        };
+        let icon = if is_dir { if open { icons::FOLDER_OPEN } else { icons::FOLDER } } else { file_icon(path) };
         let tint = if is_dir { t.dim } else { kind_color(path, &t) };
         style::paint_icon(ui, icon, egui::Rect::from_center_size(egui::pos2(x + 7.0, mid), egui::vec2(14.0, 14.0)), 14.0, tint);
         x += 22.0;
         let mut right = rect.right() - 8.0;
         let font = egui::TextStyle::Body.resolve(ui.style());
         let small = egui::TextStyle::Small.resolve(ui.style());
-        let counts = changed.iter().find(|(p, _, _)| p == path).map(|(_, a, r)| (*a, *r));
-        // Written whole (no lines counted, as a new file): the folders' dot, not "+0 −0".
-        if counts.is_some_and(|(a, r)| a + r == 0) || (counts.is_none() && is_dir && changed.iter().any(|(p, _, _)| p.starts_with(path))) {
-            ui.painter().circle_filled(egui::pos2(right - 3.0, mid), 3.0, t.yellow.gamma_multiply(0.8));
+        let counts = changed.iter().find(|c| c.0 == path).map(|(_, a, r, by)| (*a, *r, by));
+        // A folder that holds a changed file: a dot. The file: its lines, or who wrote it when they are not counted.
+        if counts.is_none() && is_dir && changed.iter().any(|c| c.0.starts_with(path)) {
+            ui.painter().circle_filled(egui::pos2(right - 3.0, mid), 2.5, t.dim);
             right -= 12.0;
-        } else if let Some((a, r)) = counts {
+        } else if let Some((0, 0, by)) = counts {
+            let words = if by.is_empty() { "changed".to_owned() } else { format!("by {by}") };
+            let g = ui.painter().layout_no_wrap(words, small.clone(), t.dim);
+            right -= g.size().x;
+            ui.painter().galley(egui::pos2(right, mid - g.size().y / 2.0), g, t.dim);
+            right -= 6.0;
+        } else if let Some((a, r, _)) = counts {
             for (text, color) in [(format!("−{r}"), t.red), (format!("+{a}"), t.green)] {
                 let g = ui.painter().layout_no_wrap(text, small.clone(), color);
                 right -= g.size().x;
@@ -873,16 +1029,21 @@ pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize)
     ui.spacing_mut().item_spacing.y = 0.0;
     let filter = state.filter.trim().to_owned();
     if !filter.is_empty() {
-        // Walked again when the words change, or now and then; not every frame.
-        let fresh = state.found.as_ref().is_some_and(|(f, h, at, _)| *f == filter && *h == hidden && now - at < REFIND);
-        if !fresh {
-            state.found = Some((filter.clone(), hidden, now, find(folder, &filter, hidden)));
+        // Walked on a thread when the words change, or now and then: a large repository takes seconds. `mine` in the
+        // key: what a walk stopped halfway found is not the answer when the same words come back.
+        use std::sync::atomic::Ordering::Relaxed;
+        if state.searched != filter {
+            state.searched.clone_from(&filter);
+            SEARCH.fetch_add(1, Relaxed);
         }
-        let found = state.found.as_ref().map(|f| f.3.clone()).unwrap_or_default();
-        if found.is_empty() {
-            ui.label(RichText::new("No file by that name.").small().color(t.dim));
+        let (mine, root, words) = (SEARCH.load(Relaxed), folder.to_path_buf(), filter.clone());
+        let walk = move || find(&root, &words, hidden, WALK_MAX, || SEARCH.load(Relaxed) == mine);
+        let found = super::from_disk(ui.ctx(), ("find", folder, &filter, hidden, mine), REFIND, walk);
+        if found.as_ref().is_none_or(Vec::is_empty) {
+            let said = if found.is_some() { "No file by that name." } else { "Looking…" };
+            ui.label(RichText::new(said).small().color(t.dim));
         }
-        for path in found {
+        for path in found.unwrap_or_default() {
             let rel = path.strip_prefix(folder).unwrap_or(&path).to_string_lossy().replace('\\', "/");
             if row(ui, 0, &path, &rel, false, false).clicked() {
                 open_file = Some(path);
@@ -972,6 +1133,9 @@ mod tests {
         let mut page = FilePage::open(path.clone(), dir.clone(), None);
         assert_eq!(page.buffer, "one\ntwo\n");
         page.buffer.push_str("three\n");
+        let pages = [page];
+        assert!(super::unsaved_in(&pages, &dir) && !super::unsaved_in(&pages, &dir.join("other")));
+        let [mut page] = pages;
         page.save(0.0, false);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\r\ntwo\r\nthree\r\n");
         assert!(!page.dirty());
@@ -1013,5 +1177,17 @@ mod tests {
         assert_eq!(language(Path::new("run.ps1")), Some("sh"));
         assert_eq!(language(Path::new("notes.txt")), None);
         assert!(is_markdown(Path::new("README.md")));
+    }
+
+    #[test]
+    fn a_search_looks_in_the_near_folders_first() {
+        let root = std::env::temp_dir().join(format!("pier-find-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("z/deep")).unwrap();
+        std::fs::write(root.join("a/Target.txt"), "").unwrap();
+        (0..30).for_each(|i| std::fs::write(root.join(format!("z/deep/{i}")), "").unwrap());
+        assert_eq!(super::find(&root, "target", false, 10, || true), [root.join("a/Target.txt")]);
+        assert!(super::find(&root, "target", false, 10, || false).is_empty(), "the words changed: it stops");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

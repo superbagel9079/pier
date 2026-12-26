@@ -152,8 +152,8 @@ fn live_resume_session() {
 
     let resume = [&args[..], &["--session".into(), file.to_string_lossy().into_owned()]].concat();
     let (mut p, mut t) = (Process::spawn(&resume, || {}).unwrap(), Transcript::default());
-    p.send(&Command::GetMessages).unwrap();
-    pump(&mut p, &mut t, &|t| t.supervised() && t.entries().iter().any(|e| e.text == "Session resumed."), 30);
+    p.send(&Command::GetEntries).unwrap();
+    pump(&mut p, &mut t, &|t| t.supervised() && t.entries().iter().any(|e| e.text == "Conversation opened again."), 30);
     assert!(t.entries().iter().any(|e| e.kind == Kind::User && e.text.contains("zebra-42")), "history: {:#?}", t.entries());
 
     p.send(&prompt("What was the code word? Reply with it only.")).unwrap();
@@ -315,7 +315,7 @@ fn is_alive(pid: u32) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
 }
 
-/// A name given in Pier is confirmed by Pi, written to the session file, and shown by Resume.
+/// A name given in Pier is confirmed by Pi, written to the session file, and shown in the sidebar.
 #[test]
 #[ignore = "calls a real, paid model: set PIER_TEST_MODEL and run with --ignored"]
 fn live_session_name_reaches_resume() {
@@ -342,7 +342,7 @@ fn live_session_name_reaches_resume() {
     let listed = pier::pi::sessions::list(&cwd, 50);
     let title = listed.iter().find(|s| s.path.file_name() == file.file_name()).map(|s| s.title.clone());
     let _ = std::fs::remove_file(&file); // test session, not the user's
-    assert_eq!(title.as_deref(), Some(name.as_str()), "Resume shows the name");
+    assert_eq!(title.as_deref(), Some(name.as_str()), "the sidebar shows the name");
 }
 
 /// After an answer, Pi's session stats give a context gauge (percent of a known window) and a cost.
@@ -407,7 +407,7 @@ fn live_diff_preview_and_edit_patch() {
         assert!(t.answer(&a.id, true));
         pump(&mut p, &mut t, &|t| t.state() == State::Completed && t.approvals().is_empty(), 60);
         if a.title == "Allow edit?" {
-            let patched = t.entries()[before..].iter().find(|e| e.text == "edit → ok").and_then(|e| e.diff.clone());
+            let patched = t.entries()[before..].iter().find_map(|e| e.diff.clone());
             assert!(patched.as_deref().is_some_and(|d| d.contains("-beta") && d.contains("+gamma")), "{:#?}", &t.entries()[before..]);
         }
     }
@@ -660,15 +660,15 @@ fn live_permission_modes() {
     ws.tabs[0].submit();
     run(&mut ws, &|t| users(t) == 1 && t.t.state() == State::Completed && !t.busy());
     assert!(dir.join("a.txt").exists(), "written without asking: {:#?}", ws.tabs[0].t.entries());
-    assert!(ws.tabs[0].t.entries().iter().any(|e| e.text.ends_with("→ allowed (Accept edits)")));
+    assert!(ws.tabs[0].t.entries().iter().any(|e| e.text.starts_with("Allowed by Accept edits")));
 
     ws.tabs[0].set_mode("plan");
-    run(&mut ws, &|t| t.mode() == Some("Plan (read-only)"));
+    run(&mut ws, &|t| t.mode() == Some("Plan"));
     ws.tabs[0].input = "Use the write tool to create the file b.txt containing: y. If refused, just say so.".into();
     ws.tabs[0].submit();
     run(&mut ws, &|t| users(t) == 2 && t.t.state() == State::Completed && !t.busy());
     assert!(!dir.join("b.txt").exists(), "plan mode refused the write");
-    assert!(ws.tabs[0].t.entries().iter().any(|e| e.text.ends_with("→ denied (Plan (read-only))")));
+    assert!(ws.tabs[0].t.entries().iter().any(|e| e.text.starts_with("Refused in Plan mode")));
 
     // Switching during a run: the command runs at once, it does not wait in the queue.
     ws.tabs[0].input = "Count from 1 to 3000 in words, one per line. Use no tools.".into();
@@ -719,7 +719,7 @@ fn live_allowlist() {
     ws.tabs[0].submit();
     run(&mut ws, &|t| !t.t.approvals().is_empty() || done(1)(t));
     assert!(ws.tabs[0].t.approvals().is_empty(), "git status is allowed: no dialog");
-    assert!(ws.tabs[0].t.entries().iter().any(|e| e.text.ends_with("→ allowed (allowlist)")), "{:#?}", ws.tabs[0].t.entries());
+    assert!(ws.tabs[0].t.entries().iter().any(|e| e.text.starts_with("Allowed command")), "{:#?}", ws.tabs[0].t.entries());
 
     ws.tabs[0].input = "Use the bash tool to run exactly: git status; echo pier-probe. Do nothing else, do not retry.".into();
     ws.tabs[0].submit();

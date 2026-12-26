@@ -249,6 +249,20 @@ impl GalleyCache {
     /// Must be called once per frame to clear the [`Galley`] cache.
     pub fn flush_cache(&mut self) {
         let current_generation = self.generation;
+        // Pier: a galley its caller keeps instead of asking for it each frame stays, with its paragraphs: an edit in a
+        // long file then lays out one line, not all of them.
+        let mut kept = Vec::new();
+        for cached in self.cache.values_mut() {
+            if cached.last_used != current_generation && Arc::strong_count(&cached.galley) > 1 {
+                cached.last_used = current_generation;
+                kept.extend(cached.children.clone());
+            }
+        }
+        for child in kept.iter().flat_map(|children| children.iter()) {
+            if let Some(cached) = self.cache.get_mut(child) {
+                cached.last_used = current_generation;
+            }
+        }
         self.cache.retain(|_key, cached| {
             cached.last_used == current_generation // only keep those that were used this frame
         });

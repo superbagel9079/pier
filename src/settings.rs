@@ -17,7 +17,7 @@ pub enum Theme {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Look {
-    /// pier-interface's own: Pier dark / Pier light, tints instead of frames, the text colour as accent.
+    /// Pier dark / Pier light: tints instead of frames, the text colour as accent.
     Pier,
     /// Neutral greys, flat buttons, hairline borders.
     Graphite,
@@ -25,7 +25,7 @@ pub enum Look {
     Paper,
     /// Blue-black, one violet accent.
     Midnight,
-    // Editors' palettes, as pier-interface lists them; each with its own light or dark sibling.
+    // Editors' palettes, each with its own light or dark sibling.
     Nord,
     Catppuccin,
     Gruvbox,
@@ -43,7 +43,7 @@ pub enum Look {
     Flexoki,
 }
 
-/// The soft light behind the window: pier-interface's gradient styles.
+/// The soft light behind the window.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Gradient {
@@ -155,7 +155,9 @@ pub struct Settings {
     pub flash_when_approval: bool,
     /// Windows does not sleep while Pi works.
     pub keep_awake: bool,
-    /// An unanswered approval is denied after this many seconds; 0: never.
+    /// An unanswered approval is denied after this many seconds; 0: never. "autoDenySecs", its first name in the file,
+    /// is not read: every file saved then holds the old default, one minute.
+    #[serde(rename = "denyAfterSecs")]
     pub auto_deny_secs: u64,
     pub restore_points_days: u64,
     pub renderer: Renderer,
@@ -212,7 +214,7 @@ impl Default for Settings {
             flash_when_done: true,
             flash_when_approval: true,
             keep_awake: true,
-            auto_deny_secs: 60,
+            auto_deny_secs: 0,
             restore_points_days: 30,
             renderer: Renderer::Wgpu,
             accent: None,
@@ -244,7 +246,7 @@ pub const RESTORE_DAYS: [u64; 3] = [7, 30, 90];
 pub const LOG_DAYS: [u64; 3] = [1, 7, 30];
 
 /// The auto-deny delay new Pi processes get (they read it from `PIER_APPROVAL_TIMEOUT_MS`); set from the settings.
-pub static APPROVAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
+pub static APPROVAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `wrap_files`, where the file view reads it and its toggle changes it (the app saves the change).
 pub static WRAP_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -259,7 +261,7 @@ impl Settings {
 }
 
 pub fn path() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("settings.json")
+    crate::files::data_dir().join("settings.json")
 }
 
 /// No file: the defaults. A broken file: the defaults and the error to show; the file is copied aside first, as the
@@ -274,7 +276,7 @@ pub fn load(path: &Path) -> (Settings, Option<String>) {
             }
             (s, None)
         }
-        Err(e) => (Settings::default(), Some(e)),
+        Err(e) => (Settings::default(), Some(e.why)),
     }
 }
 
@@ -286,13 +288,13 @@ pub fn save_changes(path: &Path, before: &Settings, now: &Settings) -> Result<()
     };
     // A file Pier cannot read whole (one value it does not know) is replaced: `load` has copied it aside.
     let good = |m: &serde_json::Map<String, serde_json::Value>| Settings::deserialize(serde_json::Value::Object(m.clone())).is_ok();
-    let mut file = crate::files::read_json::<serde_json::Map<_, _>>(path).ok().flatten().filter(good).unwrap_or_else(|| now.clone());
+    let file = match crate::files::read_json::<serde_json::Map<_, _>>(path) {
+        Err(e) if e.held => return Err(format!("settings not saved: {}", e.why)),
+        read => read.ok().flatten(),
+    };
+    let mut file = file.filter(good).unwrap_or_else(|| now.clone());
     file.extend(now.into_iter().filter(|(k, v)| before.get(k) != Some(v)));
     write(path, &file)
-}
-
-pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
-    write(path, settings)
 }
 
 fn write(path: &Path, settings: &impl Serialize) -> Result<(), String> {
@@ -316,12 +318,15 @@ mod tests {
         let p = dir.join("settings.json");
         assert_eq!(load(&p), (Settings::default(), None), "no file: defaults, no error");
 
-        let s = Settings { theme: Theme::Light, auto_deny_secs: 0, renderer: Renderer::OpenGl, ..Default::default() };
-        save(&p, &s).unwrap();
+        let s = Settings { theme: Theme::Light, auto_deny_secs: 120, renderer: Renderer::OpenGl, ..Default::default() };
+        write(&p, &s).unwrap();
         assert_eq!(load(&p), (s, None));
 
         std::fs::write(&p, r#"{"textSize":125,"fromANewerPier":true}"#).unwrap();
         assert_eq!(load(&p).0, Settings { text_size: 125, ..Default::default() });
+
+        std::fs::write(&p, r#"{"autoDenySecs":60}"#).unwrap();
+        assert_eq!(load(&p).0.auto_deny_secs, 0, "the old default, saved in every file, is not a choice");
 
         std::fs::write(&p, "\u{feff}{\"textSize\":110}").unwrap();
         assert_eq!(load(&p).0.text_size, 110, "a byte order mark first (PowerShell 5.1) is read");
@@ -346,7 +351,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
         let start = Settings::default();
-        save(&p, &start).unwrap();
+        write(&p, &start).unwrap();
         save_changes(&p, &start, &Settings { text_size: 90, ..start.clone() }).unwrap();
         save_changes(&p, &start, &Settings { wrap_files: !start.wrap_files, ..start.clone() }).unwrap();
         assert_eq!(load(&p).0, Settings { text_size: 90, wrap_files: !start.wrap_files, ..start.clone() });

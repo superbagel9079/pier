@@ -22,6 +22,18 @@ struct Stored {
     looks: Vec<Look>,
 }
 
+impl Stored {
+    /// One place per folder, however it was written.
+    fn once_each(&mut self) {
+        let mut seen: Vec<PathBuf> = Vec::new();
+        self.order.retain(|f| {
+            let new = !seen.iter().any(|s| same(s, f));
+            seen.push(f.clone());
+            new
+        });
+    }
+}
+
 /// How a project shows in Pier. Pier's own: Pi and the folder never see it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Look {
@@ -130,17 +142,11 @@ impl Projects {
     pub fn load(file: PathBuf) -> Self {
         let mut stored: Stored = crate::files::read_json(&file)
             .unwrap_or_else(|e| {
-                crate::diag::error(crate::diag::Source::Pier, e);
+                crate::diag::error(crate::diag::Source::Pier, e.why);
                 None
             })
             .unwrap_or_default();
-        // One place per folder, however it was written.
-        let mut seen: Vec<PathBuf> = Vec::new();
-        stored.order.retain(|f| {
-            let new = !seen.iter().any(|s| same(s, f));
-            seen.push(f.clone());
-            new
-        });
+        stored.once_each();
         publish(&stored.looks);
         Self { file, stored }
     }
@@ -151,7 +157,7 @@ impl Projects {
         if !p.stored.opened.is_empty() {
             let opened = std::mem::take(&mut p.stored.opened);
             p.stored.folded.extend(opened);
-            p.save();
+            p.change(|_| ());
         }
         p
     }
@@ -161,24 +167,27 @@ impl Projects {
         let known = |p: &Path, order: &[PathBuf]| order.iter().position(|o| same(o, p));
         let new: Vec<PathBuf> = present.iter().filter(|p| known(p, &self.stored.order).is_none()).cloned().collect();
         if !new.is_empty() {
-            let mut order = new;
-            order.append(&mut self.stored.order);
-            self.stored.order = order;
-            self.save();
+            self.change(|s| {
+                let mut order = new;
+                order.append(&mut s.order);
+                s.order = order;
+                s.once_each();
+            });
         }
         let mut out: Vec<PathBuf> = present.to_vec();
-        out.sort_by_key(|p| known(p, &self.stored.order));
+        out.sort_by_cached_key(|p| known(p, &self.stored.order));
         out
     }
 
     /// Puts `folder` just before `before` (at the end when `None`).
     pub fn move_before(&mut self, folder: &Path, before: Option<&Path>) {
-        let order = &mut self.stored.order;
-        let Some(from) = order.iter().position(|o| same(o, folder)) else { return };
-        let moved = order.remove(from);
-        let to = before.and_then(|b| order.iter().position(|o| same(o, b))).unwrap_or(order.len());
-        order.insert(to, moved);
-        self.save();
+        self.change(|s| {
+            let order = &mut s.order;
+            let Some(from) = order.iter().position(|o| same(o, folder)) else { return };
+            let moved = order.remove(from);
+            let to = before.and_then(|b| order.iter().position(|o| same(o, b))).unwrap_or(order.len());
+            order.insert(to, moved);
+        });
     }
 
     /// Whether the user unfolded (`Some(true)`) or folded the project; `None` if they never did.
@@ -200,7 +209,7 @@ impl Projects {
         self.stored.folded.retain(|f| !same(f, folder));
         let list = if open { &mut self.stored.opened } else { &mut self.stored.folded };
         list.push(folder.to_path_buf());
-        self.save();
+        self.change(|_| ());
     }
 
     pub fn pinned(&self) -> &[Pin] {
@@ -213,49 +222,60 @@ impl Projects {
 
     /// Pins the conversation (its title kept fresh if already pinned), or unpins it with `on` false.
     pub fn pin(&mut self, pin: Pin, on: bool) {
-        let at = self.stored.pinned.iter().position(|p| same(&p.file, &pin.file));
-        match (at, on) {
-            (Some(i), true) if self.stored.pinned[i].title != pin.title => self.stored.pinned[i].title = pin.title,
-            (None, true) => self.stored.pinned.push(pin),
-            (Some(i), false) => {
-                self.stored.pinned.remove(i);
+        self.change(|s| {
+            let at = s.pinned.iter().position(|p| same(&p.file, &pin.file));
+            match (at, on) {
+                (Some(i), true) => s.pinned[i].title = pin.title,
+                (None, true) => s.pinned.push(pin),
+                (Some(i), false) => {
+                    s.pinned.remove(i);
+                }
+                (None, false) => {}
             }
-            _ => return,
-        }
-        self.save();
+        });
     }
 
     /// Gives `look.folder` that look (a plain one takes its own away).
     pub fn set_look(&mut self, look: Look) {
-        let at = self.stored.looks.iter().position(|l| same(&l.folder, &look.folder));
-        match at {
-            Some(i) if look.is_plain() => {
-                self.stored.looks.remove(i);
+        self.change(|s| {
+            s.looks.retain(|l| !same(&l.folder, &look.folder));
+            if !look.is_plain() {
+                s.looks.push(look);
             }
-            Some(i) => self.stored.looks[i] = look,
-            None if look.is_plain() => return,
-            None => self.stored.looks.push(look),
-        }
+        });
         publish(&self.stored.looks);
-        self.save();
     }
 
     /// Takes `folder` out of the list, its pinned conversations too (its look is kept, for when it comes back).
     pub fn forget(&mut self, folder: &Path) {
-        self.stored.pinned.retain(|p| !same(&p.folder, folder));
-        self.stored.order.retain(|f| !same(f, folder));
         self.stored.opened.retain(|f| !same(f, folder));
         self.stored.folded.retain(|f| !same(f, folder));
-        self.save();
+        self.change(|s| {
+            s.pinned.retain(|p| !same(&p.folder, folder));
+            s.order.retain(|f| !same(f, folder));
+        });
     }
 
-    /// A write failure only costs the arrangement next time.
-    fn save(&self) {
-        if let Some(dir) = self.file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    /// Makes `change` to the list as the file has it now, and saves: another Pier window may have pinned or moved
+    /// something since. What is folded stays this window's own. A failed write only costs the change next time.
+    fn change(&mut self, change: impl FnOnce(&mut Stored)) {
+        let on_disk = crate::files::read_json::<Stored>(&self.file);
+        let held = matches!(&on_disk, Err(e) if e.held);
+        if let Ok(Some(mut s)) = on_disk {
+            s.once_each();
+            (s.opened, s.folded) = (std::mem::take(&mut self.stored.opened), std::mem::take(&mut self.stored.folded));
+            self.stored = s;
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.stored) {
-            let _ = crate::files::write_atomic(&self.file, &bytes);
+        change(&mut self.stored);
+        let save = || {
+            if held {
+                return Err(std::io::Error::other("another program holds it"));
+            }
+            self.file.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+            crate::files::write_atomic(&self.file, &serde_json::to_vec_pretty(&self.stored)?)
+        };
+        if let Err(e) = save() {
+            crate::diag::error(crate::diag::Source::Pier, format!("projects not saved: {e}"));
         }
     }
 }
@@ -279,6 +299,36 @@ mod tests {
         p.set_open(&a, false);
         let p = Projects::load(file.clone());
         assert_eq!((p.open_state(&a), p.open_state(&b)), (Some(false), None), "folding is kept");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_pins() {
+        let file = std::env::temp_dir().join(format!("pier-two-windows-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let a = PathBuf::from("C:/a");
+        let (mut one, mut two) = (Projects::load(file.clone()), Projects::load(file.clone()));
+        two.pin(Pin { file: "C:/s.jsonl".into(), folder: a.clone(), title: "s".into() }, true);
+        one.arrange(std::slice::from_ref(&a));
+        one.set_open(&a, true);
+        let now = Projects::load(file.clone());
+        assert_eq!((now.pinned().len(), now.open_state(&a)), (1, Some(true)));
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_list_another_program_holds_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::env::temp_dir().join(format!("pier-held-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let a = PathBuf::from("C:/a");
+        Projects::load(file.clone()).pin(Pin { file: "C:/s.jsonl".into(), folder: a.clone(), title: "s".into() }, true);
+        // Deleting shared, not reading: the file can be replaced though it cannot be read.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(4).open(&file).unwrap();
+        Projects::load(file.clone()).arrange(&[a]);
+        drop(held);
+        assert_eq!(Projects::load(file.clone()).pinned().len(), 1);
         let _ = std::fs::remove_file(&file);
     }
 

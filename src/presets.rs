@@ -1,9 +1,8 @@
 //! Session presets: a name plus Pi launch options, read from `%APPDATA%\pier\presets.json`.
 
+use crate::pi::config::THINKING;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-
-const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Written on first "Edit presets…", so the file has a shape to copy.
 const STARTER: &str = r#"[
@@ -56,9 +55,9 @@ impl Preset {
             return Err("a preset has no name".into());
         }
         if let Some(t) = &self.thinking
-            && !THINKING_LEVELS.contains(&t.as_str())
+            && !THINKING.contains(&t.as_str())
         {
-            return Err(format!("\"{}\": unknown thinking level \"{t}\" (values: {})", self.name, THINKING_LEVELS.join(", ")));
+            return Err(format!("\"{}\": unknown thinking level \"{t}\" (values: {})", self.name, THINKING.join(", ")));
         }
         if let Some(d) = &self.cwd
             && !d.is_absolute()
@@ -75,7 +74,7 @@ impl Preset {
 }
 
 pub fn path() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("presets.json")
+    crate::files::data_dir().join("presets.json")
 }
 
 /// No file yet = no presets. A broken file is an error to show, never silently skipped.

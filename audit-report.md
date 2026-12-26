@@ -335,3 +335,246 @@ Tout le code relu par zones, chaque problème vérifié dans le code avant d'êt
 - Rare : un message refusé pendant que Pi finit un tour peut laisser l'onglet « occupé » jusqu'à sa fermeture.
 
 **Non vérifié** : rien n'a été essayé dans la vraie fenêtre ni avec un vrai modèle (agents, reprise après erreur). Tests, captures et lecture du code seulement.
+
+## 10. Troisième audit (24 décembre 2026)
+
+Tout le programme a été relu, zone par zone : `src/`, `extension/`, `build.rs`, les fichiers de projet et les passages « Pier: » de `vendor/`. Un problème n'est listé que s'il a résisté à une tentative de le prouver faux. « Rejoué » veut dire que le problème a été reproduit avec de vrais fichiers, un vrai dépôt git ou un faux Pi. Le tableau des 740 points vérifiés est dans `audit-checklist.md`.
+
+### 10.1 Critique, corrigé
+
+| Problème et scénario | Où | Correction | Preuve |
+|---|---|---|---|
+| La même conversation ouverte dans deux fenêtres : la seconde efface les messages de la première (rejoué, 4 messages perdus). | `src/pi/sessions.rs:64`, `src/workspace/tab/mod.rs` | Une conversation est réservée par une fenêtre ; l'autre dit où elle est ouverte. | Test `a_conversation_is_held_by_one_window_at_a_time` |
+| Restaurer un point écrasait des fichiers que l'annulation ne contenait pas : fichier ignoré depuis, dossier remplacé, dossier lié hors du projet (rejoué). | `src/checkpoint.rs:341` | Ce qui n'est pas dans l'annulation est laissé en place et nommé. | Tests `restore_never_writes_over…`, `restore_leaves_the_folder_behind_a_junction_alone` |
+| Fusionner un agent qui avait créé son propre dépôt git : son travail était supprimé avec sa copie (rejoué). | `src/git.rs:108` | La fusion est refusée et la copie gardée. | Test `an_agents_own_repository_is_not_lost_by_a_merge` |
+| Maj+Entrée envoyait le message au lieu d'aller à la ligne. | `src/app/composer.rs:27`, `src/app/new_page.rs` | Une seule règle pour les deux zones de saisie, qui suit aussi le réglage Ctrl+Entrée. | Tests `shift_enter_makes_a_line_and_enter_sends`, `the_setting_that_sends_with_ctrl_enter…` |
+| Une image SVG énorme fermait Pier ; une image SVG pouvait aussi lire un fichier du réseau. | `src/attach.rs:185` | Taille bornée, aucun fichier extérieur lu. | Test `an_svg_too_big_or_naming_another_file_is_made_safe` |
+| Un dossier reçu avec un faux `npx.cmd`, `git.exe`, etc. : le programme se lançait dès l'ouverture, sans question (rejoué). | `src/pi/process.rs`, `src/addons.rs:354` | Pi ne démarre pas dans un tel dossier et dit quel fichier retirer ; le serveur du navigateur démarre ailleurs. | Test `pi_does_not_start_in_a_folder_that_plants_a_program` |
+| Le navigateur de Pi pouvait écraser un fichier du projet en y enregistrant une page, même en mode Plan (rejoué). | `extension/pier-approvals.ts:404` | Enregistrer dans un fichier demande ; refusé en Plan. | `extension/check.mjs` |
+
+### 10.2 Important, corrigé
+
+**Travail et messages**
+- Un message refusé pendant que Pi finit un tour laissait l'onglet « occupé » : le message revient dans la zone de saisie (`src/workspace/tab/mod.rs:602`, test `a_message_pi_never_started_on_comes_back_when_stopped`).
+- Un message envoyé juste après Stop disparaissait (`src/workspace/tab/mod.rs:111`, test `a_message_sent_while_pi_is_stopping_stays_in_the_editor`).
+- « Fork from here » prenait le mauvais message après une compaction (`src/workspace/tab/checkpoints.rs:92`).
+- Une image réduite par Pi coupait le message de son point de restauration (test `a_message_whose_picture_pi_made_smaller_keeps_its_checkpoint`).
+- Fermer un onglet ou Pier perdait un message non envoyé : Pier demande (`src/app/mod.rs:150` et `:936`, test `closing_a_conversation_with_an_unsent_message_asks`).
+- Échap sur New conversation, ou une page ouverte par Pi, effaçait le brouillon (test `a_message_written_on_the_new_page_is_never_lost`).
+- Un fichier joint avant de changer de dossier était cherché dans le mauvais projet (`src/app/new_page.rs`, test).
+- Une note de Changes se perdait en cliquant une autre ligne (`src/app/review.rs`).
+- `projects.json` et l'archive : un fichier illisible un instant était pris pour vide, puis écrasé ; deux fenêtres effaçaient leurs épingles (`src/files.rs:49`, `src/projects.rs`, tests `two_windows_keep_each_others_pins`, `a_list_another_program_holds…`). L'écriture attend maintenant le disque (`src/files.rs:14`).
+- Points de restauration : un verrou laissé par un plantage les arrêtait pour toujours ; un seul fichier occupé faisait tout échouer ; un `.gitignore` placé au-dessus du dossier n'était pas suivi (`src/checkpoint.rs:263`, `:428`, trois tests).
+- Agents : la fusion prenait la branche et non ce que l'agent avait sorti ; une copie que git ne connaît plus ne pouvait pas être supprimée (`src/git.rs:108`, `:152`, deux tests).
+- Agents : un agent était coupé s'il compactait après une erreur ; passer en Plan ne l'atteignait pas (`extension/pier-agents.ts:477`, `:390`, `check.mjs`).
+
+**Sécurité**
+- En « Accept edits », Pi pouvait écrire sans demander des fichiers exécutés plus tard : `.husky`, crochets git, `npx.cmd` (`extension/pier-approvals.ts:179`, `check.mjs`).
+- Le ✓ de la colonne de droite autorisait une commande coupée, ou une modification qu'on ne voyait pas (`src/app/info.rs:391`, test `a_command_is_never_cut_where_it_is_allowed`).
+- Une autorisation restait invisible derrière la page Changes (`src/app/mod.rs`, test).
+- Deux fenêtres partageaient le profil du navigateur : il ne démarrait que dans une (`src/app/browser.rs:383`).
+- Un chemin de copie avec `..` pouvait sortir du dossier des agents (`src/session/agents.rs:167`, test).
+- Le journal gardait huit sortes de clés de plus (`src/diag.rs:330`). Les clés tapées sont masquées à l'écran (`src/app/addons_page.rs`).
+- Ouvrir dans l'Explorateur le lien d'un programme le lançait : il est montré dans son dossier (`src/app/mod.rs:64`, test `a_program_is_shown_in_its_folder_and_not_run`).
+- RUSTSEC : 1 674 avis comparés aux 600 paquets, aucune faille. Deux paquets « unsound » non utilisés sous Windows ou à la compilation seulement (`glib` 0.18.5, `rand` 0.7.3) ; trois non entretenus (`fxhash`, `proc-macro-error`, `zbus`).
+
+**Réglages**
+- Un double clic supprimait un serveur MCP ; un formulaire se vidait en changeant de page ; modifier un fournisseur remplaçait son type d'API ; un `models.json` avec commentaires semblait vide (`src/app/addons_page.rs`, `src/app/settings_page.rs`, `settings_page/roles.rs`).
+- Une commande MCP avec des espaces était mal coupée ; une compétence à moitié installée restait (`src/addons.rs`, deux tests).
+
+### 10.3 Mineur, corrigé
+
+- **Panneau étroit** : boutons d'un message long, « Deny », barre de recherche, palette et onglet de fichier sortaient du cadre (`src/app/transcript_view.rs`, `approvals.rs`, `search.rs`, `palette.rs`, `panes.rs:58` ; trois tests).
+- **Fenêtre à 640 points** : les commandes des réglages couvraient leur explication ; Everywhere et Updates dépassaient ; « Ready » était coupé en deux sur Health (`src/app/style.rs:1670`, captures `narrow-*.png`).
+- **Barre latérale** : cachée, elle ne revient plus quand la fenêtre rétrécit (`src/app/mod.rs:677`, test).
+- **Clavier** : Entrée prenait la mauvaise ligne d'un menu filtré ; les flèches faisaient quitter un curseur ; Échap et Ctrl+W agissaient sur la conversation cachée par Changes ; contour visible sur les boutons qui n'en avaient pas (quatre tests).
+- **Lecture** : couleurs du code trop pâles en thème clair (2,1:1, maintenant 4,5:1, `src/app/style.rs:297`) ; lignes longues de Changes avec « … » et texte entier au survol ; « Starting Pi… » séparé de son cercle ; textes de tailles différentes sur la même ligne de base.
+- **États** : « No model yet » s'affichait quand Pi ne répondait pas ; la recherche des réglages ne trouvait pas une page par son nom (test) ; un même dossier écrit `C:/x` et `C:\x` comptait pour deux.
+- **Markdown** : un bloc HTML se collait au titre suivant (test).
+
+### 10.4 Points connus au départ
+
+Tous ceux de la liste sont corrigés, sauf les valeurs hors échelle (voir 10.6).
+
+### 10.5 Mesures
+
+Même banc avant et après, en version finale : `cargo test --release --bin pier frame_cost -- --ignored --nocapture`. Médiane / 95 % / maximum, en ms par image. Le but est 4 ms.
+
+| Cas | Avant | Après |
+|---|---|---|
+| Conversation courte | 0,43 / 0,53 / 0,75 | 0,44 / 0,51 / 0,69 |
+| 2 000 messages | 0,62 / 0,76 / 0,94 | 0,50 / 0,71 / 1,21 |
+| 10 onglets, 3 panneaux | 0,54 / 0,75 / 1,22 | 0,51 / 0,73 / 1,10 |
+| Changes, 10 000 lignes | 3,91 / 4,12 / 4,79 | 1,35 / 1,63 / 4,02 |
+| Une ligne de 1 Mo | 18,99 / 19,70 / 20,31 | 0,19 / 0,22 / 0,57 |
+| Markdown, 5 000 lignes | 3,15 / 3,52 / 7,35 | 1,27 / 1,38 / 7,03 |
+| Code Rust, 5 000 lignes | 5,39 / 5,68 / 319,60 | 0,89 / 1,50 / 322,62 |
+| Frappe dans ce fichier | 20,77 / 21,72 / 322,98 | 17,98 / 19,70 / 322,59 |
+| Redimensionner, 2 000 messages | 0,88 / 1,01 / 1,85 | 0,88 / 0,98 / 2,29 |
+
+Les écarts de quelques centièmes sont du bruit : seuls la page Changes, la ligne de 1 Mo, le Markdown et le code ont vraiment gagné. Le maximum du Markdown et du code est la première image, à l'ouverture. La frappe dans un gros fichier de code reste au-dessus du but.
+
+Le banc a d'abord été corrigé : il comptait deux images à la fois et l'arbre d'accessibilité des tests. Les chiffres de la section 1 ne se comparent donc pas à ceux-ci. La recherche de fichiers se fait sur un fil à part : 78 ms pour 100 000 fichiers, sans bloquer la fenêtre. Déplier un dossier de 10 000 fichiers coûte 3,5 ms par image.
+
+Une de mes corrections avait rendu la frappe dans un gros fichier plus lente (318 ms par lettre). Je l'ai vue à la mesure et réparée (`vendor/epaint/src/text/galley_cache.rs:252`).
+
+### 10.6 Ce qui reste
+
+**À décider (habitude ou style)**
+- Demander avant « Sign out » ; demander avant de quitter quand Pi travaille.
+- Une clé de serveur MCP est en clair dans `mcp.json`, c'est le format de Pi. La fiche le dit, mais pas qu'un `.pi/mcp.json` de projet peut partir dans git.
+- Espacements 10, 14, 18, 20 et textes de 11 à 13 points hors échelle : les remplacer change l'aspect de presque tous les écrans.
+- Colonne de lecture de 860 points, environ 120 caractères par ligne.
+- Un bouton pour revenir au dernier message, un signe quand on survole la zone de saisie avec un fichier, F6 pour changer de zone.
+
+**Reste, sans gravité**
+- Fichier de code de 5 000 lignes : environ 320 ms à l'ouverture, une fois, puis 18 ms par lettre tapée. Il faudrait ne recolorer que les lignes changées.
+- `auth.json` est écrit sans le verrou de Pi : deux écritures au même instant sont possibles, mais très peu probables.
+- Une commande ajoutée par l'utilisateur à la liste blanche garde ses options dangereuses (`rg --pre`).
+- Le journal des autorisations garde les commandes sans masquer les clés, et n'est jamais vidé (`src/session/journal.rs:85`).
+- Lecteur d'écran : les champs n'ont que leur texte d'exemple comme nom, les dialogues n'ont pas de nom.
+
+### 10.7 Relecture de mes corrections
+
+Trois relectures à froid de tout le changement, chacune sur une partie. Elles ont trouvé des défauts dans mes propres corrections ; chacun a été vérifié dans le code, puis corrigé.
+
+| Problème | Gravité | Correction | Preuve |
+|---|---|---|---|
+| Trois panneaux côte à côte à exactement 1 020 points de large (ou empilés à 660 de haut) : Pier plantait. | critique | `src/app/panes.rs:42` | Test `panes_fit_a_room_of_exactly_their_least_size` (rejoué : échoue avant) |
+| Un `.gitignore` qui contient `*` au-dessus du projet : les points de restauration étaient vides, sans le dire. | important | `src/checkpoint.rs:101` | Test `a_home_folder_kept_in_git_hides_nothing…` (rejoué) |
+| Un motif retiré d'un `.gitignore` au-dessus du projet : restaurer supprimait le fichier qu'il cachait. | important | `src/checkpoint.rs:341`, le fichier est gardé et nommé | Même test |
+| Après « Fork from here », l'original restait réservé : « ouverte dans une autre fenêtre », à tort. | important | `src/workspace/tab/mod.rs:289` | Test `a_fork_lets_the_original_go…` (rejoué) |
+| Fenêtre étroite : un fichier ou une page du navigateur cachait l'autorisation demandée, refusée ensuite faute de réponse. | important | `src/app/panes.rs:722` | Test `an_approval_brings_its_conversation_back…` (rejoué) |
+| Tab vers la zone de saisie d'un autre panneau : Alt+Y et le collage visaient encore le premier. | important | `src/app/panes.rs:748` | Test `the_keyboard_in_another_panes_editor…` (rejoué) |
+| La page Updates se redessinait sans fin. | important | `src/app/updates_page.rs` | Test `rows_of_different_widths_settle` (rejoué) |
+| Faux `taskkill`, `uvx`, `docker`, etc. non reconnus ; un agent lancé dans un sous-dossier n'était pas protégé. | important | `src/pi/process.rs:150`, `extension/pier-agents.ts`, `pier-approvals.ts` | `check.mjs` |
+| Taille minimale de la fenêtre renvoyée à chaque réglage changé, à l'ancienne taille de texte. | important | `src/app/style.rs:2258`, une fois par taille, jamais en plein écran | Relecture |
+| La liste des fichiers changés recalculait tous les chemins pour chaque modification. | important | `src/app/info.rs:457` | Relecture |
+| « Sign in » visait un mauvais serveur pour un dépôt en `http://` ; Push ne pouvait plus ouvrir la connexion de git. | mineur | `src/app/git_view.rs`, `src/git.rs`, `src/updates.rs` | Test `web_address` complété ; la fenêtre de connexion n'a pas été essayée |
+| Recherche de fichiers interrompue prise pour « aucun résultat » ; texte d'Add-ons effacé pendant une installation ; avis d'image affiché sur tous les projets ; fournisseur enregistré affiché en retard ; mise en page d'un fichier caché gardée en mémoire ; relance restée armée après une fermeture annulée. | mineur | `files_view.rs`, `addons_page.rs`, `projects_page.rs`, `settings_page.rs`, `mod.rs` | Relecture |
+
+« Rejoué » : la correction a été retirée un instant, le test a échoué, puis elle a été remise.
+
+**Reste de cette relecture** : un faux `python.exe` à la racine d'un projet n'empêche pas Pi de démarrer (des projets honnêtes ont un `python.bat` à cet endroit), donc un serveur MCP lancé par `python` reste exposé.
+
+### 10.8 Vérifications
+
+Sur le code final, après la relecture :
+
+- Tests : 155 (cœur) et 75 (fenêtre) réussis, aucun échec.
+- `cargo fmt --check` et `cargo clippy --all-targets -- -D warnings` : rien à signaler.
+- `extension/check.mjs` : tout passe.
+- Les 10 tests de captures passent ; 92 images diffèrent de celles d'avant l'audit et la liste des écarts a été relue. Les panneaux et Updates ont été regardés de nouveau après la relecture.
+- `icons_are_level` : passe.
+- Version finale construite : `target/release/pier.exe`, 22,2 Mo.
+
+**Non vérifié** : rien n'a été essayé dans la vraie fenêtre ni avec un vrai modèle, pour ne rien ouvrir sur ton écran. Le lecteur d'écran, le zoom à 200 %, le temps de démarrage et le vrai temps d'affichage n'ont pas été mesurés. `sitepoint.com` a refusé la lecture (erreur 403).
+
+## 11. Grande passe d'amélioration (25 décembre 2026)
+
+Sept lots de fonctions, cinq lots de nettoyage, puis une relecture par dix relecteurs sous cinq angles (données, autorisations, clavier et fluidité, écrans, code).
+
+### 11.1 Trouvé par la relecture et corrigé
+
+| Constat | Où |
+|---|---|
+| Un message pas encore lu par Pi était perdu si la conversation ou Pier se fermait. | `src/left.rs`, `src/workspace/mod.rs` |
+| Deux fenêtres Pier effaçaient l'une à l'autre leurs messages gardés. | `src/left.rs` |
+| « Open again » perdait le retour en arrière d'une restauration. | `src/workspace/tab/checkpoints.rs` |
+| Restaurer était possible pendant que Pi travaillait dans un dossier au-dessus ou au-dessous. | `src/workspace/mod.rs` |
+| Les agents d'un dossier parent, ou d'un sous-dossier refusé, partaient sans demander. | `extension/pier-agents.ts` |
+| Entrée sur « Delete… » répondait aussi à la question « Delete? ». | `src/app/sidebar.rs` |
+| Sous une question, une recherche ou une image, Ctrl+W et les touches d'autorisation agissaient encore. | `src/app/mod.rs` |
+| Échap arrêtait Pi au lieu de fermer la liste `/` ou `@`. | `src/app/composer.rs` |
+| Après Ctrl+Tab, aucune zone n'avait le clavier. | `src/app/mod.rs` |
+| « Discard » sur une copie ne disait rien d'un fichier modifié et pas enregistré. | `src/app/git_view.rs` |
+| La page Changes affichait un fichier hors du projet par un lien. | `src/app/review.rs` |
+| Deux tests écrivaient dans `%APPDATA%\pier` et dans le dossier des sessions de Pi. | `src/files.rs`, `src/pi/config.rs` |
+
+### 11.2 Mesures (version finale, sans fenêtre)
+
+| Cas | Médiane | 95 % |
+|---|---|---|
+| Conversation courte | 0,43 ms | 0,53 ms |
+| 2 000 messages | 0,76 ms | 0,89 ms |
+| 10 onglets, 3 panneaux | 0,58 ms | 0,81 ms |
+| Diff de 10 000 lignes | 1,18 ms | 1,38 ms |
+| Taper dans un fichier de 5 000 lignes | 18,25 ms | 18,93 ms |
+
+À 240 Hz, une image dispose de 4,2 ms : seul le dernier cas dépasse. Ouvrir ce même fichier coûte une image de 240 ms.
+
+### 11.3 Vérifications
+
+- 202 tests (cœur) et 161 (fenêtre) réussis, aucun échec. `fmt`, `clippy` et `extension/check.mjs` : rien à signaler.
+- Les 24 tests d'images et d'alignement passent. Une partie des images a été regardée, pas toutes.
+
+**Non vérifié** : la vraie fenêtre, un vrai modèle, les notifications, le navigateur intégré, une vraie connexion et une vraie mise à jour.
+
+### 11.4 Ce qui reste
+
+- Après « Discard copy », les conversations de la copie ne se retrouvent plus dans Pier. Les fichiers de Pi restent sur le disque.
+- « Open again » ne reprend pas les outils ni les consignes d'un preset.
+- L'attente « Pi travaille encore » ne voit pas une deuxième fenêtre Pier.
+- Une réponse de plus de 60 Ko en cours d'écriture peut dépasser 4 ms par image.
+
+### 11.5 Réponses en style « Rangé »
+
+- Étapes serrées, `+` et `−` au bout de la ligne du fichier, raison d'un échec visible sans clic, une seule ligne sous la réponse.
+- La relecture a trouvé 15 défauts, dont 4 plus anciens que ce changement : tous sont corrigés, sauf un seulement noté dans le code (les tests de la fenêtre gardent le vrai dossier de Pier par défaut). Le principal : déplier une série avec un échec faisait sauter la réponse d'environ 140 points d'un coup. Un test le vérifie image par image.
+- Les tests n'écrivent plus de fausses erreurs dans le journal de l'utilisateur.
+- 203 tests (cœur) et 165 (fenêtre) réussis.
+
+### 11.6 Les demandes d'accord attendent sans limite
+
+- Nouveau réglage par défaut. Il est lu sous le nom `denyAfterSecs` : l'ancien, `autoDenySecs`, contenait « une minute » dans tous les fichiers déjà enregistrés.
+- « Stop » retire la demande aussitôt. Avant, Pi restait bloqué jusqu'à la réponse ou la fin de la minute (vérifié avec le vrai Pi 1.11 et un faux modèle local).
+- Un fichier modifié pendant l'attente n'est pas écrasé par une écriture acceptée ensuite.
+- La demande d'un agent arrêté disparaît. Une demande vue puis laissée est rappelée une fois, quand l'utilisateur regarde ailleurs.
+- Le PC peut se mettre en veille quand Pi ne fait qu'attendre.
+- Limite connue : avec l'outil `codemode` de Pi (éteint par défaut), une demande dont le script a expiré reste affichée jusqu'à la réponse ou la fin du travail. Rien ne s'exécute sans accord.
+- 205 tests (cœur) et 165 (fenêtre) réussis.
+
+### 11.7 Commandes reliées par `&&`
+
+- Elles passent sans demander quand chaque partie est déjà autorisée. `;`, `|`, `||`, `&` et les redirections demandent toujours.
+- Exception : une commande qui peut changer l'effet de la suivante (`cd`, `export`, `printf`, `mv`…) fait demander la chaîne.
+- Vérifié en rejouant les contournements trouvés par la relecture, puis 1 500 chaînes acceptées dans Git Bash et PowerShell 5.1. PowerShell 7 n'est pas installé ici : non essayé.
+- Trou plus ancien, corrigé : `cp -t../out x` sortait du projet sans demander.
+- Limite connue : un lien apporté par `git checkout` ou `tar` au début d'une chaîne n'est pas vu avant la suite.
+
+### 11.8 Mots changés dans une modification
+
+- Quand une ligne en remplace une autre, les mots différents ont un fond plus fort, lisible dans les 18 thèmes.
+- Pas de marque : autant de lignes retirées qu'ajoutées est nécessaire (100 au plus d'affilée) ; une ligne presque toute nouvelle ou de plus de 2 000 octets n'est pas comparée. Très changée, elle est marquée d'un seul bloc.
+- Relecture : une ligne très dense coûtait jusqu'à 15 ms, les emojis étaient coupés en deux, la dernière ligne d'un fichier sans retour final n'était pas marquée. Corrigé, avec un test pour chacun.
+- Fluidité : environ 0,25 ms de plus par image sur 10 000 lignes ; 2 à 3 ms pour des rangées de nombres toutes changées.
+- Défaut plus ancien, corrigé : loin dans une conversation, une modification ouverte ne montrait que trois lignes.
+- 208 tests (cœur) et 166 (fenêtre) réussis.
+
+### 11.9 Texte de Pi qui coule
+
+- La réponse avance mot par mot au lieu de sauter par paquets. Un paquet est affiché au plus 0,2 s après son arrivée ; son dernier mot, s'il est coupé, attend sa fin.
+- Rien quand les animations sont coupées. 30 images par seconde au plus quand une autre fenêtre a le clavier.
+- Un lien en cours d'écriture montre ses mots, sans crochets ni adresse.
+- Relecture : un mot déjà lu disparaissait un instant, et un texte sans espaces (chinois, longue adresse) restait caché tant que Pi écrivait. Corrigé, avec un test qui échouait avant.
+- 2,1 millions de débuts de réponse au hasard : aucune erreur.
+- Limites connues : l'étoile d'un mot en italique et le code d'une image se voient environ un dixième de seconde. Une réponse de plus de 300 lignes en cours d'écriture coûte environ 4 ms par image, dont 0,4 ms pour l'effet.
+- 208 tests (cœur) et 170 (fenêtre) réussis.
+
+### 11.10 Longues réponses allégées
+
+- Seuls les blocs visibles d'une réponse sont dessinés ; la hauteur des autres est gardée. Vaut aussi une fois la réponse finie.
+- Réponse de 300 lignes, ancien et nouveau code mesurés l'un après l'autre : 1,9 ms par image devient 1,0 ms pendant que Pi écrit (images lentes : 3,5 ms devient 2,5 ms) ; 1,5 ms devient 0,33 ms en défilant une fois finie.
+- Relecture, corrigé avec un test pour chacun : un décalage de 6 points en revenant à la fin, un saut après un changement de police, le menu d'un lien qui se fermait et les cellules choisies d'un tableau oubliées hors de l'écran, et un ralentissement des longs aperçus de fichiers quand un menu est ouvert.
+- Comparé image par image à l'ancien code sur plus de 20 000 images (défilement, largeurs, polices, deux panneaux, repli) : aucun décalage vertical en trop.
+- Gain au passage : deux tableaux identiques dans une réponse ne se confondent plus.
+- Limites connues : un bloc de code de 300 lignes compte comme un seul morceau et garde son coût (3,8 ms, images lentes 6 ms). Un lecteur d'écran ne reçoit plus que la partie visible d'une réponse, comme pour le reste de la conversation.
+- 208 tests (cœur) et 176 (fenêtre) réussis.
+
+### 11.11 Fenêtre étroite
+
+- Le nom d'un fichier ouvert passait sous « Source » : les boutons sont placés d'abord, le nom prend la place qui reste, et les modes ont leur propre ligne quand ils ne tiennent pas.
+- Même défaut corrigé ailleurs : Accounts, Models, System (Health et Updates), Add-ons, instructions d'un projet, pied de la palette.
+- Un test cherche des mots dessinés l'un sur l'autre dans les pages de réglages, un fichier, une conversation, Changes, la palette et deux panneaux, de 427 à 1200 points de large. Pas couverts : la vue Git et la connexion à un compte.
+- Le nom du langage d'un bloc de code n'est plus collé au bord droit.
+- 208 tests (cœur) et 177 (fenêtre) réussis.

@@ -1,28 +1,24 @@
-// Self-check of pier-approvals.ts: `node --experimental-strip-types extension/check.mjs` (Node 22+).
-// Drives the extension's handlers with a fake Pi and checks the structured message the approval dialog would get.
+// Self-check of Pier's three extensions: `node --experimental-strip-types extension/check.mjs` (Node 22+).
+// Drives their handlers and tools with a fake Pi, no model called.
 "use strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Inside Pi, `@earendil-works/pi-coding-agent` maps to Pi's own copy. Here, point it at the installed Pi (newest release),
-// or at the package PIER_PI_PACKAGE names (its dist/index.js), as CI does.
-const releases = join(process.env.USERPROFILE ?? homedir(), ".pi/agent/install/releases");
-const pkg = process.env.PIER_PI_PACKAGE ?? (existsSync(releases) ? readdirSync(releases) : [])
-  .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-  .map((v) => join(releases, v, "node_modules/@earendil-works/pi-coding-agent/dist/index.js"))
-  .find(existsSync);
-if (!pkg) {
-  console.log("FAIL Pi install not found under", releases);
-  process.exit(1);
-}
+// Inside Pi, `@earendil-works/pi-coding-agent` maps to Pi's own copy. Here, point it at the Pi in use (the installer's
+// current version), or at the package PIER_PI_PACKAGE names (its dist/index.js), as CI does.
+const install = join(process.env.USERPROFILE ?? homedir(), ".pi/agent/install");
+const inUse = () => readFileSync(join(install, "current-version"), "utf8").trim();
+const pkg = process.env.PIER_PI_PACKAGE ?? join(install, "releases", inUse(), "node_modules/@earendil-works/pi-coding-agent/dist/index.js");
+console.log("Pi", JSON.parse(readFileSync(join(dirname(pkg), "../package.json"), "utf8")).version);
 const piUrl = JSON.stringify(pathToFileURL(pkg).href);
 register(
   "data:text/javascript," +
     encodeURIComponent(
-      `export async function resolve(s, c, next) { return s === "@earendil-works/pi-coding-agent" ? { url: ${piUrl}, shortCircuit: true } : next(s, c); }`,
+      `export async function resolve(s, c, next) { return s === "@earendil-works/pi-coding-agent" ? { url: ${piUrl}, shortCircuit: true } : next(s, s === "typebox" || s.startsWith("@earendil-works/pi-ai") ? { ...c, parentURL: ${piUrl} } : c); }`,
     ),
 );
 
@@ -31,6 +27,7 @@ const allowDir = mkdtempSync(join(tmpdir(), "pier-allow-"));
 process.env.PIER_ALLOWLIST = join(allowDir, "allowlist.json");
 writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: [] }));
 
+process.env.PIER_APPROVAL_TIMEOUT_MS = "60000"; // read once, as it loads
 const mod = await import(new URL("./pier-approvals.ts", import.meta.url));
 const handlers = {};
 const commands = {};
@@ -58,11 +55,30 @@ const check = (ok, what) => {
   console.log(ok ? "ok  " : "FAIL", what);
 };
 
+// What the extensions use of Pi is in Pi's own types: a name changed or gone in a new Pi shows here, not in a conversation.
+// shortcut: the names only, not what they take or give; run tsc on the extensions once the project has TypeScript.
+const typesOf = (file, kind) => {
+  const types = readFileSync(join(dirname(pkg), "core", file), "utf8").replaceAll("\r", "");
+  return new RegExp(`(?:interface|class) ${kind}\\b[^]*?\\n}`).exec(types)?.[0] ?? "";
+};
+const sources = ["approvals", "agents", "models"].map((n) => readFileSync(new URL(`./pier-${n}.ts`, import.meta.url), "utf8")).join("\n");
+for (const [used, types] of [
+  [/\bpi\.(\w+)/g, typesOf("extensions/types.d.ts", "ExtensionAPI")],
+  [/\bpi\.on\("(\w+)"/g, typesOf("extensions/types.d.ts", "ExtensionAPI")],
+  [/\bctx\.(\w+)/g, typesOf("extensions/types.d.ts", "ExtensionContext")],
+  [/\bctx\.ui\??\.(\w+)/g, typesOf("extensions/types.d.ts", "ExtensionUIContext")],
+  [/\bregistry\.(\w+)/g, typesOf("model-registry.d.ts", "ModelRegistry")],
+]) {
+  const names = new Set([...sources.matchAll(used)].map((m) => m[1]));
+  const gone = [...names].filter((n) => !new RegExp(`\\b${n}["?(<:]`).test(types));
+  check(names.size > 0 && gone.length === 0, `Pi has ${[...names].join(", ")}${gone.length ? ` (not: ${gone.join(", ")})` : ""}`);
+}
+
 // Pier's auto-deny setting, from the environment.
-check(mod.approvalTimeout(undefined) === 60000, "no setting: 60 s");
+check(mod.approvalTimeout(undefined) === undefined, "no setting: waits for the user");
 check(mod.approvalTimeout("120000") === 120000, "setting in ms is used");
 check(mod.approvalTimeout("0") === undefined, "0: never auto-deny");
-check(mod.approvalTimeout("soon") === 60000 && mod.approvalTimeout("-5") === 60000 && mod.approvalTimeout(" ") === 60000, "invalid: 60 s");
+check(["soon", "-5", " ", "Infinity"].every((s) => mod.approvalTimeout(s) === undefined), "invalid: waits for the user");
 
 /** Runs the tool_call handler; returns the dialog title, the parsed structured message and the handler's result. */
 async function call(toolName, input, answer = false, where = cwd) {
@@ -135,15 +151,17 @@ check(r.env.outsideGuessed === true && r.title === "Allow bash?", "shell targets
 r = await call("read", { path: "x" });
 check(r.title === null && r.result === undefined, "built-in read: no dialog");
 // Pier's browser: looking at the page passes (and Pier is told); clicking, another server's tool, or a look-alike ask.
-async function browse(tool) {
+async function browse(tool, input = {}) {
   let asked = false;
   let told = null;
   const ctx = { cwd, ui: { confirm: async () => ((asked = true), false), notify: (m) => (told = JSON.parse(m)) } };
-  const result = await handlers.tool_call({ toolName: tool, input: {} }, ctx);
+  const result = await handlers.tool_call({ toolName: tool, input }, ctx);
   return { asked, told, result };
 }
 let b = await browse("mcp__pier_browser__browser_snapshot");
 check(!b.asked && b.result === undefined && b.told?.auto === "allowed", "Pier's browser, reading the page: no dialog");
+b = await browse("mcp__pier_browser__browser_snapshot", { filename: "src/main.rs" });
+check(b.asked && b.result?.block === true, "Pier's browser, saving the page over a file: asks");
 b = await browse("mcp__pier_browser__browser_click");
 check(b.asked && b.result?.block === true, "Pier's browser, clicking: asks");
 b = await browse("mcp__other__browser_snapshot");
@@ -182,6 +200,22 @@ const boom = await handlers.tool_call(
 );
 check(boom?.block === true, "an error in the dialog blocks the call");
 
+// Stop ends a call that waits for an answer.
+const stopCall = new AbortController();
+const untilStopped = (title, message, opts) => new Promise((done) => opts.signal.addEventListener("abort", () => done(false)));
+const waits = handlers.tool_call({ toolName: "bash", input: { command: "x" } }, { cwd, signal: stopCall.signal, ui: { confirm: untilStopped } });
+setTimeout(() => stopCall.abort(), 50);
+check((await waits)?.reason === "The user refused this.", "Stop ends a request that waits, and the call does not run");
+
+// Pi is told whether the user refused or nobody answered. Pier says no one second before Pi's 60 s.
+r = await call("bash", { command: "x" });
+check(r.result?.reason === "The user refused this.", "a refusal is said as one");
+const now = Date.now;
+const lateNo = async () => ((Date.now = () => now() + 59_000), false);
+const late = await handlers.tool_call({ toolName: "bash", input: { command: "x" } }, { cwd, ui: { confirm: lateNo } });
+Date.now = now;
+check(late?.block === true && late.reason.includes("did not answer in time"), "nobody answered: blocked, and not said as a refusal");
+
 // Diff previews for write and edit, in a throwaway folder.
 const NL = String.fromCharCode(10);
 const work = mkdtempSync(join(tmpdir(), "pier-check-"));
@@ -191,6 +225,29 @@ check(e.diff?.includes("+hello") && e.diff.includes("+world") && e.detail === "n
 writeFileSync(join(work, "old.txt"), ["a", "b", "c", ""].join(NL));
 e = await inWork("write", { path: "old.txt", content: ["a", "B", "c", ""].join(NL) });
 check(e.diff?.includes("-b") && e.diff.includes("+B") && !e.diff.includes("-a"), "write, existing file: only the changed line");
+// Changed by someone else while the card waited: not written over.
+const changedMeanwhile = async (toolName, input) => {
+  const confirm = async () => (writeFileSync(join(work, "old.txt"), ["a", "b", "c", "mine", ""].join(NL)), true);
+  const said = await handlers.tool_call({ toolName, input }, { cwd: work, ui: { confirm } });
+  writeFileSync(join(work, "old.txt"), ["a", "b", "c", ""].join(NL));
+  return said;
+};
+const over = await changedMeanwhile("write", { path: "old.txt", content: "x" });
+check(over?.block === true && over.reason.includes("changed while"), "a write allowed after its file changed is not done");
+const beside = await changedMeanwhile("edit", { path: "old.txt", edits: [{ oldText: "b", newText: "B" }] });
+check(beside === undefined, "an edit still is: it only replaces the text it finds");
+// Pi's write says nothing of what it changed: its result gets the diff Pier shows, allowed by the user or by the mode.
+const writeOf = async (id, path, isError = false, content = "new" + NL) => {
+  const ctx = { cwd: work, ui: { confirm: async () => true, notify() {}, setStatus() {} } };
+  await handlers.tool_call({ toolName: "write", toolCallId: id, input: { path, content } }, ctx);
+  return (await handlers.tool_result({ toolName: "write", toolCallId: id, isError }))?.details.patch;
+};
+check((await writeOf("w1", "added.txt"))?.includes("@@ -0,0 ") && (await writeOf("w2", "old.txt")).includes("-b"), "write: its result has the diff");
+check((await writeOf("w3", "old.txt", true)) === undefined, "a write that failed: no diff");
+check((await writeOf("w5", "packed.js", false, "x".repeat(300_000))) === undefined, "a very long line written: its diff is not saved");
+await commands["pier-mode"].handler("accept-edits", { ui: { setStatus() {} } });
+check((await writeOf("w4", "old.txt"))?.includes("+new"), "write in Accept edits: its result has the diff too");
+await commands["pier-mode"].handler("supervised", { ui: { setStatus() {} } });
 e = await inWork("write", { path: "old.txt", content: ["a", "b", "c", ""].join(NL) });
 check(e.diff?.startsWith("(same content") && e.detail.includes('"content"'), "write, same content: said so, and the input is shown in full");
 writeFileSync(join(work, "crlf.txt"), ["one", "two", "three", ""].join(String.fromCharCode(13, 10)));
@@ -246,6 +303,12 @@ let m = await modeCall("write", { path: "notes.txt", content: "x" });
 check(m.result === undefined && !m.asked && m.auto?.auto === "allowed" && m.auto.detail === "notes.txt", "accept edits: write inside passes, told to Pier");
 m = await modeCall("edit", { path: String.raw`..\outside.txt`, edits: [] });
 check(m.result?.block === true && m.asked, "accept edits: an edit outside the folder still asks");
+for (const path of [".husky/post-index-change", ".husky/_/pre-commit", "tools/hooks/pre-commit", "npx.cmd", "GIT.EXE", "pwsh.exe", "sub/taskkill.exe", "uvx.cmd"]) {
+  m = await modeCall("write", { path, content: "x" });
+  check(m.asked, `accept edits: ${path}, which a later command would run, still asks`);
+}
+m = await modeCall("write", { path: "scripts/build.cmd", content: "x" });
+check(!m.asked, "accept edits: an ordinary script passes");
 m = await modeCall("bash", { command: "ls" });
 check(m.asked, "accept edits: bash still asks");
 toolSource = "extension";
@@ -257,8 +320,16 @@ m = await modeCall("write", { path: "notes.txt", content: "x" });
 check(m.result?.block === true && !m.asked && m.result.reason.includes("Plan mode") && m.auto?.auto === "denied", "plan: write refused without asking");
 m = await modeCall("read", { path: "x" });
 check(m.result === undefined && m.auto === null, "plan: built-in read still passes");
+b = await browse("mcp__pier_browser__browser_take_screenshot", { filename: "src/main.rs" });
+check(!b.asked && b.result?.block === true, "plan: Pier's browser saving to a file is refused");
+const heard = [];
+globalThis[Symbol.for("pier.mode.listeners")] = new Set([(mode) => heard.push(mode)]);
 await commands["pier-mode"].handler("everything", mctx);
-check(statuses.at(-1)?.[1] === "Plan (read-only)" && said.at(-1)?.includes("Unknown mode"), "unknown mode: refused, mode unchanged");
+await commands["pier-mode"].handler("plan", mctx);
+check(heard.join() === "plan", "a mode change is told to the agents at work, a wrong one is not");
+delete globalThis[Symbol.for("pier.mode.listeners")];
+await commands["pier-mode"].handler("everything", mctx);
+check(statuses.at(-1)?.[1] === "Plan" && said.at(-1)?.includes("Unknown mode"), "unknown mode: refused, mode unchanged");
 await handlers.session_start({}, mctx);
 m = await modeCall("bash", { command: "ls" });
 check(statuses.at(-1)?.[1] === "Supervised" && m.asked, "a new session starts supervised");
@@ -267,8 +338,8 @@ check(statuses.at(-1)?.[1] === "Supervised" && m.asked, "a new session starts su
 await commands["pier-mode"].handler("supervised", mctx);
 rmSync(process.env.PIER_ALLOWLIST);
 m = await modeCall("bash", { command: "git status" });
-check(!m.asked && m.auto?.mode === "allowlist", "no allowlist file yet: the read-only defaults apply (git status)");
-writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: ["git status", "cargo test", "ls"] }));
+check(!m.asked && m.auto?.mode === "allowed command", "no allowlist file yet: the read-only defaults apply (git status)");
+writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: ["git status", "cargo test", "ls", "cd", "export", "A=b", "cp", "mv", "printf", "echo"] }));
 const allowCases = [
   ["git status", true],
   ["git status -s", true],
@@ -290,6 +361,37 @@ const allowCases = [
   ["ls ~/.ssh", false],
   ["git status\nrm -rf ~", false],
   ["cargo test --output=x", false],
+  ["cp x src/y", true],
+  ["cp -t../out x", false],
+  ["cp src/../../x y", false],
+  ["cp main..x y", true],
+  // Joined by `&&`: each one allowed by itself.
+  ["cargo test && git status", true],
+  ["ls src&&git status -s  &&  cargo test", true],
+  ["cargo test && git log", false],
+  ["git log && cargo test", false],
+  ["git status &&", false],
+  ["&& git status", false],
+  ["git status && && ls", false],
+  ["git status &&& ls", false],
+  ["git status & ls", false],
+  ["git status || ls", false],
+  ["git status && ls; ls", false],
+  ["git status && ls > x", false],
+  ["git status &&\nls", false],
+  ["git status '&& ls'", false],
+  ["git status && ls ..", false],
+  ["ls && cp x .git/hooks/pre-commit", false],
+  ["cd src", true],
+  ["cd src && git status", false],
+  ["export GIT_EXTERNAL_DIFF=x && git status", false],
+  ["A=b && git status", false],
+  ["echo done && git status", true],
+  ["printf -v PATH bin", true],
+  ["printf -v PATH bin && git status", false],
+  ["mv d e", true],
+  ["mv d e && cp x e/link/pre-commit", false],
+  ["ls -OutVariable a && git status @a", false],
 ];
 for (const [command, passes] of allowCases) {
   m = await modeCall("bash", { command });
@@ -302,8 +404,10 @@ m = await modeCall("bash", { command: "git status" });
 check(m.asked, "allowlist: a shell tool replaced by an extension still asks");
 toolSource = "builtin";
 await commands["pier-mode"].handler("plan", mctx);
-m = await modeCall("bash", { command: "git status" });
-check(m.result?.block === true && !m.asked, "plan mode: even an allowed command is refused");
+for (const command of ["git status", "git status && ls"]) {
+  m = await modeCall("bash", { command });
+  check(m.result?.block === true && !m.asked, `plan mode: even an allowed command is refused (${command})`);
+}
 await commands["pier-mode"].handler("supervised", mctx);
 writeFileSync(process.env.PIER_ALLOWLIST, "{ broken");
 m = await modeCall("bash", { command: "git status" });
@@ -502,6 +606,190 @@ c = await call("pier_connect", { forge: "github", reason: "clone" });
 check(c.title !== null, "a pier_connect from elsewhere is asked like any tool");
 const refused = await tools.pier_connect.execute("t1", { forge: "bitbucket", reason: "x" }, undefined, undefined, { ui: {} });
 check(/Unknown forge/.test(refused.content[0].text), "an unknown forge is refused");
+
+// The model of each request: the next of its role when one runs out, never from a subscription to another one.
+const rolesDir = mkdtempSync(join(tmpdir(), "pier-roles-"));
+process.env.PIER_ROLES = join(rolesDir, "roles.json");
+writeFileSync(process.env.PIER_ROLES, JSON.stringify({
+  roles: {
+    scout: ["openai/limited", "openai/next"],
+    worker: ["anthropic/plan", "anthropic~work/plan", "openai/key"],
+    planner: ["openai/steady", "openai/next"],
+  },
+}));
+const models = await import(new URL("./pier-models.ts", import.meta.url));
+const routes = {};
+models.default({ on() {}, registerProvider() {}, registerVirtualModel: (m) => (routes[m.id] = m.route) });
+const modelRegistry = {
+  find: (provider, id) => ({ provider, id }),
+  hasConfiguredAuth: () => true,
+  isUsingOAuth: (m) => m.id === "plan",
+};
+const retry = async (role, model, errorMessage) => {
+  const [provider, id] = model.split("/");
+  const request = { reason: "retry", messages: [], failed: { model: { provider, id }, message: { errorMessage } } };
+  const chosen = (await routes[role](request, { modelRegistry })).model;
+  return `${chosen.provider}/${chosen.id}`;
+};
+check((await retry("scout", "openai/limited", "429 Too Many Requests")) === "openai/next", "a model at its limit: the next of its role");
+check((await retry("worker", "anthropic/plan", "usage limit reached")) === "openai/key", "a subscription at its limit: not another one of the same provider");
+check((await retry("planner", "openai/steady", "fetch failed: ECONNRESET")) === "openai/steady", "a network error: the same model again");
+check(
+  [["Your credit balance is too low", "has no credit left"], ["rate_limit_error", "hit its limit"], ["invalid x-api-key", "needs a new key or sign-in"], ["socket hang up", undefined]]
+    .every(([error, why]) => models.exhausted(error) === why),
+  "why a request failed: no credit, a limit, a refused key, or none of these",
+);
+rmSync(rolesDir, { recursive: true, force: true });
+
+// An agent at work, played by a fake Pi: it fails once, starts again (the role's next model), compacts in the middle
+// of its run, and goes on for longer than the wait after a failure. Meanwhile the user goes to Plan.
+const agentDir = mkdtempSync(join(tmpdir(), "pier-agent-check-"));
+const fakePi = join(agentDir, "fake-pi.mjs");
+writeFileSync(fakePi, `
+import { createInterface } from "node:readline";
+import { appendFileSync, writeFileSync } from "node:fs";
+const out = (o) => console.log(JSON.stringify(o));
+const usage = { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, totalTokens: 18, cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 } };
+const say = (stopReason, text) => out({ type: "message_end", message: { role: "assistant", stopReason, usage, content: [{ type: "text", text }] } });
+createInterface({ input: process.stdin }).on("line", (l) => {
+  const m = JSON.parse(l);
+  if (m.type === "abort") process.exit(0);
+  if (m.type === "extension_ui_response") return say("stop", "answered " + m.confirmed), out({ type: "agent_settled" });
+  if (m.type !== "prompt") return;
+  appendFileSync(${JSON.stringify(join(agentDir, "seen.txt"))}, m.message.split("\\n")[0] + "\\n");
+  out({ type: "response", command: "prompt", success: true });
+  if (!m.message.startsWith("Task:")) return;
+  const task = m.message.slice(6).split("\\n")[0];
+  if (task === "hang") return;
+  if (task === "fail") return out({ type: "response", command: "prompt", success: false, error: "no key" });
+  if (task === "ask") return out({ type: "extension_ui_request", id: "q", method: "confirm", title: "Allow bash?", message: JSON.stringify({ pier: 1, tool: "bash" }) });
+  if (task !== "x") {
+    if (task === "args") return say("stop", process.argv.slice(2).join(" ")), out({ type: "agent_settled" });
+    if (task === "read") out({ type: "message_end", message: { role: "toolResult", toolCallId: "t1", isError: true, content: [{ type: "text", text: "a whole file" }] } });
+    if (task.startsWith("write")) writeFileSync("made.txt", task);
+    if (task === "log") writeFileSync("made.log", task);
+    say("stop", task === "talk" ? "é".repeat(40_000) : "did " + task);
+    return out({ type: "agent_settled" });
+  }
+  say("error", "");
+  out({ type: "agent_settled" });
+  setTimeout(() => out({ type: "agent_start" }), 100);
+  setTimeout(() => { say("toolUse", "half"); out({ type: "compaction_start" }); out({ type: "compaction_end" }); }, 200);
+  setTimeout(() => { say("stop", "all done"); out({ type: "agent_settled" }); }, 4000);
+}).on("close", () => process.exit(0));
+`);
+let subagent;
+(await import(new URL("./pier-agents.ts", import.meta.url))).default({ on() {}, registerTool: (t) => (subagent = t) });
+process.env.PIER_APPROVALS_EXTENSION = fakePi;
+delete process.env.PIER_MODELS_EXTENSION;
+process.argv[1] = fakePi;
+await commands["pier-mode"].handler("accept-edits", mctx);
+setTimeout(() => commands["pier-mode"].handler("plan", mctx), 1000);
+const ran = await subagent.execute("1", { agent: "scout", task: "x" }, undefined, undefined, { cwd: agentDir, hasUI: false, ui: {} });
+check(ran.content[0].text === "all done", "an agent that compacts after a failure is not cut in the middle of its work");
+const told = readFileSync(join(agentDir, "seen.txt"), "utf8").trim().split("\n");
+check(told.join() === "/pier-mode accept-edits,Task: x,/pier-mode plan", "going to Plan reaches an agent already at work");
+/** The subagent tool, called with `params`. */
+const agents = (params, { signal, ui = {}, cwd = agentDir } = {}) =>
+  subagent.execute("a", params, signal, undefined, { cwd, hasUI: Boolean(ui.confirm), ui });
+const scout = (task) => ({ agent: "scout", task });
+const two = await agents({ tasks: [scout("one"), scout("two")] });
+check(
+  two.usage?.cost.total === 20 && two.usage.cost.output === 4 && two.usage.input === 20 && two.usage.totalTokens === 36,
+  "what the agents spent is given to Pi, for the conversation's total",
+);
+
+const read = (await agents(scout("read"))).details.results[0];
+check(
+  !JSON.stringify(read).includes("a whole file") && read.messages.some((m) => m.toolCallId === "t1" && m.isError),
+  "what an agent's tool returned is not sent again to Pier, only that it failed",
+);
+
+const long2 = (await agents({ tasks: [scout("talk"), scout("talk")] })).content[0].text;
+check(Buffer.byteLength(long2) < 52_000 && long2.split("read it whole in Pier").length === 3, "long answers side by side stay within one tool's size, and say they are cut");
+
+// Agents that may write, side by side in a repository: each in a copy of its own.
+process.env.LOCALAPPDATA = agentDir;
+const repo = join(agentDir, "repo");
+mkdirSync(repo);
+const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, encoding: "utf8" });
+git("init", "--quiet");
+writeFileSync(join(repo, ".gitignore"), "*.log\n");
+git("add", "-A");
+git("commit", "--quiet", "-m", "first");
+const worker = (task) => ({ agent: "worker", task });
+const wrote = await agents({ tasks: [worker("write 1"), worker("write 2")] }, { cwd: repo });
+const copies = wrote.details.results.map((x) => x.worktree?.path);
+check(
+  copies[0] !== copies[1] && copies.every((p, i) => readFileSync(join(p, "made.txt"), "utf8") === `write ${i + 1}`) && !existsSync(join(repo, "made.txt")),
+  "agents that write side by side each have a copy of the project",
+);
+check(copies.every((p) => wrote.content[0].text.includes(p)), "the model is told the folder that holds their changes");
+
+const idle = (await agents({ tasks: [worker("look"), worker("log")] }, { cwd: repo })).details.results;
+check(
+  !idle[0].worktree && git("worktree", "list").trim().split("\n").length === 4 && git("branch", "--list", "pier/*").trim().split("\n").length === 3,
+  "the copy of an agent that changed nothing goes away, with its branch",
+);
+check(existsSync(join(idle[1].worktree?.path ?? "", "made.log")), "a copy with a file git ignores stays");
+git("config", "status.showUntrackedFiles", "no");
+const [quiet] = (await agents({ tasks: [worker("write 3"), scout("one")] }, { cwd: repo })).details.results;
+check(existsSync(join(quiet.worktree?.path ?? "", "made.txt")), "a copy with a new file stays, even when git is set not to show new files");
+
+const args = (agent) => agents({ agent, task: "args" }).then((r) => r.content[0].text);
+check((await args("scout")).includes("--no-mcp") && !(await args("worker")).includes("--no-mcp"), "only an agent that can use MCP tools starts their servers");
+
+// One after the other, stopped, refused, and asking.
+let chained = await agents({ chain: [scout("one"), scout("after {previous}")] });
+check(chained.content[0].text === "did after did one", "a chain gives each agent the answer before it");
+chained = await agents({ chain: [scout("one"), scout("fail"), scout("three")] });
+check(chained.details.results.length === 2 && chained.isError && chained.content[0].text.includes("no key"), "a chain stops at the first agent that fails");
+const nine = await agents({ tasks: Array(9).fill(scout("one")) });
+check(nine.details.isError && nine.details.results.length === 0, "more than eight agents at once are refused");
+const nobody = await agents({ agent: "nobody", task: "one" });
+check(nobody.details.results[0].status === "failed" && nobody.content[0].text.includes('"scout"'), "an unknown agent: the known ones are named");
+const stop = new AbortController();
+setTimeout(() => stop.abort(), 1000);
+const stopped = await agents({ tasks: [scout("hang"), scout("hang")] }, { signal: stop.signal });
+check(stopped.details.results.every((x) => x.status === "aborted"), "Stop ends every agent at work");
+for (const answer of [true, false]) {
+  let shown;
+  const confirm = async (_title, message) => ((shown = JSON.parse(message)), answer);
+  const asked = await agents(scout("ask"), { ui: { confirm } });
+  check(shown.agent === "scout" && shown.tool === "bash" && asked.content[0].text === `answered ${answer}`, `an agent's request comes with its name, and its answer goes back (${answer})`);
+}
+check((await agents(scout("ask"))).content[0].text === "answered false", "an agent's request nobody can see is refused");
+
+// Pi itself calls a project with nothing but agents in its .pi trusted: only the user's own word lets them run unasked.
+process.env.PI_CODING_AGENT_DIR = join(agentDir, "pi");
+mkdirSync(process.env.PI_CODING_AGENT_DIR);
+mkdirSync(join(repo, ".pi/agents"), { recursive: true });
+writeFileSync(join(repo, ".pi/agents/own.md"), "---\nname: own\ndescription: the project's\n---\nDo it.");
+const own = async (file, content, cwd = repo) => {
+  if (file) writeFileSync(join(process.env.PI_CODING_AGENT_DIR, file), JSON.stringify(content));
+  let asked = false;
+  const ui = { confirm: async () => ((asked = true), false) };
+  const ctx = { cwd, hasUI: true, ui, isProjectTrusted: () => true };
+  await subagent.execute("p", { agent: "own", task: "one", agentScope: "project" }, undefined, undefined, ctx);
+  return asked;
+};
+check(await own(), "a project with only agents, never trusted: they ask");
+check(!(await own("settings.json", { defaultProjectTrust: "always" })), "Pi set to trust every project: its agents do not ask");
+rmSync(join(process.env.PI_CODING_AGENT_DIR, "settings.json"));
+check(!(await own("trust.json", { [repo]: true })), "a project the user trusted: its agents do not ask");
+// The agents may be those of a folder above the one trusted.
+const part = join(repo, "part");
+mkdirSync(part);
+check(await own("trust.json", { [part]: true }, part), "a folder trusted, not the project above it that holds the agents: they ask");
+check(!(await own("trust.json", { [repo]: true }, part)), "a folder of a trusted project: its agents do not ask");
+check(await own("trust.json", { [repo]: true, [part]: false }, part), "a folder the user refused in a trusted project: they ask");
+
+if (process.platform === "win32") {
+  writeFileSync(join(agentDir, "Git.cmd"), "");
+  const planted = await subagent.execute("2", { agent: "scout", task: "x" }, undefined, undefined, { cwd: agentDir, hasUI: false, ui: {} }).catch((e) => ({ content: [{ text: String(e) }] }));
+  check(planted.content[0].text.includes("holds Git.cmd"), "an agent does not start in a folder that plants a program");
+}
+rmSync(agentDir, { recursive: true, force: true });
 
 console.log(bad === 0 ? "all checks passed" : `${bad} check(s) failed`);
 process.exit(bad);

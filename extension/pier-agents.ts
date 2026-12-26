@@ -12,12 +12,14 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CONFIG_DIR_NAME, type ExtensionAPI, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, type ExtensionAPI, getAgentDir, parseFrontmatter, ProjectTrustStore, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
 const OUTPUT_CAP = 50 * 1024;
+// The end of what an agent's Pi wrote on stderr: the part that says why it failed.
+const STDERR_CAP = 8000;
 // Tools that change files: an agent with any of these (or with every tool) gets a worktree when run in parallel.
 const WRITERS = new Set(["write", "edit"]);
 
@@ -162,15 +164,15 @@ function projectAgentsDir(cwd: string): string | null {
 }
 
 /** Pier's agents, then the user's, then (when asked) the project's: a later one replaces an earlier of its name. */
-function discover(cwd: string, scope: Scope): { agents: AgentConfig[]; projectDir: string | null } {
+function discover(cwd: string, scope: Scope): AgentConfig[] {
 	const map = new Map<string, AgentConfig>();
-	const projectDir = projectAgentsDir(cwd);
 	if (scope !== "project") {
 		for (const a of BUILT_IN) map.set(a.name, a);
 		for (const a of agentsIn(path.join(getAgentDir(), "agents"), "user")) map.set(a.name, a);
 	}
-	if (scope !== "user" && projectDir) for (const a of agentsIn(projectDir, "project")) map.set(a.name, a);
-	return { agents: [...map.values()], projectDir };
+	const projectDir = scope === "user" ? null : projectAgentsDir(cwd);
+	if (projectDir) for (const a of agentsIn(projectDir, "project")) map.set(a.name, a);
+	return [...map.values()];
 }
 
 function finalOutput(messages: any[]): string {
@@ -189,11 +191,11 @@ function resultOutput(r: SingleResult): string {
 	return [r.errorMessage, r.stderr.trim(), finalOutput(r.messages)].filter((s) => s && s.trim()).join("\n\n") || "(no output)";
 }
 
-function capped(text: string): string {
-	if (Buffer.byteLength(text, "utf8") <= OUTPUT_CAP) return text;
-	let cut = text.slice(0, OUTPUT_CAP);
-	while (Buffer.byteLength(cut, "utf8") > OUTPUT_CAP) cut = cut.slice(0, -1);
-	return `${cut}\n\n[Output cut: the rest is in the tool's details.]`;
+function capped(text: string, cap = OUTPUT_CAP): string {
+	if (Buffer.byteLength(text, "utf8") <= cap) return text;
+	let cut = text.slice(0, cap);
+	while (Buffer.byteLength(cut, "utf8") > cap) cut = cut.slice(0, -1);
+	return `${cut}\n\n[Answer cut here: the user can read it whole in Pier.]`;
 }
 
 async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
@@ -213,6 +215,16 @@ function emptyUsage(): Usage {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
 }
 
+/** What the agents spent, in the shape Pi adds to the conversation's own total. */
+function spent(results: SingleResult[]) {
+	const sum = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+	for (const { usage } of results.flatMap((r) => r.messages)) {
+		for (const k of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) sum[k] += usage?.[k] ?? 0;
+		for (const k of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) sum.cost[k] += usage?.cost?.[k] ?? 0;
+	}
+	return sum;
+}
+
 function unstarted(agent: string, task: string, step: number | undefined, status: Status, errorMessage?: string): SingleResult {
 	return { agent, agentSource: "unknown", task, status, exitCode: null, messages: [], stderr: "", usage: emptyUsage(), errorMessage, step };
 }
@@ -227,9 +239,24 @@ function piInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
+/** Git by its whole path: by its name alone, Windows would run a `git.exe` the project holds. */
+function gitProgram(): string {
+	if (process.platform !== "win32") return "git";
+	const dirs = (process.env.PATH ?? "").split(";").map((d) => d.replace(/"/g, "").trim());
+	const found = dirs.filter((d) => path.isAbsolute(d)).map((d) => path.join(d, "git.exe")).find((p) => fs.existsSync(p));
+	if (!found) throw new Error("git is not installed");
+	return found;
+}
+
+/** A program there with the name of one that Pi or its tools start by name (`planted_program` in process.rs). */
+function plantedProgram(cwd: string): string | undefined {
+	const names = /^(npx|npm|node|git|gh|glab|tea|pwsh|powershell|bash|where|taskkill|uv|uvx|bun|bunx|deno|docker)\.(exe|com|cmd|bat)$/i;
+	return process.platform === "win32" ? fs.readdirSync(cwd).find((n) => names.test(n)) : undefined;
+}
+
 function git(cwd: string, args: string[]): Promise<string> {
 	return new Promise((resolve, reject) => {
-		execFile("git", args, { cwd, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => {
+		execFile(gitProgram(), args, { cwd, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => {
 			if (err) reject(new Error((stderr || String(err)).trim()));
 			else resolve(stdout.trim());
 		});
@@ -262,9 +289,31 @@ async function newWorktree(cwd: string, agent: string, index: number): Promise<{
 			continue;
 		}
 		const inside = path.relative(repo, path.resolve(cwd));
-		return { worktree: { path: dir, branch, base, repo }, cwd: inside && !inside.startsWith("..") ? path.join(dir, inside) : dir };
+		const at = inside && !inside.startsWith("..") ? path.join(dir, inside) : dir;
+		fs.mkdirSync(at, { recursive: true }); // a folder not committed yet is not in the worktree
+		return { worktree: { path: dir, branch, base, repo }, cwd: at };
 	}
 	return undefined;
+}
+
+/** Removes the copy of an agent that left nothing in it. One with a change, a commit or a file git ignores stays, for
+ *  the user to merge or discard. Returns whether it is gone. */
+async function removedUnused({ path: dir, branch, base, repo }: Worktree): Promise<boolean> {
+	try {
+		const left = await git(dir, ["status", "--porcelain", "--untracked-files=normal", "--ignored"]);
+		const at = await git(dir, ["rev-parse", "HEAD", branch]);
+		if (left || at.split(/\s+/).some((commit) => commit !== base)) return false;
+		await git(repo, ["worktree", "remove", dir]);
+		await git(repo, ["branch", "-D", branch]);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Who to tell when the user changes the mode: the agents at work. */
+function modeListeners(): Set<(mode: string) => void> {
+	return ((globalThis as any)[Symbol.for("pier.mode.listeners")] ??= new Set());
 }
 
 /** The conversation's permission mode, as Pier's approval extension last set it (it shares this Pi process). */
@@ -279,6 +328,231 @@ interface Run {
 	available: AgentConfig[];
 	cwd: string;
 	worktree?: Worktree;
+}
+
+/** The command line of an agent's Pi, and the folder of its prompt file, to remove after. */
+async function agentArgs(agent: AgentConfig, defaults: Run["defaults"], approvals: string) {
+	const args = ["--mode", "rpc", "--no-session", "-e", approvals];
+	// Pier's accounts and roles: the agent's role has a model of its own (pier/worker…), with the next when one runs out.
+	const models = process.env.PIER_MODELS_EXTENSION;
+	if (models && fs.existsSync(models)) args.push("-e", models);
+	const role = models ? pierRole(agent.name) : undefined;
+	const model = agent.model ?? role ?? defaults.model;
+	if (model) args.push("--model", model);
+	if (!agent.model && defaults.thinking) args.push("--thinking", defaults.thinking);
+	if (agent.tools?.length) args.push("--tools", agent.tools.join(","));
+	// None of its tools can reach an MCP server: Pi would still start them all, and wait up to 10 s for Pier's browser.
+	if (agent.tools?.length && !agent.tools.some((t) => /mcp|codemode|tool_search|\*|^[+-]/.test(t))) args.push("--no-mcp");
+	let promptDir: string | undefined;
+	if (agent.systemPrompt.trim()) {
+		promptDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pier-agent-"));
+		const file = path.join(promptDir, `prompt-${agent.name.replace(/[^\w.-]+/g, "_")}.md`);
+		await fs.promises.writeFile(file, agent.systemPrompt, { encoding: "utf-8", mode: 0o600 });
+		args.push("--append-system-prompt", file);
+	}
+	return { args, model, promptDir };
+}
+
+/** An agent's dialog, asked in this conversation with its name on it. Returns the answer to send back, if it waits for one. */
+async function answerDialog(ctx: any, req: any, agentName: string, worktree?: Worktree): Promise<object | undefined> {
+	if (req.method === "confirm") {
+		if (!ctx.hasUI) return { confirmed: false };
+		let message = req.message ?? "";
+		try {
+			const envelope = JSON.parse(message);
+			if (envelope && typeof envelope === "object" && "pier" in envelope) {
+				message = JSON.stringify({ ...envelope, agent: agentName, worktree: worktree?.branch ?? null });
+			}
+		} catch {
+			message = `${agentName}: ${message}`;
+		}
+		const ok = await ctx.ui.confirm(`${agentName}: ${req.title ?? "Allow?"}`, message, { timeout: req.timeout });
+		return { confirmed: ok === true };
+	}
+	if (req.method === "notify") {
+		// Only what Pier's approval extension decided by itself (allowed by the list, refused by the
+		// mode): the agent's other notices (an MCP server's warning) are its own business.
+		try {
+			const envelope = JSON.parse(req.message ?? "");
+			if (ctx.hasUI && envelope && typeof envelope === "object" && "pier" in envelope) {
+				ctx.ui.notify(JSON.stringify({ ...envelope, agent: agentName }));
+			}
+		} catch {
+			// not Pier's
+		}
+		return undefined;
+	}
+	if (req.method === "select" || req.method === "input" || req.method === "editor") return { cancelled: true };
+	return undefined;
+}
+
+/** Adds a message of the agent to what Pier shows, and what it cost. */
+function recordMessage(result: SingleResult, msg: any) {
+	// Every message goes to Pier again at each step: what a tool returned stays here, Pier only reads if it failed.
+	const { role, toolCallId, isError, usage } = msg;
+	result.messages.push(role === "toolResult" ? { role, toolCallId, isError, usage } : msg);
+	if (msg.role === "assistant") {
+		const u = msg.usage ?? {};
+		result.usage.turns++;
+		result.usage.input += u.input ?? 0;
+		result.usage.output += u.output ?? 0;
+		result.usage.cacheRead += u.cacheRead ?? 0;
+		result.usage.cacheWrite += u.cacheWrite ?? 0;
+		result.usage.cost += u.cost?.total ?? 0;
+		result.usage.contextTokens = u.totalTokens ?? result.usage.contextTokens;
+		// The model that wrote it: under a role's model (pier/worker), the one it picked.
+		if (msg.provider && msg.model) result.model = `${msg.provider}/${msg.model}`;
+		else result.model ||= msg.model;
+		result.stopReason = msg.stopReason;
+		result.errorMessage = msg.errorMessage;
+	}
+}
+
+interface Outcome {
+	code: number | null;
+	error?: Error;
+	aborted: boolean;
+}
+
+/** How the agent ended, once its Pi is gone. */
+function setStatus(result: SingleResult, outcome: Outcome) {
+	result.exitCode = outcome.code;
+	if (outcome.aborted || result.stopReason === "aborted") {
+		result.status = "aborted";
+		result.errorMessage ||= "Stopped";
+	} else if (outcome.error) {
+		result.status = "failed";
+		result.errorMessage = `The agent did not start: ${outcome.error.message}`;
+	} else if (result.stopReason === "error") {
+		result.status = "failed";
+	} else if (result.messages.some((m) => m.role === "assistant")) {
+		result.status = "completed";
+	} else {
+		result.status = "failed";
+		result.errorMessage ||= `The agent ended without answering (exit ${outcome.code})`;
+	}
+}
+
+/** Runs an agent's Pi from its start to its end: gives it the mode and the task, and fills `result` as it works. */
+function drive(
+	ctx: any,
+	run: Run,
+	result: SingleResult,
+	args: string[],
+	signal: AbortSignal | undefined,
+	onResult: (r: SingleResult) => void,
+): Promise<Outcome> {
+	const where = run.worktree
+		? `\n\n(You work in a git worktree of your own, on branch ${run.worktree.branch}: a copy of the repository at its last commit, so changes not yet committed in the main folder are not here. Other agents work at the same time in their own copies. Leave your changes uncommitted: Pier shows them to the user, who merges them.)`
+		: "";
+
+	return new Promise((resolve) => {
+		const inv = piInvocation(args);
+		let proc: ReturnType<typeof spawn>;
+		let settled = false;
+		let aborted = false;
+		let buffer = "";
+		let started = false;
+		let ending: ReturnType<typeof setTimeout> | undefined;
+		const end = () => {
+			proc.stdin?.end();
+			setTimeout(stop, 2000);
+		};
+		const send = (command: object) => {
+			if (proc.stdin?.writable) proc.stdin.write(`${JSON.stringify(command)}\n`);
+		};
+		const stop = () => {
+			if (proc.exitCode === null) proc.kill();
+		};
+		const finish = (code: number | null, error?: Error) => {
+			if (settled) return;
+			settled = true;
+			modeListeners().delete(onMode);
+			signal?.removeEventListener("abort", onAbort);
+			resolve({ code, error, aborted });
+		};
+		const onMode = (mode: string) => send({ type: "prompt", message: `/pier-mode ${mode}` });
+		const onAbort = () => {
+			aborted = true;
+			send({ type: "abort" });
+			setTimeout(stop, 3000);
+		};
+
+		const onLine = (line: string) => {
+			if (!line.trim()) return;
+			let event: any;
+			try {
+				event = JSON.parse(line);
+			} catch {
+				return;
+			}
+			if (event.type === "extension_ui_request") {
+				void answerDialog(ctx, event, result.agent, run.worktree).then((reply) => {
+					if (reply) send({ type: "extension_ui_response", id: event.id, ...reply });
+				});
+			} else if (event.type === "response" && event.command === "prompt" && !started) {
+				// The mode is set: now the task.
+				started = true;
+				send({ type: "prompt", message: `Task: ${result.task}${where}` });
+			} else if (event.type === "response" && event.command === "prompt" && event.success === false) {
+				// The task itself refused (no model, no key): no run will ever end.
+				result.stopReason = "error";
+				result.errorMessage = event.error ?? "Pi refused the task";
+				end();
+			} else if (event.type === "agent_start") {
+				// At work again: a compaction in the middle of its run must not end it.
+				clearTimeout(ending);
+				ending = undefined;
+			} else if (event.type === "compaction_start") {
+				clearTimeout(ending);
+			} else if (event.type === "compaction_end" && ending) {
+				ending = setTimeout(end, 3000);
+			} else if (event.type === "message_end") {
+				const msg = event.message;
+				if (msg?.role !== "user" && msg?.role !== "assistant" && msg?.role !== "toolResult") return;
+				recordMessage(result, msg);
+				onResult(result);
+			} else if (event.type === "agent_settled" && started) {
+				// Not agent_end: Pi may still try again by itself. After an error, the role's next model may take the
+				// task up again (pier-models): a moment for its run to start.
+				if (result.stopReason === "error") ending = setTimeout(end, 3000);
+				else end();
+			}
+		};
+
+		try {
+			const planted = plantedProgram(run.cwd);
+			if (planted) throw new Error(`${run.cwd} holds ${planted}, which Windows would run instead of the real one: the agent was not started`);
+			proc = spawn(inv.command, inv.args, { cwd: run.cwd, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+		} catch (e) {
+			finish(null, e instanceof Error ? e : new Error(String(e)));
+			return;
+		}
+		// Decoded as a stream: a letter with an accent may come in two pieces.
+		proc.stdout?.setEncoding("utf8");
+		proc.stderr?.setEncoding("utf8");
+		proc.stdout?.on("data", (data) => {
+			const lines = data.toString().split("\n");
+			lines[0] = buffer + lines[0];
+			buffer = lines.pop() ?? "";
+			for (const l of lines) onLine(l);
+		});
+		proc.stderr?.on("data", (data) => {
+			result.stderr = (result.stderr + data).slice(-STDERR_CAP);
+		});
+		proc.on("close", (code) => {
+			if (buffer.trim()) onLine(buffer);
+			finish(code);
+		});
+		proc.on("error", (e) => finish(null, e));
+		if (signal) {
+			if (signal.aborted) onAbort();
+			else signal.addEventListener("abort", onAbort, { once: true });
+		}
+		// The conversation's permission mode first (a command, not a turn of the model).
+		send({ type: "prompt", message: `/pier-mode ${pierMode()}` });
+		modeListeners().add(onMode);
+	});
 }
 
 async function runAgent(
@@ -303,23 +577,7 @@ async function runAgent(
 		return unstarted(agentName, task, step, "failed", "Pier's approval extension was not found: the agent was not started.");
 	}
 
-	const args = ["--mode", "rpc", "--no-session", "-e", approvals];
-	// Pier's accounts and roles: the agent's role has a model of its own (pier/worker…), with the next when one runs out.
-	const models = process.env.PIER_MODELS_EXTENSION;
-	if (models && fs.existsSync(models)) args.push("-e", models);
-	const role = models ? pierRole(agent.name) : undefined;
-	const model = agent.model ?? role ?? run.defaults.model;
-	if (model) args.push("--model", model);
-	if (!agent.model && run.defaults.thinking) args.push("--thinking", run.defaults.thinking);
-	if (agent.tools?.length) args.push("--tools", agent.tools.join(","));
-	let promptDir: string | undefined;
-	if (agent.systemPrompt.trim()) {
-		promptDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pier-agent-"));
-		const file = path.join(promptDir, `prompt-${agent.name.replace(/[^\w.-]+/g, "_")}.md`);
-		await fs.promises.writeFile(file, agent.systemPrompt, { encoding: "utf-8", mode: 0o600 });
-		args.push("--append-system-prompt", file);
-	}
-
+	const { args, model, promptDir } = await agentArgs(agent, run.defaults, approvals);
 	const result: SingleResult = {
 		agent: agentName,
 		agentSource: agent.source,
@@ -334,172 +592,8 @@ async function runAgent(
 		worktree: run.worktree,
 	};
 	onResult(result);
-
-	const where = run.worktree
-		? `\n\n(You work in a git worktree of your own, on branch ${run.worktree.branch}: a copy of the repository at its last commit, so changes not yet committed in the main folder are not here. Other agents work at the same time in their own copies. Leave your changes uncommitted: Pier shows them to the user, who merges them.)`
-		: "";
-
 	try {
-		const outcome = await new Promise<{ code: number | null; error?: Error; aborted: boolean }>((resolve) => {
-			const inv = piInvocation(args);
-			let proc: ReturnType<typeof spawn>;
-			let settled = false;
-			let aborted = false;
-			let buffer = "";
-			let started = false;
-			let ending: ReturnType<typeof setTimeout> | undefined;
-			const end = () => {
-				proc.stdin?.end();
-				setTimeout(stop, 2000);
-			};
-			const send = (command: object) => {
-				if (proc.stdin?.writable) proc.stdin.write(`${JSON.stringify(command)}\n`);
-			};
-			const stop = () => {
-				if (proc.exitCode === null) proc.kill();
-			};
-			const finish = (code: number | null, error?: Error) => {
-				if (settled) return;
-				settled = true;
-				signal?.removeEventListener("abort", onAbort);
-				resolve({ code, error, aborted });
-			};
-			const onAbort = () => {
-				aborted = true;
-				send({ type: "abort" });
-				setTimeout(stop, 3000);
-			};
-
-			// The agent's dialogs, asked in this conversation: its approvals come to Pier with its name on them.
-			const answerUi = async (req: any) => {
-				const reply = (fields: object) => send({ type: "extension_ui_response", id: req.id, ...fields });
-				if (req.method === "confirm") {
-					if (!ctx.hasUI) return reply({ confirmed: false });
-					let message = req.message ?? "";
-					try {
-						const envelope = JSON.parse(message);
-						if (envelope && typeof envelope === "object" && "pier" in envelope) {
-							message = JSON.stringify({ ...envelope, agent: agentName, worktree: run.worktree?.branch ?? null });
-						}
-					} catch {
-						message = `${agentName}: ${message}`;
-					}
-					const ok = await ctx.ui.confirm(`${agentName}: ${req.title ?? "Allow?"}`, message, { timeout: req.timeout });
-					return reply({ confirmed: ok === true });
-				}
-				if (req.method === "notify") {
-					// Only what Pier's approval extension decided by itself (allowed by the list, refused by the
-					// mode): the agent's other notices (an MCP server's warning) are its own business.
-					try {
-						const envelope = JSON.parse(req.message ?? "");
-						if (ctx.hasUI && envelope && typeof envelope === "object" && "pier" in envelope) {
-							ctx.ui.notify(JSON.stringify({ ...envelope, agent: agentName }));
-						}
-					} catch {
-						// not Pier's
-					}
-					return;
-				}
-				if (req.method === "select" || req.method === "input" || req.method === "editor") reply({ cancelled: true });
-			};
-
-			const onLine = (line: string) => {
-				if (!line.trim()) return;
-				let event: any;
-				try {
-					event = JSON.parse(line);
-				} catch {
-					return;
-				}
-				if (event.type === "extension_ui_request") {
-					void answerUi(event);
-				} else if (event.type === "response" && event.command === "prompt" && !started) {
-					// The mode is set: now the task.
-					started = true;
-					send({ type: "prompt", message: `Task: ${task}${where}` });
-				} else if (event.type === "response" && event.command === "prompt" && event.success === false) {
-					// The task itself refused (no model, no key): no run will ever end.
-					result.stopReason = "error";
-					result.errorMessage = event.error ?? "Pi refused the task";
-					end();
-				} else if (event.type === "agent_start" || event.type === "compaction_start") {
-					clearTimeout(ending);
-				} else if (event.type === "compaction_end" && ending) {
-					ending = setTimeout(end, 3000);
-				} else if (event.type === "message_end") {
-					const msg = event.message;
-					if (msg?.role !== "user" && msg?.role !== "assistant" && msg?.role !== "toolResult") return;
-					result.messages.push(msg);
-					if (msg.role === "assistant") {
-						const u = msg.usage ?? {};
-						result.usage.turns++;
-						result.usage.input += u.input ?? 0;
-						result.usage.output += u.output ?? 0;
-						result.usage.cacheRead += u.cacheRead ?? 0;
-						result.usage.cacheWrite += u.cacheWrite ?? 0;
-						result.usage.cost += u.cost?.total ?? 0;
-						result.usage.contextTokens = u.totalTokens ?? result.usage.contextTokens;
-						// The model that wrote it: under a role's model (pier/worker), the one it picked.
-						if (msg.provider && msg.model) result.model = `${msg.provider}/${msg.model}`;
-						else result.model ||= msg.model;
-						result.stopReason = msg.stopReason;
-						result.errorMessage = msg.errorMessage;
-					}
-					onResult(result);
-				} else if (event.type === "agent_settled" && started) {
-					// Not agent_end: Pi may still try again by itself. After an error, the role's next model may take the
-					// task up again (pier-models): a moment for its run to start.
-					if (result.stopReason === "error") ending = setTimeout(end, 3000);
-					else end();
-				}
-			};
-
-			try {
-				proc = spawn(inv.command, inv.args, { cwd: run.cwd, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
-			} catch (e) {
-				finish(null, e instanceof Error ? e : new Error(String(e)));
-				return;
-			}
-			// Decoded as a stream: a letter with an accent may come in two pieces.
-			proc.stdout?.setEncoding("utf8");
-			proc.stderr?.setEncoding("utf8");
-			proc.stdout?.on("data", (data) => {
-				const lines = data.toString().split("\n");
-				lines[0] = buffer + lines[0];
-				buffer = lines.pop() ?? "";
-				for (const l of lines) onLine(l);
-			});
-			proc.stderr?.on("data", (data) => {
-				result.stderr += data.toString();
-			});
-			proc.on("close", (code) => {
-				if (buffer.trim()) onLine(buffer);
-				finish(code);
-			});
-			proc.on("error", (e) => finish(null, e));
-			if (signal) {
-				if (signal.aborted) onAbort();
-				else signal.addEventListener("abort", onAbort, { once: true });
-			}
-			// The conversation's permission mode first (a command, not a turn of the model).
-			send({ type: "prompt", message: `/pier-mode ${pierMode()}` });
-		});
-
-		result.exitCode = outcome.code;
-		if (outcome.aborted || result.stopReason === "aborted") {
-			result.status = "aborted";
-			result.errorMessage ||= "Stopped";
-		} else if (outcome.error) {
-			result.status = "failed";
-			result.errorMessage = `The agent did not start: ${outcome.error.message}`;
-		} else if (result.stopReason === "error") {
-			result.status = "failed";
-		} else if (result.messages.some((m) => m.role === "assistant")) {
-			result.status = "completed";
-		} else {
-			result.status = "failed";
-			result.errorMessage ||= `The agent ended without answering (exit ${outcome.code})`;
-		}
+		setStatus(result, await drive(ctx, run, result, args, signal, onResult));
 		return result;
 	} finally {
 		if (promptDir) fs.promises.rm(promptDir, { recursive: true, force: true }).catch(() => {});
@@ -547,12 +641,109 @@ function pierRole(name: string): string | undefined {
 	}
 }
 
-export default function (pi: ExtensionAPI) {
-	pi.on("tool_result", (event) => {
-		if (event.toolName !== "subagent") return;
-		if ((event.details as Details | undefined)?.isError) return { isError: true };
-	});
+/** Whether the user trusts the project in `folder`, this one or one above it. Pi's own answer is also yes for one it has
+ *  nothing to guard in, and it does not guard `.pi/agents`: only a saved decision, or its setting to trust every project,
+ *  counts here. */
+function userTrusts(ctx: any, folder: string): boolean {
+	if (!ctx.isProjectTrusted()) return false;
+	const settings = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: false });
+	const saved = new ProjectTrustStore(getAgentDir());
+	if (saved.get(ctx.cwd) === false) return false;
+	return saved.get(folder) ?? settings.getDefaultProjectTrust() === "always";
+}
 
+/** The project's own agents are the repository's words: they ask, unless the user trusts it. */
+async function projectAgentsAllowed(ctx: any, runs: Run[]): Promise<boolean> {
+	const fromProject = runs.map((r) => r.agent).filter((a): a is AgentConfig => a?.source === "project");
+	if (fromProject.length === 0) return true;
+	const own = projectAgentsDir(ctx.cwd);
+	const trusted = own && userTrusts(ctx, path.resolve(own, "../..")) ? fs.realpathSync(own) : undefined;
+	const asked = fromProject.filter((a) => !trusted || fs.realpathSync(path.dirname(a.filePath)) !== trusted);
+	if (asked.length === 0) return true;
+	if (!ctx.hasUI) return false;
+	return ctx.ui.confirm(
+		"Run the project's own agents?",
+		`${asked.map((a) => `- ${a.name}: ${a.filePath}`).join("\n")}\n\nThey are written by the repository: only for one you trust.`,
+	);
+}
+
+interface Task {
+	agent: string;
+	task: string;
+	cwd?: string;
+}
+
+type Update = ((partial: any) => void) | undefined;
+
+/** What the tool returns, or shows meanwhile: the text for the model, the agents for Pier. */
+function answer(mode: Details["mode"], results: SingleResult[], text: string, isError = results.some(failed)) {
+	return { content: [{ type: "text" as const, text }], details: { mode, results, isError }, isError, usage: spent(results) };
+}
+
+async function runChain(ctx: any, steps: Task[], runs: Run[], signal: AbortSignal | undefined, onUpdate: Update) {
+	const results: SingleResult[] = [];
+	let previous = "";
+	for (const [i, s] of steps.entries()) {
+		const r = await runAgent(ctx, runs[i], s.agent, s.task.replace(/\{previous\}/g, () => previous), i + 1, signal, (now) =>
+			onUpdate?.(answer("chain", [...results, now], finalOutput(now.messages) || "(running...)")),
+		);
+		results.push(r);
+		if (failed(r)) return answer("chain", results, capped(`Chain stopped at step ${i + 1} (${s.agent}): ${resultOutput(r)}`));
+		previous = finalOutput(r.messages);
+	}
+	return answer("chain", results, capped(previous || "(no output)"));
+}
+
+async function runParallel(ctx: any, tasks: Task[], runs: Run[], signal: AbortSignal | undefined, onUpdate: Update) {
+	if (tasks.length > MAX_PARALLEL_TASKS) {
+		return answer("parallel", [], `Too many parallel tasks (${tasks.length}); at most ${MAX_PARALLEL_TASKS}.`, true);
+	}
+	const all: SingleResult[] = tasks.map((t) => unstarted(t.agent, t.task, undefined, "pending"));
+	const emit = () => {
+		const running = all.filter((r) => r.status === "running").length;
+		const pending = all.filter((r) => r.status === "pending").length;
+		const done = all.length - running - pending;
+		onUpdate?.(answer("parallel", [...all], `Parallel: ${done}/${all.length} done, ${running} running, ${pending} waiting...`));
+	};
+	// Writers get their worktrees before any starts: a failure to make one is known up front.
+	for (let i = 0; i < tasks.length; i++) {
+		const agent = runs[i].agent;
+		const writes = agent !== undefined && (!agent.tools || agent.tools.some((t) => WRITERS.has(t)));
+		if (!writes || signal?.aborted) continue;
+		const made = await newWorktree(runs[i].cwd, tasks[i].agent, i);
+		if (made) {
+			runs[i] = { ...runs[i], cwd: made.cwd, worktree: made.worktree };
+			all[i].worktree = made.worktree;
+		}
+	}
+	emit();
+	const results = await mapLimited(tasks, MAX_CONCURRENCY, async (t, i) => {
+		const r = await runAgent(ctx, runs[i], t.agent, t.task, undefined, signal, (now) => {
+			all[i] = now;
+			emit();
+		});
+		if (r.worktree && (await removedUnused(r.worktree))) r.worktree = undefined;
+		all[i] = r;
+		emit();
+		return r;
+	});
+	const ok = results.filter((r) => !failed(r)).length;
+	const parts = results.map((r) => {
+		const where = r.worktree ? ` (its changes are only in ${r.worktree.path} until the user merges them in Pier)` : "";
+		return `### [${r.agent}] ${r.status}${where}\n\n${capped(resultOutput(r), Math.floor(OUTPUT_CAP / results.length))}`;
+	});
+	return answer("parallel", results, `Parallel: ${ok}/${results.length} succeeded\n\n${parts.join("\n\n---\n\n")}`);
+}
+
+async function runSingle(ctx: any, t: Task, run: Run, signal: AbortSignal | undefined, onUpdate: Update) {
+	const r = await runAgent(ctx, run, t.agent, t.task, undefined, signal, (now) =>
+		onUpdate?.(answer("single", [now], finalOutput(now.messages) || "(running...)")),
+	);
+	const text = failed(r) ? `Agent ${r.stopReason || r.status}: ${resultOutput(r)}` : finalOutput(r.messages) || "(no output)";
+	return answer("single", [r], capped(text));
+}
+
+export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "subagent",
 		label: "Agents",
@@ -567,117 +758,26 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(_id, params, signal, onUpdate, ctx) {
 			const scope: Scope = params.agentScope ?? "user";
-			const defaults = { model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined, thinking: (ctx as any).thinkingLevel };
-			const found = discover(ctx.cwd, scope);
-			const resolve = (name: string, cwd?: string): Run => {
-				const dir = path.resolve(ctx.cwd, cwd ?? ".");
-				const there = discover(dir, scope);
-				return { defaults, agent: there.agents.find((a) => a.name === name), available: there.agents, cwd: dir };
+			const defaults = { model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined, thinking: ctx.thinkingLevel };
+			const resolve = (t: Task): Run => {
+				const cwd = path.resolve(ctx.cwd, t.cwd ?? ".");
+				const available = discover(cwd, scope);
+				return { defaults, agent: available.find((a) => a.name === t.agent), available, cwd };
 			};
-			const details = (mode: Details["mode"], forceError = false) => (results: SingleResult[]): Details => ({
-				mode,
-				results,
-				isError: forceError || results.some(failed),
-			});
-			const hasChain = (params.chain?.length ?? 0) > 0;
-			const hasTasks = (params.tasks?.length ?? 0) > 0;
-			const hasSingle = Boolean(params.agent && params.task);
-			const names = () => found.agents.map((a) => a.name).join(", ") || "none";
-			if (Number(hasChain) + Number(hasTasks) + Number(hasSingle) !== 1) {
-				return { content: [{ type: "text", text: `Give exactly one mode. Agents: ${names()}` }], details: details("single", true)([]) };
+			const chain: Task[] = params.chain ?? [];
+			const tasks: Task[] = params.tasks ?? [];
+			const single = params.agent && params.task ? [{ agent: params.agent, task: params.task, cwd: params.cwd }] : [];
+			const given = [chain, tasks, single].filter((list) => list.length > 0);
+			if (given.length !== 1) {
+				const names = discover(ctx.cwd, scope).map((a) => a.name).join(", ") || "none";
+				return answer("single", [], `Give exactly one mode. Agents: ${names}`, true);
 			}
-			const mode: Details["mode"] = hasChain ? "chain" : hasTasks ? "parallel" : "single";
-			const runs = hasChain
-				? params.chain!.map((s) => resolve(s.agent, s.cwd))
-				: hasTasks
-					? params.tasks!.map((t) => resolve(t.agent, t.cwd))
-					: [resolve(params.agent!, params.cwd)];
-
-			// The project's own agents are the repository's words: asked once, unless it is trusted.
-			if (scope !== "user") {
-				const fromProject = runs.map((r) => r.agent).filter((a): a is AgentConfig => a?.source === "project");
-				const trusted = (ctx as any).isProjectTrusted?.() && found.projectDir ? fs.realpathSync(found.projectDir) : undefined;
-				const asked = fromProject.filter((a) => !trusted || fs.realpathSync(path.dirname(a.filePath)) !== trusted);
-				if (asked.length > 0) {
-					const ok = ctx.hasUI
-						? await ctx.ui.confirm(
-								"Run the project's own agents?",
-								`${asked.map((a) => `- ${a.name}: ${a.filePath}`).join("\n")}\n\nThey are written by the repository: only for one you trust.`,
-							)
-						: false;
-					if (!ok) return { content: [{ type: "text", text: "Not run: the project's agents were not approved." }], details: details(mode)([]) };
-				}
-			}
-
-			if (hasChain) {
-				const results: SingleResult[] = [];
-				let previous = "";
-				for (let i = 0; i < params.chain!.length; i++) {
-					const s = params.chain![i];
-					const r = await runAgent(ctx, runs[i], s.agent, s.task.replace(/\{previous\}/g, () => previous), i + 1, signal, (cur) =>
-						onUpdate?.({ content: [{ type: "text", text: finalOutput(cur.messages) || "(running...)" }], details: details("chain")([...results, cur]) }),
-					);
-					results.push(r);
-					if (failed(r)) {
-						return {
-							content: [{ type: "text", text: capped(`Chain stopped at step ${i + 1} (${s.agent}): ${resultOutput(r)}`) }],
-							details: details("chain")(results),
-						};
-					}
-					previous = finalOutput(r.messages);
-				}
-				return { content: [{ type: "text", text: capped(finalOutput(results[results.length - 1].messages) || "(no output)") }], details: details("chain")(results) };
-			}
-
-			if (hasTasks) {
-				const tasks = params.tasks!;
-				if (tasks.length > MAX_PARALLEL_TASKS) {
-					return { content: [{ type: "text", text: `Too many parallel tasks (${tasks.length}); at most ${MAX_PARALLEL_TASKS}.` }], details: details("parallel", true)([]) };
-				}
-				const all: SingleResult[] = tasks.map((t) => unstarted(t.agent, t.task, undefined, "pending"));
-				for (const r of all) r.status = "pending";
-				const emit = () => {
-					const running = all.filter((r) => r.status === "running").length;
-					const pending = all.filter((r) => r.status === "pending").length;
-					onUpdate?.({
-						content: [{ type: "text", text: `Parallel: ${all.length - running - pending}/${all.length} done, ${running} running, ${pending} waiting...` }],
-						details: details("parallel")([...all]),
-					});
-				};
-				// Writers get their worktrees before any starts: a failure to make one is known up front.
-				for (let i = 0; i < tasks.length; i++) {
-					const agent = runs[i].agent;
-					const writes = agent !== undefined && (!agent.tools || agent.tools.some((t) => WRITERS.has(t)));
-					if (!writes || signal?.aborted) continue;
-					const made = await newWorktree(runs[i].cwd, tasks[i].agent, i);
-					if (made) {
-						runs[i] = { ...runs[i], cwd: made.cwd, worktree: made.worktree };
-						all[i].worktree = made.worktree;
-					}
-				}
-				emit();
-				const results = await mapLimited(tasks, MAX_CONCURRENCY, async (t, i) => {
-					const r = await runAgent(ctx, runs[i], t.agent, t.task, undefined, signal, (cur) => {
-						all[i] = cur;
-						emit();
-					});
-					all[i] = r;
-					emit();
-					return r;
-				});
-				const ok = results.filter((r) => !failed(r)).length;
-				const parts = results.map((r) => {
-					const where = r.worktree ? ` (its changes are on branch ${r.worktree.branch}, for the user to merge)` : "";
-					return `### [${r.agent}] ${r.status}${where}\n\n${capped(resultOutput(r))}`;
-				});
-				return { content: [{ type: "text", text: `Parallel: ${ok}/${results.length} succeeded\n\n${parts.join("\n\n---\n\n")}` }], details: details("parallel")(results) };
-			}
-
-			const r = await runAgent(ctx, runs[0], params.agent!, params.task!, undefined, signal, (cur) =>
-				onUpdate?.({ content: [{ type: "text", text: finalOutput(cur.messages) || "(running...)" }], details: details("single")([cur]) }),
-			);
-			const text = failed(r) ? `Agent ${r.stopReason || r.status}: ${resultOutput(r)}` : finalOutput(r.messages) || "(no output)";
-			return { content: [{ type: "text", text: capped(text) }], details: details("single")([r]) };
+			const mode: Details["mode"] = chain.length > 0 ? "chain" : tasks.length > 0 ? "parallel" : "single";
+			const runs = given[0].map(resolve);
+			if (!(await projectAgentsAllowed(ctx, runs))) return answer(mode, [], "Not run: the project's agents were not approved.");
+			if (mode === "chain") return runChain(ctx, chain, runs, signal, onUpdate);
+			if (mode === "parallel") return runParallel(ctx, tasks, runs, signal, onUpdate);
+			return runSingle(ctx, single[0], runs[0], signal, onUpdate);
 		},
 	});
 }

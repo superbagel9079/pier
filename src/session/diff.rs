@@ -86,20 +86,14 @@ const CONTEXT: usize = 3;
 /// Past this many differing lines (after the common start and end), the change is shown whole, not compared.
 const COMPARED_MAX: usize = 3000;
 
-/// `old` to `new` as a unified diff (hunks only, no file header), or "" when they are the same. The lines common to
-/// both ends are set aside; the middle is compared by longest common subsequence.
-pub fn unified(old: &str, new: &str) -> String {
-    let a: Vec<&str> = old.lines().collect();
-    let b: Vec<&str> = new.lines().collect();
-    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+/// How to go from `a` to `b`: each piece kept (' '), removed ('-') or added ('+'). The pieces common to both ends are
+/// set aside; the middle is compared by longest common subsequence, or taken as all changed when longer than `most`.
+fn script<'a>(a: &[&'a str], b: &[&'a str], most: usize) -> Vec<(char, &'a str)> {
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (ma, mb) = (&a[start..a.len() - end], &b[start..b.len() - end]);
-    if ma.is_empty() && mb.is_empty() {
-        return String::new();
-    }
-    // The middle as a list of (kind, line): ' ' kept, '-' removed, '+' added.
     let mut ops: Vec<(char, &str)> = a[..start].iter().map(|l| (' ', *l)).collect();
-    if ma.len() > COMPARED_MAX || mb.len() > COMPARED_MAX {
+    if ma.len() > most || mb.len() > most {
         ops.extend(ma.iter().map(|l| ('-', *l)));
         ops.extend(mb.iter().map(|l| ('+', *l)));
     } else {
@@ -128,6 +122,12 @@ pub fn unified(old: &str, new: &str) -> String {
         }
     }
     ops.extend(a[a.len() - end..].iter().map(|l| (' ', *l)));
+    ops
+}
+
+/// `old` to `new` as a unified diff (hunks only, no file header), or "" when they are the same.
+pub fn unified(old: &str, new: &str) -> String {
+    let ops = script(&old.lines().collect::<Vec<_>>(), &new.lines().collect::<Vec<_>>(), COMPARED_MAX);
     // Hunks: each change with CONTEXT lines around it, nearby changes merged.
     let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, (k, _))| *k != ' ').map(|(i, _)| i).collect();
     let mut out = String::new();
@@ -155,6 +155,95 @@ pub fn unified(old: &str, new: &str) -> String {
     }
     out
 }
+
+/// A change of more lines than this is read as a whole: its lines are not paired.
+const PAIRED_MAX: usize = 100;
+
+/// The line that line `i` replaces, or that replaces it, in a diff whose lines are of `kind`: the first removed with the
+/// first added, and so on, when as many go as come. `\ No newline at end of file` may stand between.
+pub fn partner(kind: impl Fn(usize) -> Option<LineKind>, i: usize) -> Option<usize> {
+    let run = |from: usize, of: LineKind| (from..=from + PAIRED_MAX).take_while(|&k| kind(k) == Some(of)).count();
+    let before = |to: usize, of: LineKind| (to.saturating_sub(PAIRED_MAX + 1)..to).rev().take_while(|&k| kind(k) == Some(of)).count();
+    let line = kind(i)?;
+    let note = |k: usize| usize::from(kind(k) == Some(LineKind::Note));
+    let (removed_end, added) = match line {
+        LineKind::Removed => {
+            let end = i + run(i, LineKind::Removed);
+            (end, end + note(end))
+        }
+        LineKind::Added => {
+            let start = i - before(i, LineKind::Added);
+            (start - start.checked_sub(1).map_or(0, note), start)
+        }
+        _ => return None,
+    };
+    let n = run(added, LineKind::Added);
+    if n > PAIRED_MAX || before(removed_end, LineKind::Removed) != n {
+        return None;
+    }
+    let apart = n + added - removed_end;
+    Some(if line == LineKind::Added { i - apart } else { i + apart })
+}
+
+/// Longer lines (in bytes) are not compared.
+const LINE_MAX: usize = 2000;
+/// Past this many words and signs between its first change and its last, a line is marked from one to the other: each is
+/// compared with each, in the frame that shows the line.
+const WORDS_MAX: usize = 150;
+
+/// Where `old` and `new`, two versions of a line, differ: the changed words of each, as byte ranges. None when little of
+/// the line is kept: all of it is new.
+pub fn changed_words(old: &str, new: &str) -> [Vec<(usize, usize)>; 2] {
+    if old.len().max(new.len()) > LINE_MAX {
+        return Default::default();
+    }
+    let letters = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    let (mut kept, mut at, mut changed) = (0, [0, 0], [vec![], vec![]]);
+    for (kind, word) in script(&words(old), &words(new), WORDS_MAX) {
+        if kind == ' ' {
+            kept += letters(word);
+            at = at.map(|x| x + word.len());
+            continue;
+        }
+        let (side, text) = if kind == '-' { (0, old) } else { (1, new) };
+        let (from, to) = (at[side], at[side] + word.len());
+        at[side] = to;
+        let ranges: &mut Vec<(usize, usize)> = &mut changed[side];
+        match ranges.last_mut() {
+            // Changed words with only a space between them read as one change.
+            Some(last) if text[last.1..from].trim().is_empty() => last.1 = to,
+            _ => ranges.push((from, to)),
+        }
+    }
+    if kept * 4 < letters(old) + letters(new) { Default::default() } else { changed }
+}
+
+/// A line cut into words (letters, digits and `_`), runs of spaces, and signs one by one. Any sign past ASCII goes with
+/// its word: an emoji or an accent may be made of several, drawn as one.
+fn words(line: &str) -> Vec<&str> {
+    let class = |c: char| {
+        if c.is_alphanumeric() || c == '_' || !(c.is_ascii() || c.is_whitespace()) {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut out = vec![];
+    let mut from = 0;
+    let mut last = None;
+    for (at, c) in line.char_indices() {
+        if last.is_some_and(|l| l != class(c) || l == 2) {
+            out.push(&line[from..at]);
+            from = at;
+        }
+        last = Some(class(c));
+    }
+    out.push(&line[from..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +260,51 @@ mod tests {
         assert_eq!(counts(patch), (1, 1), "the --- and +++ headers are not counted");
         assert_eq!(kinds("(approximate preview: …)"), [Note]);
         assert_eq!(kinds("… preview cut: 12 lines not shown"), [Note]);
+    }
+
+    #[test]
+    fn a_replaced_line_finds_the_one_it_replaces() {
+        let find = |patch: &str| {
+            let kinds = kinds(patch);
+            (0..kinds.len()).map(|i| partner(|k| kinds.get(k).copied(), i)).collect::<Vec<_>>()
+        };
+        assert_eq!(find("@@ -1,4 +1,4 @@\n a\n-b\n-c\n+B\n+C\n d"), [None, None, Some(4), Some(5), Some(2), Some(3), None]);
+        let last = "@@ -1 +1 @@\n-b\n\\ No newline at end of file\n+B\n\\ No newline at end of file";
+        assert_eq!(find(last), [None, Some(3), None, Some(1), None], "the last line of a file that ends without one");
+        assert_eq!(find("@@ -1,2 +1,1 @@\n-b\n-c\n+B"), [None; 4], "two for one: which is which is a guess");
+        let long = |n: usize| format!("@@ -1,{n} +1,{n} @@\n{}{}", "-a\n".repeat(n), "+b\n".repeat(n));
+        assert_eq!(find(&long(PAIRED_MAX))[1], Some(PAIRED_MAX + 1));
+        assert!(find(&long(PAIRED_MAX + 1)).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn the_changed_words_of_a_line() {
+        let marked = |old: &'static str, new: &'static str| {
+            let [a, b] = changed_words(old, new);
+            let text = |line: &'static str, r: Vec<(usize, usize)>| r.into_iter().map(|(a, b)| &line[a..b]).collect::<Vec<_>>();
+            (text(old, a), text(new, b))
+        };
+        assert_eq!(marked("from_secs(60) // wait", "from_secs(300) // wait"), (vec!["60"], vec!["300"]));
+        assert_eq!(marked("let a = f(x, y);", "let b = f(x, z);"), (vec!["a", "y"], vec!["b", "z"]), "each where it is");
+        assert_eq!(marked("keep the old way here", "keep a new way here"), (vec!["the old"], vec!["a new"]), "as one");
+        assert_eq!(marked("été à Paris ici", "été à Lyon ici"), (vec!["Paris"], vec!["Lyon"]));
+        let (warn, tone) =
+            (marked("read \u{26a0} first", "read \u{26a0}\u{fe0f} first"), marked("a \u{1f44d} b c", "a \u{1f44d}\u{1f3fd} b c"));
+        assert_eq!(warn, (vec!["\u{26a0}"], vec!["\u{26a0}\u{fe0f}"]), "an emoji is not cut in two");
+        assert_eq!(tone, (vec!["\u{1f44d}"], vec!["\u{1f44d}\u{1f3fd}"]));
+        assert_eq!(marked("f(x)", "f(x) "), (vec![], vec![" "]), "a space at the end is seen");
+        assert_eq!(marked("return None;", "log(error)?;"), (vec![], vec![]), "another line altogether");
+        assert_eq!(marked("same", "same"), (vec![], vec![]));
+    }
+
+    /// A row of numbers that all change took 15 ms, several frames, when each was compared with each.
+    #[test]
+    fn a_long_line_with_many_changes_is_marked_as_one() {
+        let row = |by: usize| (0..120).map(|i| (i * by + 1000).to_string()).collect::<Vec<_>>().join(",");
+        let line = |by: usize| format!("{} [{}]", "kept ".repeat(200), row(by));
+        let [old, new] = changed_words(&line(1), &line(3));
+        assert_eq!((old.len(), new.len()), (1, 1));
+        assert!(line(1)[..old[0].0].ends_with("[1000,"), "from the first change on");
     }
 
     #[test]

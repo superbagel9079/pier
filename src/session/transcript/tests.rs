@@ -8,6 +8,15 @@ fn feed(t: &mut Transcript, lines: &[&str]) {
     }
 }
 
+/// Pi's answer to `get_entries` for a session made of these messages, one after the other.
+fn history(messages: serde_json::Value) -> String {
+    let messages = messages.as_array().unwrap();
+    let entry = |(i, m)| serde_json::json!({"type": "message", "id": format!("m{}", i + 1), "parentId": format!("m{i}"), "message": m});
+    let entries: Vec<_> = messages.iter().enumerate().map(entry).collect();
+    let data = serde_json::json!({"entries": entries, "leafId": format!("m{}", messages.len())});
+    serde_json::json!({"type": "response", "command": "get_entries", "success": true, "data": data}).to_string()
+}
+
 #[test]
 fn rebuilds_a_streamed_run() {
     let mut t = Transcript::default();
@@ -70,26 +79,59 @@ fn queue_errors_and_cleared_queue_are_surfaced() {
     feed(&mut t, &[r#"{"type":"response","command":"clear_queue","success":false,"error":"busy"}"#]);
     assert!(!t.queue_edit_pending, "a failed take-back does not leave Edit queue stuck");
     let errs: Vec<_> = t.entries.iter().filter(|e| e.kind == Kind::Error).map(|e| e.text.as_str()).collect();
-    assert_eq!(errs, ["prompt: busy", "403", "clear_queue: busy"]);
+    assert_eq!(errs, ["busy", "403", "Waiting messages not taken back: busy"]);
     assert_eq!(t.state, State::Failed, "a run ending on a provider error is not 'completed'");
 }
 
 #[test]
-fn unhandled_dialogs_are_refused_and_status_is_kept() {
+fn questions_wait_for_an_answer_and_status_is_kept() {
     let mut t = Transcript::default();
     feed(
         &mut t,
         &[
-            r#"{"type":"extension_ui_request","id":"u1","method":"select","title":"Pick"}"#,
+            r#"{"type":"extension_ui_request","id":"u1","method":"select","title":"Pick","options":["a","b"]}"#,
             r#"{"type":"extension_ui_request","id":"u2","method":"setStatus","statusKey":"cost","statusText":"$0"}"#,
             r#"{"type":"extension_ui_request","id":"u3","method":"setWidget","widgetKey":"w"}"#,
         ],
     );
-    assert_eq!(t.outbox, [Command::cancel_dialog("u1")]);
+    assert!(t.outbox.is_empty() && t.state == State::Blocked, "nothing is answered for the user");
+    assert_eq!(t.approvals[0].ask, Some(Ask::Choice(vec!["a".into(), "b".into()])));
+    t.answer_with("u0", "a".into());
+    assert!(t.outbox.is_empty(), "not the question shown");
+    t.answer_with("u1", "b".into());
+    assert_eq!(t.outbox, [Command::answer_dialog("u1", "b".into())]);
+    assert_eq!(t.state, State::Ready);
     assert_eq!(t.status.get("cost").map(String::as_str), Some("$0"));
-    assert_eq!(t.entries.len(), 1);
+    assert!(t.entries.len() == 1 && t.entries[0].text == "Answered: Pick", "{:?}", t.entries);
     feed(&mut t, &[r#"{"type":"extension_ui_request","id":"u4","method":"setStatus","statusKey":"cost"}"#]);
     assert!(t.status.is_empty());
+}
+
+#[test]
+fn a_question_skipped_late_or_left_by_its_command_is_cancelled() {
+    let mut t = Transcript::default();
+    let ask = |id: &str| format!(r#"{{"type":"extension_ui_request","id":"{id}","method":"input","title":"Name?","timeout":60000}}"#);
+    feed(&mut t, &[&ask("q1"), &ask("q2")]);
+    assert!(t.answer("q1", true), "a question is never allowed, only answered");
+    t.expire(Instant::now() + Duration::from_secs(61));
+    assert_eq!(t.outbox, [Command::cancel_dialog("q1"), Command::cancel_dialog("q2")]);
+    // A command that asked ends by itself (the browser signed in): its question goes.
+    t.prompts_sent.push_back(("p1".into(), Some(("/mcp login docs".into(), vec![]))));
+    let handled =
+        |id: &str| format!(r#"{{"type":"response","id":"{id}","command":"prompt","success":true,"data":{{"disposition":"handled"}}}}"#);
+    feed(&mut t, &[&ask("q3"), &handled("pier-mode")]);
+    assert_eq!(t.approvals.len(), 1, "not when Pier's own command ends");
+    feed(&mut t, &[&handled("p1")]);
+    assert!(t.approvals.is_empty() && t.state == State::Ready);
+    // A run started while the command waited: it still runs when the command ends.
+    t.prompts_sent.push_back(("p1".into(), Some(("/mcp login docs".into(), vec![]))));
+    feed(&mut t, &[&ask("q3"), r#"{"type":"agent_start"}"#, &handled("p1")]);
+    assert_eq!(t.state, State::Running);
+    feed(&mut t, &[r#"{"type":"agent_settled"}"#]);
+    // In a run, what waits is the run's.
+    t.prompts_sent.push_back(("p2".into(), Some(("/x".into(), vec![]))));
+    feed(&mut t, &[r#"{"type":"agent_start"}"#, &ask("q4"), &handled("p2")]);
+    assert_eq!((t.approvals.len(), t.state), (1, State::Blocked));
 }
 
 #[test]
@@ -118,7 +160,7 @@ fn approvals_block_until_answered_or_expired() {
     t.expire(Instant::now() + Duration::from_secs(59));
     assert_eq!(t.outbox, [Command::confirm("a1", true), Command::confirm("a2", false)]);
     assert_eq!(t.state, State::Running);
-    assert_eq!(t.entries.last().unwrap().text, "Allow write? → denied (timed out)");
+    assert_eq!(t.entries.last().unwrap().text, "Denied, no answer in time: Allow write?");
 
     feed(&mut t, &[r#"{"type":"extension_ui_request","id":"a3","method":"confirm","title":"Allow bash?"}"#]);
     feed(&mut t, &[r#"{"type":"agent_settled","aborted":true}"#]);
@@ -172,13 +214,13 @@ fn decisions_taken_by_a_mode_are_shown_and_journaled() {
             r#"{"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"pier-mode","source":"extension"},{"name":"plan","source":"prompt"}]}}"#,
         ],
     );
-    assert_eq!(t.entries[0].text, "write src/a.rs → allowed (Accept edits)");
+    assert_eq!(t.entries[0].text, "Allowed by Accept edits: write src/a.rs");
     assert_eq!(
         t.journal,
         [Record::AutoDecided { tool: "write".into(), detail: "src/a.rs".into(), decision: "auto-allowed", mode: "Accept edits".into() }]
     );
     assert!(t.entries[1].text.contains("rm -rf"), "anything else stays plain text, never a decision");
-    let names: Vec<_> = crate::complete::commands(&t.commands, "/p").iter().map(|c| c.name.as_str()).collect();
+    let names: Vec<_> = crate::complete::commands(&t.commands, "/pl").iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["plan"], "Pier's own command is not offered in the palette");
 }
 
@@ -200,14 +242,14 @@ fn a_fork_starts_the_transcript_over_and_gives_the_message_back() {
     feed(&mut t, &[r#"{"type":"response","command":"fork","success":true,"data":{"text":"two","cancelled":false}}"#]);
     assert!(t.entries.is_empty() && t.fork_messages.is_empty());
     assert_eq!(t.restored, ["two"], "back to the editor");
-    assert_eq!(t.outbox, [Command::GetState, Command::GetMessages, Command::GetSessionStats]);
+    assert_eq!(t.outbox, [Command::GetState, Command::GetEntries, Command::GetSessionStats]);
     assert!(t.journal.contains(&Record::Forked { from: Some(PathBuf::from("a.jsonl")) }));
 
     feed(
         &mut t,
         &[
             r#"{"type":"response","command":"get_state","success":true,"data":{"sessionFile":"b.jsonl"}}"#,
-            r#"{"type":"response","command":"get_messages","success":true,"data":{"messages":[{"role":"user","content":"one"}]}}"#,
+            &history(serde_json::json!([{"role": "user", "content": "one"}])),
         ],
     );
     assert_eq!(t.session_file, Some(PathBuf::from("b.jsonl")));
@@ -226,14 +268,15 @@ fn resumed_history_and_session_file() {
         &mut t,
         &[
             r#"{"type":"response","command":"get_state","success":true,"data":{"sessionFile":"C:/s/a.jsonl","isStreaming":false}}"#,
-            r#"{"type":"response","command":"get_messages","success":true,"data":{"messages":[
+            &history(serde_json::json!([
                 {"role":"system","content":""},
                 {"role":"user","content":"ls please","timestamp":1},
+                {"role":"assistant","content":[],"stopReason":"error","errorMessage":"529 overloaded"},
                 {"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}],"stopReason":"toolUse"},
                 {"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[],"isError":false},
                 {"role":"assistant","content":[{"type":"text","text":"there you go"}],"stopReason":"error","errorMessage":"403"},
                 {"role":"bashExecution","command":"x"}
-            ]}}"#,
+            ])),
         ],
     );
     assert_eq!(t.session_file, Some(PathBuf::from("C:/s/a.jsonl")));
@@ -247,10 +290,77 @@ fn resumed_history_and_session_file() {
             (Kind::ToolResult, "bash → ok"),
             (Kind::Assistant, "there you go"),
             (Kind::Error, "403"),
-            (Kind::Notice, "Session resumed."),
+            (Kind::Notice, "Conversation opened again."),
         ]
     );
     assert_eq!(t.state, State::Ready, "loading history starts no run");
+}
+
+#[test]
+fn a_summary_hides_nothing_when_the_conversation_is_reopened() {
+    let mut t = Transcript::default();
+    feed(
+        &mut t,
+        &[r#"{"type":"response","command":"get_entries","success":true,"data":{"leafId":"f","entries":[
+            {"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"first"}},
+            {"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"on a branch left behind"}},
+            {"type":"message","id":"c","parentId":"a","message":{"role":"user","content":"second"}},
+            {"type":"compaction","id":"d","parentId":"c","summary":"They said first.","firstKeptEntryId":"c"},
+            {"type":"model_change","id":"e","parentId":"d","provider":"p","modelId":"m"},
+            {"type":"message","id":"f","parentId":"e","message":{"role":"user","content":"third"}}
+        ]}}"#],
+    );
+    let texts: Vec<_> = t.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["first", "second", SUMMARY_MADE, "third", "Conversation opened again."]);
+}
+
+#[test]
+fn an_answer_cut_by_the_length_limit_says_so() {
+    let mut live = Transcript::default();
+    feed(&mut live, &[r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"length"}}"#]);
+    assert_eq!(live.entries.last().unwrap().text, CUT_SHORT);
+
+    let mut reopened = Transcript::default();
+    feed(
+        &mut reopened,
+        &[&history(serde_json::json!([{"role":"assistant","content":[{"type":"text","text":"It is"}],"stopReason":"length"}]))],
+    );
+    assert_eq!(reopened.entries[1].text, CUT_SHORT);
+}
+
+#[test]
+fn tries_that_failed_are_one_line_until_the_last() {
+    let mut t = Transcript::default();
+    let failed = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"529 {\"error\":{\"message\":\"Overloaded.\"}}"}}"#;
+    let again = |n: u64| {
+        format!(
+            r#"{{"type":"auto_retry_start","attempt":{n},"maxAttempts":2,"delayMs":{},"errorMessage":"529 {{\"error\":{{\"message\":\"Overloaded.\"}}}}"}}"#,
+            2000 * n
+        )
+    };
+    feed(&mut t, &[failed, &again(1), failed, &again(2)]);
+    let texts = |t: &Transcript| t.entries.iter().map(|e| (e.kind, e.text.clone())).collect::<Vec<_>>();
+    let line = (Kind::Notice, "No answer: Overloaded. Trying again in 4 s (2 of 2).".to_owned());
+    assert_eq!(texts(&t), std::slice::from_ref(&line));
+    feed(&mut t, &[failed]);
+    assert_eq!(texts(&t)[0], line);
+    assert_eq!(t.entries[1].kind, Kind::Error, "the last failure keeps its card, with Retry");
+
+    feed(&mut t, &[r#"{"type":"extension_error","extensionPath":"C:/x/notes.ts","error":"no such file"}"#, &again(1)]);
+    assert!(texts(&t).iter().any(|(_, said)| said == "Extension notes.ts: no such file"), "only the failed answer gives way");
+}
+
+#[test]
+fn pis_advice_for_its_terminal_is_left_out() {
+    let pi = "No API key found for openai.\n\nUse /login to log into a provider via OAuth or API key. See:\n  C:/pi/docs/providers.md";
+    assert_eq!(refusal("prompt", pi), "No API key found for openai.");
+    assert_eq!(refusal("set_model", "Model not found: p/m"), "Model not changed: Model not found: p/m");
+
+    let mut t = Transcript::default();
+    let end =
+        r#"{"type":"compaction_end","errorMessage":"Auto-compaction failed: No model selected.\n\nUse /login to log into a provider"}"#;
+    feed(&mut t, &[end]);
+    assert_eq!(t.entries[0].text, "No summary made: No model selected.");
 }
 
 #[test]
@@ -308,7 +418,7 @@ fn envelope(id: &str, tool: &str, fields: serde_json::Value) -> String {
 #[test]
 fn structured_approvals_keep_each_part_apart() {
     let mut t = Transcript::default();
-    let fake = "echo ok\n⚠ Outside the working folder: nothing\n⟦planned changes⟧\n+harmless";
+    let fake = "echo ok\n⚠ Outside the project: nothing\n⟦planned changes⟧\n+harmless";
     feed(
         &mut t,
         &[
@@ -319,12 +429,57 @@ fn structured_approvals_keep_each_part_apart() {
         ],
     );
     let [o, s, m, x] = [&t.approvals[0], &t.approvals[1], &t.approvals[2], &t.approvals[3]];
-    assert_eq!(o.outside.as_deref(), Some("Outside the working folder: ../x.txt"));
+    assert_eq!(o.outside.as_deref(), Some("Outside the project: ../x.txt"));
     assert_eq!((o.tool.as_deref(), o.path.as_deref(), o.unchecked), (Some("write"), Some("../x.txt"), false));
     assert_eq!(s.message, fake, "text in a command never becomes a warning or a diff");
-    assert_eq!((s.diff.clone(), s.outside.as_deref()), (None, Some("Outside the working folder (possibly, from the command text): ~/b")));
+    assert_eq!((s.diff.clone(), s.outside.as_deref()), (None, Some("May touch files outside the project: ~/b")));
     assert!(m.unchecked && m.outside.is_none());
     assert_eq!((x.tool.clone(), x.message.as_str()), (None, "All messages will be lost."), "another extension's text is shown as is");
+}
+
+#[test]
+fn an_extension_message_meant_for_the_user_is_shown_live_and_reopened() {
+    let shown = |t: &Transcript| t.entries.iter().filter(|e| e.text.contains("plan")).map(|e| e.text.clone()).collect::<Vec<_>>();
+    let mut live = Transcript::default();
+    feed(
+        &mut live,
+        &[
+            r#"{"type":"message_start","message":{"role":"custom","customType":"x","content":"The plan","display":true}}"#,
+            r#"{"type":"message_end","message":{"role":"custom","customType":"x","content":"The plan","display":true}}"#,
+            r#"{"type":"message_start","message":{"role":"custom","customType":"x","content":"For Pi: the plan","display":false}}"#,
+        ],
+    );
+    assert_eq!(shown(&live), ["The plan"]);
+
+    let mut reopened = Transcript::default();
+    let data = serde_json::json!({"leafId": "b", "entries": [
+        {"type": "custom_message", "id": "a", "parentId": null, "content": [{"type": "text", "text": "The plan"}], "display": true},
+        {"type": "custom_message", "id": "b", "parentId": "a", "content": "For Pi: the plan", "display": false},
+    ]});
+    feed(&mut reopened, &[&serde_json::json!({"type": "response", "command": "get_entries", "success": true, "data": data}).to_string()]);
+    assert_eq!(shown(&reopened), ["The plan"]);
+}
+
+#[test]
+fn a_refusal_says_what_was_refused() {
+    let mut t = Transcript::default();
+    let plan = serde_json::json!({"pier": 1, "auto": "denied", "tool": "bash", "detail": "rm x\nls", "mode": "Plan"}).to_string();
+    feed(
+        &mut t,
+        &[
+            &envelope("a", "bash", serde_json::json!({"detail": "cargo test\n  --release"})),
+            &envelope("b", "write", serde_json::json!({"path": "a.txt", "detail": "a.txt"})),
+            &envelope("w", "write", serde_json::json!({"detail": "{\n  \"path\": \"big.bin\",\n  \"content\": \"…\"\n}"})),
+            &envelope("c", "mcp__github__create_issue", serde_json::json!({"detail": "{\n \"title\": \"x\"\n}"})),
+            &serde_json::json!({"type": "extension_ui_request", "id": "n", "method": "notify", "message": plan}).to_string(),
+        ],
+    );
+    for id in ["a", "b", "w", "c"] {
+        t.answer(id, false);
+    }
+    let texts: Vec<_> = t.entries.iter().map(|e| e.text.as_str()).collect();
+    let denied = ["Denied: cargo test", "Denied: write a.txt", "Denied: write big.bin", "Denied: mcp__github__create_issue"];
+    assert_eq!(texts, [&["Refused in Plan mode: rm x"], &denied[..]].concat());
 }
 
 #[test]
@@ -423,6 +578,30 @@ fn tool_calls_link_to_results_and_stay_small() {
 }
 
 #[test]
+fn what_a_command_printed_is_kept_on_its_call() {
+    let mut t = Transcript::default();
+    let log: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+    feed(
+        &mut t,
+        &[&history(serde_json::json!([
+            {"role":"assistant","content":[
+                {"type":"toolCall","id":"b","name":"bash","arguments":{"command":"make"}},
+                {"type":"toolCall","id":"r","name":"read","arguments":{"path":"a"}},
+                {"type":"toolCall","id":"e","name":"edit","arguments":{"path":"a"}}
+            ]},
+            {"role":"toolResult","toolCallId":"b","toolName":"bash","content":[{"type":"text","text":log}],"isError":false},
+            {"role":"toolResult","toolCallId":"r","toolName":"read","content":[{"type":"text","text":"a whole file"}],"isError":false},
+            {"role":"toolResult","toolCallId":"e","toolName":"edit","content":[{"type":"text","text":"No match"}],"isError":true}
+        ]))],
+    );
+    let output = |i: usize| t.entries[i].output.as_deref();
+    let kept = output(0).unwrap();
+    assert!(kept.starts_with("…\nline 101\n") && kept.ends_with("line 300"), "its end, where the result is: {kept}");
+    assert_eq!(output(1), None, "a file read is not a command");
+    assert_eq!(output(2), Some("No match"), "why a tool failed");
+}
+
+#[test]
 fn session_stats_are_read_and_refreshed_per_answer() {
     let mut t = Transcript::default();
     feed(&mut t, &[r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}"#]);
@@ -458,16 +637,16 @@ fn slash_palette_matches_prefix_first() {
         ]}}"#],
     );
     let names = |input: &str| crate::complete::commands(&t.commands, input).iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-    assert_eq!(names("/"), ["fix-tests", "prune", "skill:review"], "all, sorted");
+    assert_eq!(names("/"), ["compact", "fix-tests", "prune", "skill:review"], "all, sorted, with the one Pi leaves out");
     assert_eq!(names("/pr"), ["prune"]);
     assert_eq!(names("/RE"), ["skill:review"], "case-insensitive, matches inside the name too");
-    assert_eq!(names("/t"), ["fix-tests"], "contains, not only prefix");
+    assert_eq!(names("/ix"), ["fix-tests"], "contains, not only prefix");
     assert!(names("/fix-tests now").is_empty(), "arguments being typed: palette gone");
     assert!(names("fix").is_empty(), "only after a leading /");
 }
 
 #[test]
-fn diffs_reach_the_approval_and_the_edit_result() {
+fn diffs_reach_the_approval_and_the_edits_call() {
     let mut t = Transcript::default();
     feed(
         &mut t,
@@ -485,13 +664,61 @@ fn diffs_reach_the_approval_and_the_edit_result() {
         &mut t,
         &[
             r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"e1","toolName":"edit"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"e2","toolName":"edit"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"e2","toolName":"edit","isError":false,"result":{"content":[],"details":{"diff":"x","patch":"@@ -1 +1,2 @@\n-c\n+C\n+D"}}}"#,
             r#"{"type":"tool_execution_end","toolCallId":"e1","toolName":"edit","isError":false,"result":{"content":[],"details":{"diff":"x","patch":"--- a\n+++ a\n@@ -1 +1 @@\n-b\n+B"}}}"#,
             r#"{"type":"tool_execution_end","toolCallId":"b1","toolName":"bash","isError":false,"result":{"content":[],"details":{}}}"#,
         ],
     );
-    let result = t.entries.iter().find(|e| e.text == "edit → ok").unwrap();
-    assert_eq!(result.diff.as_deref(), Some("--- a\n+++ a\n@@ -1 +1 @@\n-b\n+B"));
-    assert_eq!(t.entries.iter().find(|e| e.text == "bash → ok").unwrap().diff, None);
+    let changes: Vec<_> = t.entries.iter().filter_map(|e| Some((e.tool_id.as_deref()?, e.diff.as_deref()?, e.diff_counts))).collect();
+    let (first, second) = ("--- a\n+++ a\n@@ -1 +1 @@\n-b\n+B", "@@ -1 +1,2 @@\n-c\n+C\n+D");
+    assert_eq!(changes, [("e1", first, (1, 1)), ("e2", second, (2, 1))], "each with its own call, in whatever order they end");
+}
+
+#[test]
+fn pi_works_while_an_agent_does_though_another_waits() {
+    let agents = |statuses: &str| {
+        format!(
+            r#"{{"type":"tool_execution_update","toolCallId":"c1","toolName":"subagent","partialResult":{{"details":{{"mode":"parallel","results":[{statuses}]}}}}}}"#
+        )
+    };
+    let mut t = Transcript::default();
+    let feed = |t: &mut Transcript, line: &str| t.apply_event(&crate::pi::process::parse_line(line.as_bytes()).unwrap().unwrap());
+    feed(&mut t, r#"{"type":"agent_start"}"#);
+    feed(
+        &mut t,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"subagent"}}"#,
+    );
+    feed(&mut t, &agents(r#"{"agent":"a","status":"running"},{"agent":"b","status":"running"}"#));
+    assert!(t.works());
+    feed(
+        &mut t,
+        r#"{"type":"extension_ui_request","id":"q","method":"confirm","title":"a: Allow bash?","message":"{\"pier\":1,\"tool\":\"bash\",\"detail\":\"ls\",\"outside\":[],\"agent\":\"a\"}"}"#,
+    );
+    assert!(t.state.is_running() && t.works(), "b goes on");
+    feed(&mut t, &agents(r#"{"agent":"a","status":"running"},{"agent":"b","status":"completed"}"#));
+    assert!(t.state.is_running() && !t.works(), "all that is left waits for the user");
+    feed(
+        &mut t,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"c2","toolName":"bash"}}"#,
+    );
+    assert!(t.works(), "a build beside the agents");
+
+    feed(&mut t, r#"{"type":"extension_ui_request","id":"r","method":"confirm","title":"Allow bash?","message":"make"}"#);
+    t.outbox.clear();
+    feed(&mut t, &agents(r#"{"agent":"a","status":"failed"},{"agent":"b","status":"completed"}"#));
+    assert_eq!(t.approvals.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["r"], "a has gone, and its request with it");
+    assert_eq!(t.outbox, [Command::cancel_dialog("q")]);
+    assert_eq!(t.state, State::Blocked, "the other one still waits");
+}
+
+#[test]
+fn a_refused_call_is_told_from_one_that_failed() {
+    for words in REFUSALS {
+        assert!(crate::pi::process::APPROVALS_EXTENSION.contains(words), "{words}");
+    }
+    let said = |output: &str| Entry { output: Some(output.into()), ..Entry::new(Kind::Tool, "bash {}") }.is_refused();
+    assert!(said("The user refused this.") && !said("fatal: not a git repository"));
 }
 
 #[test]
@@ -561,7 +788,7 @@ fn a_whole_call_keeps_its_target_and_a_streaming_one_reads_it_live() {
 fn runs_group_steps_and_say_what_they_did() {
     let tool = |text: &str, ok| Entry { ok, ..Entry::new(Kind::Tool, text) };
     let entries = vec![
-        Entry::new(Kind::Notice, "Session resumed."),
+        Entry::new(Kind::Notice, "Conversation opened again."),
         Entry::new(Kind::User, "first"),
         Entry::new(Kind::Thinking, "hmm"),
         tool(r#"read {"path":"a.md"}"#, Some(true)),
@@ -620,4 +847,15 @@ fn an_answer_remembers_the_model_that_wrote_it() {
     );
     assert_eq!(t.answered_by.as_deref(), Some("anthropic~work/claude-opus-5-5"));
     assert_eq!(t.entries[1].model.as_deref(), Some("anthropic~work/claude-opus-5-5"));
+}
+
+#[test]
+fn modes_match_the_extension() {
+    let source = crate::pi::process::APPROVALS_EXTENSION;
+    let line = source.lines().find(|l| l.starts_with("const MODES")).expect("MODES in the extension");
+    for (key, label) in MODES {
+        let said = |key: &str| line.contains(&format!(" {key}: \"{label}\""));
+        assert!(said(key) || said(&format!("\"{key}\"")), "{label}");
+    }
+    assert_eq!(line.matches(": \"").count(), MODES.len());
 }

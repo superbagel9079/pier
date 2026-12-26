@@ -21,8 +21,12 @@ const BROWSER_READS = new Set([
 // Shell tools: their paths can only be guessed from the command text.
 const SHELLS = new Set(["bash", "powershell"]);
 // Pi auto-resolves the dialog to "not confirmed" after this; Pier shows the countdown. Pier's setting, passed in the
-// environment; 0 means never (no timeout); missing or invalid: 60 s.
+// environment. Without one Pi waits as long as it takes.
 const TIMEOUT_MS = approvalTimeout(process.env.PIER_APPROVAL_TIMEOUT_MS);
+// Pier refuses a request one second before Pi's own timeout (EXPIRY_MARGIN in session/transcript/approvals.rs), and its
+// answer takes a moment to come: a "no" this close to the timeout is nobody's answer.
+const EXPIRY_MARGIN_MS = 1500;
+const NO_ANSWER = "The user did not answer in time. This is not a refusal: do not work around it, say what you need and stop.";
 // Version of the structured JSON dialog message Pier reads.
 const ENVELOPE_VERSION = 1;
 // Shell paths that are not files the agent writes to.
@@ -32,16 +36,19 @@ const PREVIEW_MAX_BYTES = 2_000_000;
 // Pi's whole-file diff is synchronous and slow on large rewrites: past this many lines on either side, write gets
 // no preview and edit is previewed around its changes only.
 const DIFF_MAX_FILE_LINES = 2000;
+// A longer diff of a written file (a whole program on one line) is not saved in the conversation.
+const WRITTEN_MAX = 256 * 1024;
 // A longer diff is cut, and says so: the rest is not shown, never silently dropped.
 const PREVIEW_MAX_LINES = 3000;
 // Permission modes set by Pier with `/pier-mode <key>`; the label is the status Pier shows and reads back.
 // supervised: writes and runs ask. accept-edits: write/edit inside the folder pass. plan: writes and runs are refused.
-const MODES: Record<string, string> = { supervised: "Supervised", "accept-edits": "Accept edits", plan: "Plan (read-only)" };
+const MODES: Record<string, string> = { supervised: "Supervised", "accept-edits": "Accept edits", plan: "Plan" };
 // Read-only commands allowed while the allowlist file does not exist; keep in sync with `allowlist::DEFAULTS`.
 // `git branch` is left out: with arguments it deletes.
 const DEFAULT_ALLOWED = ["ls", "dir", "pwd", "git status", "git diff", "git log", "git show", "Get-ChildItem", "Get-Location"];
 // Any of these makes a command more than one simple command (chaining, pipes, redirections, substitutions,
-// variables, PowerShell subexpressions and escapes): it then always asks, whatever the allowlist says.
+// variables, PowerShell subexpressions and escapes): it then always asks, whatever the allowlist says. `isAllowed` cuts
+// at `&&` first.
 const SHELL_META = /[;&|<>`$()%!{}\r\n]/;
 // Reasons shown as a red badge; a command with one is never allowed by the allowlist. A hint, not a guarantee.
 // Checked with Unicode dashes replaced by `-`, since PowerShell accepts them in parameter names.
@@ -62,11 +69,10 @@ const RISKS: [RegExp, string][] = [
 // Same set as Pi's own path normalization.
 const UNICODE_SPACES = /[  -​  　﻿]/g;
 
-/** The approval timeout in ms from Pier's setting: undefined (Pi waits forever) for 0, 60 s when missing or invalid. */
+/** The approval timeout in ms from Pier's setting; undefined, Pi waits for the user, for 0 or anything unreadable. */
 export function approvalTimeout(raw: string | undefined): number | undefined {
-	const ms = Number(raw ?? "60000");
-	if (!Number.isFinite(ms) || ms < 0 || raw?.trim() === "") return 60_000;
-	return ms === 0 ? undefined : ms;
+	const ms = Number(raw);
+	return Number.isFinite(ms) && ms > 0 ? ms : undefined;
 }
 
 function home(): string {
@@ -176,17 +182,26 @@ function risks(command: string): string[] {
 
 // Places whose content makes later commands run code (git config and hooks, Pi's project extensions and settings),
 // and Pier's own lists: a write there always asks, even in Accept edits.
-const PROTECTED_DIRS = new Set([".git", ".pi", ".agents"]);
+const PROTECTED_DIRS = new Set([".git", ".pi", ".agents", ".husky", ".githooks"]);
 const PROTECTED_FILES = new Set([".gitattributes", ".gitmodules", ".gitconfig"]);
 // At the folder's top, these would make it a bare git repository (HEAD and config are what git looks for), whose
 // config runs code on the next `git status`. Pier also starts Pi with `safe.bareRepository=explicit`; this is the
 // second lock. Files only: a `config/` folder is ordinary.
 const ROOT_GIT_FILES = new Set(["head", "config", "packed-refs", "commondir", "gitdir"]);
+// Git runs these by name from the folder `core.hooksPath` names, which may be any folder of the project; `git status`
+// alone runs the first one.
+const GIT_HOOKS = new Set(
+	("post-index-change fsmonitor-watchman applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg " +
+		"commit-msg post-commit pre-rebase post-checkout post-merge pre-push reference-transaction pre-auto-gc post-rewrite sendemail-validate").split(" "),
+);
+// Programs Pi and its tools start by name: Windows looks for them in the folder first. Pier does not start Pi in a
+// folder that holds one (`planted_program` in process.rs).
+const PLANTED = /^(npx|npm|node|git|gh|glab|tea|pwsh|powershell|bash|where|taskkill|uv|uvx|bun|bunx|deno|docker|python|python3|py)\.(exe|com|cmd|bat)$/;
 
 /** Whether `path` (as the agent wrote it) lands in a protected place. Windows ignores case, trailing dots and
  *  spaces, and `:stream` suffixes in names, so `.GIT.`, `.git::$INDEX_ALLOCATION` are `.git` too. `rootFiles`: also
- *  the names that make the folder's top a bare repository; false for a command's arguments, where `HEAD` is a
- *  revision far more often than a file. */
+ *  the names that make the folder's top a bare repository and those of git's hooks; false for a command's arguments,
+ *  where `HEAD` is a revision far more often than a file. */
 function isProtected(cwd: string, path: string, rootFiles = true): boolean {
 	let target: string;
 	let base: string;
@@ -201,6 +216,9 @@ function isProtected(cwd: string, path: string, rootFiles = true): boolean {
 	if (names.some((n) => PROTECTED_DIRS.has(n)) || PROTECTED_FILES.has(names.at(-1) ?? "")) return true;
 	const rel = relative(base, target).split(/[\\/]/);
 	if (rootFiles && rel.length === 1 && ROOT_GIT_FILES.has(clean(rel[0]))) return true;
+	if (rootFiles && GIT_HOOKS.has(names.at(-1) ?? "")) return true;
+	// In any folder for a written file: an agent may be started there.
+	if ((rootFiles || rel.length === 1) && PLANTED.test(clean(rel.at(-1) ?? ""))) return true;
 	const pierDir = dirname(allowlistPath()).toLowerCase();
 	return target.toLowerCase().startsWith(pierDir + "\\") || target.toLowerCase().startsWith(pierDir + "/");
 }
@@ -231,9 +249,9 @@ function simpleAndInside(command: string, cwd: string): boolean {
 }
 
 /** An argument after an allowlisted prefix: plain characters only. No `\` (bash escapes such as `\/\/host`), no `:`
- *  (`-Path:\\host`, `FileSystem::`), no leading `/` and no `..`: anything else makes the command ask. */
+ *  (`-Path:\\host`, `FileSystem::`), no leading `/` and no `..`, even glued to an option (`-t../out`): anything else makes the command ask. */
 function plainArgument(arg: string): boolean {
-	return /^[A-Za-z0-9_.,+=@\/-]+$/.test(arg) && !arg.startsWith("/") && !arg.split("/").includes("..");
+	return /^[A-Za-z0-9_.,+=@\/-]+$/.test(arg) && !arg.startsWith("/") && !/(^|\/|^-.*)\.\.(\/|$)/.test(arg);
 }
 
 /** Whether an argument names a protected place, alone or glued to an option: `-o=.git/hooks/x`, `-t.git/hooks`,
@@ -245,15 +263,40 @@ function protectedArgument(cwd: string, arg: string): boolean {
 	return [arg, ...arg.split("="), ...glued].some((p) => p !== "" && isProtected(cwd, p, false));
 }
 
-/** The allowlist entry that lets `command` pass without asking, if any: it must start with the entry, word by word,
- *  and every following word must be a plain argument. */
-function allowedBy(command: string, cwd: string): string | null {
-	if (!simpleAndInside(command, cwd)) return null;
+// Harmless alone, as each call has a shell of its own; before `&&` they can change what the next command does, or where:
+// `cd sub && git status` runs the git config of `sub`, `printf -v PATH bin && git status` runs `bin/git`.
+const CHANGES_NEXT = new Set((
+	// All of bash's own commands but those that only print or test (echo, pwd, true, false, test); `time` is a keyword.
+	". : alias bg bind break builtin caller cd command compgen complete compopt continue coproc declare dirs disown enable eval exec exit " +
+	"export fc fg getopts hash help history jobs kill let local logout mapfile popd printf pushd read readarray readonly return set shift " +
+	"shopt source suspend time times trap type typeset ulimit umask unalias unset wait " +
+	// PowerShell's, for its folder, variables, aliases and modules.
+	"chdir set-location sl push-location pop-location set-alias sal new-alias nal import-alias ipal set-variable sv new-variable nv " +
+	"clear-variable clv remove-variable rv set-item si new-item ni clear-item cli remove-item import-module ipmo remove-module rmo " +
+	// What moves or makes a link: arguments are checked for links into `.git` before the first command runs.
+	"mv move move-item mi mvi ren rename-item rni ln mklink"
+).split(" "));
+
+/** Whether `command` passes without asking: a command of the allowlist, or several joined by `&&`, each allowed by
+ *  itself. Every other way to join commands asks.
+ *  shortcut: links are looked at before the first command runs, so one that `git checkout` or `tar` brings is not seen;
+ *  check again between the commands if those are ever offered by "always allow". */
+function isAllowed(command: string, cwd: string): boolean {
+	const parts = command.split("&&");
+	// `@name`: PowerShell puts there a list the command before may have kept (`-OutVariable name`).
+	const changes = (part: string) => /=/.test(words(part)[0]) || CHANGES_NEXT.has(programName(words(part)[0])) || /\s@/.test(part);
+	return risks(command).length === 0 && parts.every((p) => allowedAlone(p, cwd)) && (parts.length === 1 || !parts.some(changes));
+}
+
+/** Whether a single command passes: it must start with an entry of the allowlist, word by word, and every following
+ *  word must be a plain argument. */
+function allowedAlone(command: string, cwd: string): boolean {
+	if (!simpleAndInside(command, cwd)) return false;
 	const have = words(command);
 	const entry = allowlist().find((e) => words(e).every((w, i) => have[i] === w));
 	// Arguments land nowhere protected either: an entry `cp` must not let `cp x .git/hooks/pre-commit` through.
 	const rest = entry === undefined ? [] : have.slice(words(entry).length);
-	return entry !== undefined && rest.every((a) => plainArgument(a) && !protectedArgument(cwd, a)) ? entry : null;
+	return entry !== undefined && rest.every((a) => plainArgument(a) && !protectedArgument(cwd, a));
 }
 
 /** A program's name as Windows finds it: `Python.EXE` is `python`. */
@@ -297,7 +340,7 @@ function allowAs(command: string, cwd: string): string | null {
 	return sub && Object.hasOwn(SUBCOMMANDS, name) && SUBCOMMANDS[name].includes(sub) ? `${program} ${sub}` : null;
 }
 
-type Patcher =(path: string, oldContent: string, newContent: string) => string;
+type Patcher = (path: string, oldContent: string, newContent: string) => string;
 let patcher: Promise<Patcher | null> | undefined;
 
 /** Pi's own diff (the same format as the patch Pi reports after an edit). Inside Pi this import maps to Pi's copy. */
@@ -321,6 +364,20 @@ function currentContent(cwd: string, path: string): string {
 	if (!stat.isFile()) throw new Error("not a regular file");
 	if (stat.size > PREVIEW_MAX_BYTES) throw new Error("file too big for a preview");
 	return lf(readFileSync(abs, "utf8"));
+}
+
+/** What tells whether a file changed: its time and size; empty when there is none (or on the network, never touched). */
+function stamp(cwd: string, path: unknown): string {
+	if (typeof path !== "string") return "";
+	try {
+		const target = normalize(path);
+		const abs = resolve(cwd, target);
+		if (isNetworkPath(target) || isNetworkPath(abs)) return "";
+		const { mtimeMs, size } = statSync(abs);
+		return `${mtimeMs} ${size}`;
+	} catch {
+		return "";
+	}
 }
 
 const lineCount = (text: string) => text.split("\n").length;
@@ -388,21 +445,21 @@ function deepFreeze<T>(value: T): T {
 	return value;
 }
 
-/** Pi's own built-in, not an extension tool registered under the same name. */
-/** One of Pier's browser tools that only look, registered by Pi's own MCP support (not an extension's look-alike). */
-function isBrowserRead(pi: any, name: string): boolean {
+/** One of Pier's browser tools that only look, registered by Pi's own MCP support (not an extension's look-alike).
+ *  Given a `filename`, it writes what it read over that file of the project: no longer only a look. */
+function isBrowserRead(pi: any, name: string, input: any): boolean {
 	const m = /^mcp__pier[-_]browser__(.+)$/.exec(name);
-	if (!m || !BROWSER_READS.has(m[1])) return false;
+	if (!m || !BROWSER_READS.has(m[1]) || input.filename !== undefined) return false;
 	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
 	return tool?.sourceInfo?.source === "builtin" && tool?.sourceInfo?.path === "builtin:mcp";
 }
 
+/** Pi's own built-in, not an extension tool registered under the same name. */
 function isBuiltin(pi: any, name: string): boolean {
 	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
 	return tool?.sourceInfo?.source === "builtin";
 }
 
-/** A decision taken without asking, for Pier's transcript and journal. */
 // ------------------------------------------------------------------------------------------ signing in to a forge
 
 // The forges Pi may ask Pier to sign in to, and the tool that keeps each one's accounts.
@@ -426,10 +483,12 @@ function validHost(h: unknown): h is string {
 	return typeof h === "string" && h.length > 0 && h.length < 254 && !/^[.-]/.test(h) && /^[A-Za-z0-9.:-]+$/.test(h);
 }
 
-/** The forge tool's program: on PATH, or where winget puts it (installed after Pier started). */
-function forgeProgram(cli: string): string {
+/** The forge tool's program: on PATH, or where winget puts it (installed after Pier started). Always by its whole
+ *  path: by its name alone, Windows would run one the project holds. Null when it is not installed. */
+function forgeProgram(cli: string): string | null {
 	const exe = `${cli}.exe`;
 	const dirs = [
+		...(process.env.PATH ?? "").split(";").map((d) => d.replace(/"/g, "").trim()).filter((d) => isAbsolute(d)),
 		join(process.env.LOCALAPPDATA ?? "", "Microsoft", "WinGet", "Links"),
 		join(process.env.ProgramFiles ?? "C:\\Program Files", "GitHub CLI"),
 		join(process.env.ProgramFiles ?? "C:\\Program Files", "glab"),
@@ -439,12 +498,14 @@ function forgeProgram(cli: string): string {
 		const p = join(d, exe);
 		if (existsSync(p)) return p;
 	}
-	return cli;
+	return null;
 }
 
 function runForge(cli: string, args: string[]): Promise<{ ok: boolean; text: string; missing: boolean }> {
 	return new Promise((done) => {
-		execFile(forgeProgram(cli), args, { windowsHide: true, timeout: 20000, env: { ...process.env, GH_PROMPT_DISABLED: "1", NO_COLOR: "1" } }, (err: any, stdout, stderr) => {
+		const program = forgeProgram(cli);
+		if (program === null) return done({ ok: false, text: "", missing: true });
+		execFile(program, args, { windowsHide: true, timeout: 20000, env: { ...process.env, GH_PROMPT_DISABLED: "1", NO_COLOR: "1" } }, (err: any, stdout, stderr) => {
 			done({ ok: !err, text: `${stdout ?? ""}\n${stderr ?? ""}`, missing: err?.code === "ENOENT" });
 		});
 	});
@@ -511,7 +572,9 @@ function registerConnect(pi: any) {
 				allowAs: null,
 				connect: { forge, host, reason },
 			});
-			const ok = await ctx.ui.confirm(`Connect to ${f.name}?`, message, { timeout: TIMEOUT_MS });
+			const asked = Date.now();
+			const ok = await ctx.ui.confirm(`Connect to ${f.name}?`, message, { timeout: TIMEOUT_MS, signal });
+			if (ok !== true && unanswered(asked)) return text(NO_ANSWER);
 			if (ok !== true) return text("The user did not allow signing in. Do not ask for a token; go on without the account or ask what they prefer.");
 			onUpdate?.(text(`Waiting for the user to sign in to ${f.name}: the code is in Pier's right column.`));
 			const started = Date.now();
@@ -534,6 +597,11 @@ function isOwnConnect(pi: any, name: string): boolean {
 	return path === SELF;
 }
 
+/** Whether a "no" to a request made at `asked` came from the timeout, not from the user. */
+function unanswered(asked: number): boolean {
+	return TIMEOUT_MS !== undefined && Date.now() - asked >= TIMEOUT_MS - EXPIRY_MARGIN_MS;
+}
+
 function tellPier(ctx: any, decision: "allowed" | "denied", tool: string, what: string, by: string) {
 	ctx.ui.notify(JSON.stringify({ pier: ENVELOPE_VERSION, auto: decision, tool, detail: what, mode: by }));
 }
@@ -543,6 +611,12 @@ export default function (pi: any) {
 
 	// Each session (a new one, a fork) starts supervised: a mode never outlives the session it was set in.
 	let mode = "supervised";
+	// Pi's `write` reports no diff, as its `edit` does: the one it is about to make, by call, for its result.
+	const written = new Map<string, string>();
+	const keepWritten = (event: any, diff: string | null) => {
+		if (event.toolName !== "write" || !isBuiltin(pi, "write") || diff === null || diff.length > WRITTEN_MAX) return;
+		if (/^@@/m.test(diff)) written.set(event.toolCallId, diff);
+	};
 	// Read by Pier's agents (pier-agents.ts, in this same Pi): each agent works in the conversation's mode.
 	Object.defineProperty(globalThis, Symbol.for("pier.mode"), { get: () => mode, configurable: true });
 
@@ -566,6 +640,8 @@ export default function (pi: any) {
 			}
 			mode = wanted;
 			ctx.ui.setStatus("pier-supervision", MODES[mode]);
+			// The agents at work follow it too (pier-agents adds one listener for each).
+			for (const tell of (globalThis as any)[Symbol.for("pier.mode.listeners")] ?? []) tell(mode);
 		},
 	});
 
@@ -579,7 +655,7 @@ export default function (pi: any) {
 			if (isOwnConnect(pi, event.toolName)) return undefined;
 			const what = detail(event.toolName, input, true);
 			// Looking at the page in Pier's browser: shown as allowed, never asked, in every mode.
-			if (isBrowserRead(pi, event.toolName)) {
+			if (isBrowserRead(pi, event.toolName, input)) {
 				tellPier(ctx, "allowed", event.toolName, what, "read-only");
 				return undefined;
 			}
@@ -593,16 +669,18 @@ export default function (pi: any) {
 			if (mode === "accept-edits" && plainEdit) {
 				tellPier(ctx, "allowed", event.toolName, what, MODES[mode]);
 				deepFreeze(input);
+				if (event.toolName === "write") keepWritten(event, await preview("write", input, ctx.cwd));
 				return undefined;
 			}
 			const shellCommand = SHELLS.has(event.toolName) && typeof input.command === "string" ? input.command : null;
 			// Only Pi's own shell tools run what the allowlist read: a replaced one may do anything with the text.
 			const ownShell = shellCommand !== null && isBuiltin(pi, event.toolName);
-			if (ownShell && allowedBy(shellCommand, ctx.cwd) !== null) {
-				tellPier(ctx, "allowed", event.toolName, what, "allowlist");
+			if (ownShell && isAllowed(shellCommand, ctx.cwd)) {
+				tellPier(ctx, "allowed", event.toolName, what, "allowed command");
 				deepFreeze(input);
 				return undefined;
 			}
+			const asIs = stamp(ctx.cwd, input.path);
 			const diff = await preview(event.toolName, input, ctx.cwd);
 			// Structured, so no text in a command (a marker, a fake warning line) can pass for something else.
 			const message = JSON.stringify({
@@ -618,13 +696,27 @@ export default function (pi: any) {
 				// What Pier's "always allow" button would add; null when this command can never be allowlisted.
 				allowAs: ownShell ? allowAs(shellCommand, ctx.cwd) : null,
 			});
-			const ok = await ctx.ui.confirm(`Allow ${event.toolName}?`, message, { timeout: TIMEOUT_MS });
-			if (ok !== true) return { block: true, reason: "Denied in Pier (or timed out)" };
+			const asked = Date.now();
+			// With Pi's own signal: Stop would wait for the answer otherwise.
+			const ok = await ctx.ui.confirm(`Allow ${event.toolName}?`, message, { timeout: TIMEOUT_MS, signal: ctx.signal });
+			if (ok !== true) return { block: true, reason: unanswered(asked) ? NO_ANSWER : "The user refused this." };
+			// The user can take hours: a whole file written over what changed meanwhile would lose it, unseen on the card.
+			// An edit only replaces the text it still finds.
+			if (event.toolName === "write" && stamp(ctx.cwd, input.path) !== asIs) {
+				return { block: true, reason: "Not written: the file changed while this waited for the user. Read it again, then write it again." };
+			}
 			deepFreeze(input);
+			keepWritten(event, diff);
 			return undefined;
 		} catch (e) {
 			// Fail closed: no decision means no execution.
 			return { block: true, reason: `Approval failed: ${e}` };
 		}
+	});
+
+	pi.on("tool_result", async (event: any) => {
+		const patch = written.get(event.toolCallId);
+		written.delete(event.toolCallId);
+		return patch !== undefined && !event.isError ? { details: { ...event.details, patch } } : undefined;
 	});
 }

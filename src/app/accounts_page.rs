@@ -92,18 +92,14 @@ fn host_id(f: Forge) -> egui::Id {
 }
 
 pub(super) fn show(ui: &mut egui::Ui) {
-    ui.label(
-        RichText::new("GitHub, GitLab and Forgejo keep your accounts in their own tools (gh, glab, tea) and Windows' credential store. Pi uses the same accounts in its terminal; it asks before signing in.")
-            .small()
-            .weak(),
-    );
+    ui.label(RichText::new("Pi uses these accounts for git. It asks before signing in.").small().weak());
     ui.add_space(12.0);
     if sign_in_card(ui) {
         ui.add_space(12.0);
     }
     for f in forge::ALL {
         forge_card(ui, f);
-        ui.add_space(12.0);
+        style::hairline(ui);
     }
 }
 
@@ -111,12 +107,11 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
     let t = style::theme(ui);
     let k = known(ui.ctx(), f);
     let running = forge::sign_in_state().is_some_and(|s| s.running());
-    style::card(ui).inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
+    ui.scope(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         // The forge, its tool and version.
-        let line = ui.horizontal(|ui| {
-            ui.set_min_height(60.0);
+        let names = |ui: &mut egui::Ui| {
             let (slot, _) = ui.allocate_exact_size(egui::vec2(30.0, 1.0), egui::Sense::hover());
             ui.add_space(4.0);
             let detail = match (&k.version, k.at) {
@@ -125,107 +120,114 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
                 (None, _) => format!("{} is not installed", f.cli()),
             };
             text(ui, f.name(), &detail);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if k.at.is_some() && k.version.is_none() {
-                    if ui
-                        .add(style::primary(ui, &format!("Install {}", f.cli())))
-                        .tip(format!("winget install --id {} -e", f.winget()))
-                        .clicked()
-                        && let Err(e) = forge::install(f)
-                    {
-                        with(f, |k| k.said = Some(e));
-                    }
-                    if ui
-                        .add(
-                            egui::Button::image(style::image(icons::REFRESH, 14.0).tint(t.dim).alt_text("Look again"))
-                                .frame_when_inactive(false),
-                        )
-                        .tip("Look again")
-                        .clicked()
-                    {
-                        forget(f);
-                    }
-                } else if k.version.is_some() {
-                    // The public forge by default; a company's or one's own server on asking.
-                    let other_id = host_id(f).with("other");
-                    let other = ui.data(|d| d.get_temp::<bool>(other_id).unwrap_or(false));
-                    let mut host: String = ui.data(|d| d.get_temp(host_id(f))).unwrap_or_default();
-                    let wanted = if other && !host.trim().is_empty() { host.trim().to_owned() } else { f.default_host().to_owned() };
-                    let b = egui::Button::image_and_text(style::image(icons::PLUS, 14.0).tint(t.fg), "Add an account");
-                    if ui.add_enabled(!running && forge::valid_host(&wanted), b).tip(format!("Sign in on {wanted}")).clicked() {
-                        forge::start_sign_in(f, &wanted, None);
-                    }
-                    if other {
-                        // Back to the public forge: the field goes, and what was typed with it.
-                        let close = egui::Button::image(style::image(icons::X, 12.0).tint(t.dim).alt_text("Back to the public server"))
-                            .frame_when_inactive(false);
-                        if ui.add(close).tip(format!("Back to {}", f.default_host())).clicked() {
-                            host.clear();
-                            ui.data_mut(|d| d.insert_temp(other_id, false));
-                        } else {
-                            ui.add(egui::TextEdit::singleline(&mut host).desired_width(150.0).hint_text("git.example.com"));
-                        }
-                        ui.data_mut(|d| d.insert_temp(host_id(f), host));
-                    } else if ui
-                        .add(egui::Label::new(RichText::new("Another server").small().color(t.link)).sense(egui::Sense::click()))
-                        .tip(format!("An account on a server of your own or your company's, not {}", f.default_host()))
-                        .clicked()
-                    {
-                        ui.data_mut(|d| d.insert_temp(other_id, true));
-                    }
-                }
-            });
             slot
+        };
+        let line = style::sides(ui, 50.0, names, |ui| {
+            if k.at.is_some() && k.version.is_none() {
+                if ui
+                    .add(style::primary(ui, &format!("Install {}", f.cli())))
+                    .tip(format!("winget install --id {} -e", f.winget()))
+                    .clicked()
+                    && let Err(e) = forge::install(f)
+                {
+                    with(f, |k| k.said = Some(e));
+                }
+                if ui
+                    .add(
+                        egui::Button::image(style::image(icons::REFRESH, 14.0).tint(t.dim).alt_text("Look again"))
+                            .frame_when_inactive(false),
+                    )
+                    .tip("Look again")
+                    .clicked()
+                {
+                    forget(f);
+                }
+            } else if k.version.is_some() {
+                // The public forge by default; a company's or one's own server on asking.
+                let other_id = host_id(f).with("other");
+                let other = ui.data(|d| d.get_temp::<bool>(other_id).unwrap_or(false));
+                let mut host: String = ui.data(|d| d.get_temp(host_id(f))).unwrap_or_default();
+                let wanted = if other && !host.trim().is_empty() { host.trim().to_owned() } else { f.default_host().to_owned() };
+                let b = egui::Button::image_and_text(style::image(icons::PLUS, 14.0).tint(t.fg), "Add an account");
+                if ui.add_enabled(!running && forge::valid_host(&wanted), b).tip(format!("Sign in on {wanted}")).clicked() {
+                    forge::start_sign_in(f, &wanted, None);
+                }
+                if other {
+                    // Back to the public forge: the field goes, and what was typed with it.
+                    let close = egui::Button::image(style::image(icons::X, 12.0).tint(t.dim).alt_text("Back to the public server"))
+                        .frame_when_inactive(false);
+                    if ui.add(close).tip(format!("Back to {}", f.default_host())).clicked() {
+                        host.clear();
+                        ui.data_mut(|d| d.insert_temp(other_id, false));
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut host)
+                                .desired_width((ui.available_width() - 16.0).clamp(60.0, 150.0))
+                                .hint_text("git.example.com"),
+                        );
+                    }
+                    ui.data_mut(|d| d.insert_temp(host_id(f), host));
+                } else if ui
+                    .add(egui::Label::new(RichText::new("Another server").small().color(t.link)).sense(egui::Sense::click()))
+                    .tip(format!("An account on a server of your own or your company's, not {}", f.default_host()))
+                    .clicked()
+                {
+                    ui.data_mut(|d| d.insert_temp(other_id, true));
+                }
+            }
         });
         paint_logo(ui, icon(f), line.inner, line.response.rect);
         // Its accounts.
         for a in &k.accounts {
-            ui.painter().hline(ui.max_rect().x_range().expand(16.0), ui.cursor().top(), egui::Stroke::new(1.0, t.line));
-            let line = ui.horizontal(|ui| {
-                ui.set_min_height(52.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, t.line));
+            let names = |ui: &mut egui::Ui| {
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(30.0, 1.0), egui::Sense::hover());
                 ui.add_space(4.0);
                 let state = if a.broken {
-                    "Signed out by the forge: sign in again".to_owned()
+                    "Signed out: sign in again".to_owned()
                 } else if a.active {
                     format!("{} · in use", a.host)
                 } else {
                     a.host.clone()
                 };
                 text(ui, &a.user, &state);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let out = egui::Button::image_and_text(style::image(icons::LOG_OUT, 14.0).tint(t.fg), "Sign out");
-                    if ui.add(out).clicked() {
-                        let a = a.clone();
-                        let ctx = ui.ctx().clone();
-                        std::thread::spawn(move || {
-                            let r = forge::sign_out(&a);
-                            with(a.forge, |k| k.said = r.err());
-                            forget(a.forge);
-                            ctx.request_repaint();
-                        });
-                    }
-                    if a.forge == Forge::GitHub && !a.active && !a.broken && ui.button("Use this one").tip("gh auth switch").clicked() {
-                        let a = a.clone();
-                        let ctx = ui.ctx().clone();
-                        std::thread::spawn(move || {
-                            let r = forge::switch(&a);
-                            with(a.forge, |k| k.said = r.err());
-                            forget(a.forge);
-                            ctx.request_repaint();
-                        });
-                    }
-                    if a.broken && ui.add_enabled(!running, egui::Button::new("Sign in again")).clicked() {
-                        forge::start_sign_in(a.forge, &a.host, None);
-                    }
-                });
                 slot
+            };
+            let line = style::sides(ui, 46.0, names, |ui| {
+                let out = egui::Button::image_and_text(style::image(icons::LOG_OUT, 14.0).tint(t.fg), "Sign out");
+                if ui.add(out).clicked() {
+                    let a = a.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let r = forge::sign_out(&a);
+                        with(a.forge, |k| k.said = r.err());
+                        forget(a.forge);
+                        ctx.request_repaint();
+                    });
+                }
+                if a.forge == Forge::GitHub
+                    && !a.active
+                    && !a.broken
+                    && ui.add(style::button(ui, "Use this one")).tip("gh auth switch").clicked()
+                {
+                    let a = a.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let r = forge::switch(&a);
+                        with(a.forge, |k| k.said = r.err());
+                        forget(a.forge);
+                        ctx.request_repaint();
+                    });
+                }
+                if a.broken && ui.add_enabled(!running, egui::Button::new("Sign in again")).clicked() {
+                    forge::start_sign_in(a.forge, &a.host, None);
+                }
             });
             let r = egui::Rect::from_center_size(egui::pos2(line.inner.center().x, line.response.rect.center().y), egui::vec2(16.0, 16.0));
             style::image(icons::USER, 16.0).tint(if a.broken { t.red } else { t.dim }).paint_at(ui, r);
         }
         if let Some(e) = k.error.as_ref().or(k.said.as_ref()) {
-            ui.painter().hline(ui.max_rect().x_range().expand(16.0), ui.cursor().top(), egui::Stroke::new(1.0, t.line));
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, t.line));
             ui.add_space(10.0);
             ui.add(egui::Label::new(RichText::new(e).small().color(t.red)).wrap());
             ui.add_space(10.0);
@@ -235,15 +237,16 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
 
 fn text(ui: &mut egui::Ui, title: &str, detail: &str) {
     ui.vertical(|ui| {
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(title);
         ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate());
-        ui.add_space(12.0);
+        ui.add_space(8.0);
     });
 }
 
-fn paint_logo(ui: &mut egui::Ui, icon: icons::Icon, slot: egui::Rect, row: egui::Rect) {
+/// A row's icon on its square, over the room kept in `slot` and in the middle of `row`.
+pub(super) fn paint_logo(ui: &mut egui::Ui, icon: icons::Icon, slot: egui::Rect, row: egui::Rect) {
     let t = style::theme(ui);
     let r = egui::Rect::from_center_size(egui::pos2(slot.center().x, row.center().y), egui::vec2(30.0, 30.0));
     ui.painter().rect_filled(r, style::radius(ui), t.wash(0.06));
@@ -275,7 +278,7 @@ pub(super) fn sign_in_card(ui: &mut egui::Ui) -> bool {
             ui.label(RichText::new(&s.host).small().weak());
             if s.running() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(style::button(ui, "Cancel")).clicked() {
                         forge::cancel();
                     }
                 });
@@ -309,19 +312,13 @@ pub(super) fn sign_in_card(ui: &mut egui::Ui) -> bool {
                     ui.label(RichText::new(code).monospace().size(20.0).strong());
                     if ui.add(style::primary(ui, "Copy and open")).tip(url).clicked() {
                         ui.ctx().copy_text(code.clone());
-                        open_link(url);
+                        super::open_link(url);
                     }
                 });
                 waiting(ui, &format!("Waiting for you on {}…", s.host));
             }
             Phase::Window => {
-                ui.label(
-                    RichText::new(format!(
-                        "{} asks its questions in the window that opened. Pier waits for the account to show.",
-                        s.forge.cli()
-                    ))
-                    .small(),
-                );
+                ui.label(RichText::new("Answer the questions in the window that opened.").small());
                 waiting(ui, "Waiting for the account…");
             }
             Phase::Done { user } => {
@@ -342,7 +339,7 @@ pub(super) fn sign_in_card(ui: &mut egui::Ui) -> bool {
                         let _ = forge::install(s.forge);
                         forget(s.forge);
                     }
-                    if ui.button("Try again").clicked() {
+                    if ui.add(style::button(ui, "Try again")).clicked() {
                         forge::start_sign_in(s.forge, &s.host, s.asked_by_pi.clone());
                     }
                 });
@@ -351,11 +348,4 @@ pub(super) fn sign_in_card(ui: &mut egui::Ui) -> bool {
         ui.label(RichText::new("Pier never sees your password or token.").small().weak());
     });
     true
-}
-
-fn open_link(url: &str) {
-    if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c == '"') {
-        return;
-    }
-    let _ = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
 }

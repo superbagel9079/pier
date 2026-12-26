@@ -1,10 +1,10 @@
-//! Pier's menus and dropdowns: a card a little under its button and at least as wide, rows that light up in the
-//! accent, a check on the current choice, a filter field when a list is long, and under an option that needs it, a
-//! line saying what it does.
+//! Pier's menus and dropdowns: a card a little under its button and at least as wide, thin rows, the current choice on a
+//! grey ground, a filter field when a list is long, and at the foot, once, what the row under the pointer does.
 
 use super::icons::{self, Icon};
 use super::style::{self, mix};
 use eframe::egui::{self, Color32, Stroke};
+use std::sync::Arc;
 
 /// A list with more options than this gets a filter field.
 pub const FILTER_OVER: usize = 8;
@@ -13,16 +13,22 @@ const GAP: f32 = 4.0;
 /// Inside the card, around the rows.
 const MARGIN: i8 = 4;
 const ROW: f32 = 30.0;
-/// The check's column, then the mark's or the icon's.
+/// The mark's or the icon's column.
 const SLOT: f32 = 16.0;
 const PAD: f32 = 8.0;
 
-/// The menu's card, from the theme: its card colour, a neutral edge, a soft shadow.
+/// A menu's ground: the theme's cards, a touch lighter in a dark one, so it stands off them.
+fn ground(ui: &egui::Ui) -> Color32 {
+    let t = style::theme(ui);
+    if ui.visuals().dark_mode { mix(t.card, t.fg, 0.04) } else { t.card }
+}
+
+/// The menu's card: its ground, a neutral edge, a soft shadow.
 fn frame(ui: &egui::Ui) -> egui::Frame {
     let t = style::theme(ui);
     let dark = ui.visuals().dark_mode;
-    let edge = if dark { mix(t.card, t.fg, 0.08) } else { t.line };
-    egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0, edge)).corner_radius(radius(ui)).inner_margin(MARGIN).shadow(egui::Shadow {
+    let edge = if dark { mix(t.card, t.fg, 0.10) } else { t.line };
+    egui::Frame::new().fill(ground(ui)).stroke(Stroke::new(1.0, edge)).corner_radius(radius(ui)).inner_margin(MARGIN).shadow(egui::Shadow {
         offset: [0, 8],
         blur: 24,
         spread: 0,
@@ -56,11 +62,13 @@ pub fn show<R>(ui: &mut egui::Ui, button: egui::Button<'_>, content: impl FnOnce
 /// The menu under a trigger Pier draws itself (`response` must sense clicks): as `show`.
 pub fn under<R>(ui: &egui::Ui, response: egui::Response, content: impl FnOnce(&mut egui::Ui) -> R) -> (egui::Response, Option<R>) {
     let least = response.rect.width() - 2.0 * f32::from(MARGIN);
-    let mut opened = 0.0;
-    // A button in the right half opens its menu from its right edge: from its left, the menu would run past the
-    // window, be pushed back a frame later (a jump), and lose its right border meanwhile.
-    let screen = response.ctx.content_rect();
-    let align = if response.rect.center().x > screen.center().x { egui::RectAlign::BOTTOM_END } else { egui::RectAlign::BOTTOM_START };
+    // A button at the right of its row, or a menu too wide for the room at its right, opens from the button's right edge:
+    // from its left, the menu would run past the window, be pushed back a frame later (a jump), and lose its right
+    // border meanwhile. The width is known in time: the first pass is measured, not shown.
+    let key = response.id.with("menu width");
+    let wide = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+    let past = response.rect.left() + wide + 2.0 * f32::from(MARGIN) > response.ctx.content_rect().right();
+    let align = if ui.layout().prefer_right_to_left() || past { egui::RectAlign::BOTTOM_END } else { egui::RectAlign::BOTTOM_START };
     let inner = egui::Popup::menu(&response)
         .align(align)
         .gap(GAP)
@@ -69,40 +77,55 @@ pub fn under<R>(ui: &egui::Ui, response: egui::Response, content: impl FnOnce(&m
         .show(|ui| {
             // As wide as its widest row was on the last pass (the first is measured, not shown), never under the
             // button's width: left alone, the rows would take egui's default width for a floating area, 600 points.
-            let key = width_key(ui);
-            let pass = ui.ctx().cumulative_pass_nr();
-            let now = ui.input(|i| i.time);
-            let width = ui.data_mut(|d| {
-                let w = d.get_temp_mut_or_default::<Width>(key);
-                let shown = w.pass + 1 == pass;
-                w.used = if shown { w.next } else { 0.0 };
-                if !shown {
-                    w.opened = now;
-                }
-                opened = w.opened;
-                w.next = 0.0;
-                w.rows = 0;
-                w.pass = pass;
-                w.used
-            });
+            let (opened, width) = begin(ui);
             ui.set_min_width(least);
             ui.set_max_width(width.max(least));
             ui.spacing_mut().item_spacing.y = 1.0;
-            content(ui)
+            let out = content(ui);
+            tell(ui);
+            // The widest it was since it opened: a search that narrows it does not send it to the other side.
+            let before = if width == 0.0 { 0.0 } else { wide };
+            let now = ui.data(|d| d.get_temp::<Width>(width_key(ui))).unwrap_or_default().next;
+            let widest = before.max(now).max(ui.min_rect().width());
+            ui.data_mut(|d| d.insert_temp(key, widest));
+            (out, opened)
         });
-    // It opens from its button: from a little smaller and 4 px up, over 140 ms (egui fades it in meanwhile).
-    if let Some(inner) = &inner {
-        let ctx = &response.ctx;
-        let k = super::motion::entrance(ctx, opened, 0.0, 0.14);
-        let rect = inner.response.rect;
-        let origin = egui::pos2(rect.center().x, rect.top()).to_vec2();
-        let s = 0.96 + 0.04 * k;
-        let transform = egui::emath::TSTransform::from_translation(origin + egui::vec2(0.0, -4.0 * (1.0 - k)))
-            * egui::emath::TSTransform::from_scaling(s)
-            * egui::emath::TSTransform::from_translation(-origin);
-        ctx.set_transform_layer(inner.response.layer_id, if k < 1.0 { transform } else { egui::emath::TSTransform::IDENTITY });
-    }
-    (response, inner.map(|r| r.inner))
+    let inner = inner.map(|r| {
+        let rect = r.response.rect;
+        arrive(&response.ctx, &r.response, r.inner.1, egui::pos2(rect.center().x, rect.top()));
+        r.inner.0
+    });
+    (response, inner)
+}
+
+/// The menu `ui` is in starts a pass: when it opened, and how wide its rows were on the last one.
+fn begin(ui: &egui::Ui) -> (f64, f32) {
+    let key = width_key(ui);
+    let pass = ui.ctx().cumulative_pass_nr();
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|d| {
+        let w = d.get_temp_mut_or_default::<Width>(key);
+        let shown = w.pass + 1 == pass;
+        w.used = if shown { w.next } else { 0.0 };
+        if !shown {
+            w.opened = now;
+        }
+        w.next = 0.0;
+        w.told = std::mem::take(&mut w.tell);
+        w.pass = pass;
+        (w.opened, w.used)
+    })
+}
+
+/// A menu opens from where it was asked (`origin`): from a little smaller and 4 px up (egui fades it in meanwhile). Closed,
+/// it fades out where it was.
+fn arrive(ctx: &egui::Context, menu: &egui::Response, opened: f64, origin: egui::Pos2) {
+    let k = super::motion::entrance(ctx, opened, super::motion::SHOW);
+    ctx.set_transform_layer(
+        menu.layer_id,
+        if k < 1.0 { super::motion::grown(origin, k, -4.0) } else { egui::emath::TSTransform::IDENTITY },
+    );
+    super::motion::leaves(ctx, menu.layer_id);
 }
 
 /// A right-click menu on `response`, on Pier's card, `width` wide. `content` closes it with `ui.close()`.
@@ -111,18 +134,28 @@ pub fn context<R>(ui: &egui::Ui, response: &egui::Response, width: f32, content:
         .frame(frame(ui))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
+            let (opened, _) = begin(ui);
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 1.0;
-            content(ui)
+            let out = content(ui);
+            tell(ui);
+            (out, opened)
         })
-        .map(|r| r.inner)
+        .map(|r| {
+            arrive(&response.ctx, &r.response, r.inner.1, r.response.rect.left_top());
+            r.inner.0
+        })
 }
+
+/// The least a menu with a text field is wide: room to type a name in.
+const FIELD_WIDTH: f32 = 240.0;
 
 /// A text field as a menu's row: an icon, the text on a lit ground, no box of its own.
 pub fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, icon: Icon, limit: usize) -> egui::Response {
     let t = style::theme(ui);
+    want_width(ui, FIELD_WIDTH);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW + 2.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, row_radius(ui), mix(t.card, t.fg, 0.07));
+    ui.painter().rect_filled(rect, row_radius(ui), mix(ground(ui), t.fg, 0.07));
     let spot = egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + SLOT / 2.0, rect.center().y), egui::vec2(SLOT, SLOT));
     style::paint_icon(ui, icon, spot, 14.0, t.dim);
     let inner = egui::Rect::from_min_max(egui::pos2(spot.right() + 8.0, rect.top()), egui::pos2(rect.right() - PAD, rect.bottom()));
@@ -138,26 +171,43 @@ pub fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, icon: Icon, limit
     )
 }
 
-/// A menu's width: what its rows measured on the last pass, what they measure on this one; and when it opened, and
-/// how many rows came in so far this pass (each comes 15 ms after the one above).
-#[derive(Clone, Copy, Default)]
+/// What a menu keeps from one pass to the next: its width (what its rows measured on the last pass, what they measure on
+/// this one), when it opened, and what its rows have to say at its foot.
+#[derive(Clone, Default)]
 struct Width {
     used: f32,
     next: f32,
     pass: u64,
     opened: f64,
-    rows: u32,
+    /// On this pass, and on the last one.
+    tell: Tell,
+    told: Tell,
 }
 
-/// How far the next row of the menu `ui` is in has come in: 0 to 1.
-fn row_entrance(ui: &egui::Ui) -> f32 {
+/// What a menu says at its foot, on one line: the explanation of the row under the pointer (or the arrows), else of the
+/// current choice; and its height, always kept, so nothing moves from one row to the next.
+#[derive(Clone, Default)]
+struct Tell {
+    lit: Option<Arc<egui::Galley>>,
+    chosen: Option<Arc<egui::Galley>>,
+    height: f32,
+}
+
+/// A menu's explanations end in … past this width: on one line, the room kept is never empty.
+const TELL_WIDTH: f32 = 360.0;
+
+/// The menu's foot, when its rows have something to explain.
+fn tell(ui: &mut egui::Ui) {
     let key = width_key(ui);
-    let (opened, row) = ui.data_mut(|d| {
-        let w = d.get_temp_mut_or_default::<Width>(key);
-        w.rows += 1;
-        (w.opened, w.rows - 1)
-    });
-    super::motion::entrance(ui.ctx(), opened, 0.03 + 0.015 * row.min(8) as f32, 0.12)
+    let now = ui.data(|d| d.get_temp::<Width>(key)).unwrap_or_default().tell;
+    if now.height == 0.0 {
+        return;
+    }
+    separator(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), now.height + 6.0), egui::Sense::hover());
+    if let Some(g) = now.lit.or(now.chosen) {
+        ui.painter().galley(rect.left_top() + egui::vec2(PAD, 1.0), g, style::theme(ui).dim);
+    }
 }
 
 /// Where the menu `ui` is in keeps its width.
@@ -174,20 +224,28 @@ fn want_width(ui: &egui::Ui, width: f32) {
     });
 }
 
-/// A row of a menu: its text, and as asked a check, a project's mark or an icon, a dim note at the right (a path),
-/// keys, a line under it saying what it does.
+/// What a row shows of its option at its left (a theme's colours, a gradient), drawn in the room it is given.
+pub type Art<'a> = &'a dyn Fn(&egui::Ui, egui::Rect);
+/// The same for each option of a list.
+pub type ArtOf<'a, T> = &'a dyn Fn(&egui::Ui, egui::Rect, T);
+/// Its size.
+pub const ART: egui::Vec2 = egui::vec2(44.0, 16.0);
+
+/// A row of a menu: its text, and as asked a project's mark, an icon or a picture of the option, a dim note at the right
+/// (a path), keys, and what the menu's foot says while the row is lit.
 #[derive(Default)]
 pub struct Item<'a> {
     text: &'a str,
-    /// `Some`: a choice, checked when `true`; `None`: an action, with no check column.
+    /// `Some`: a choice, on a grey ground when `true`; `None`: an action.
     chosen: Option<bool>,
     mark: Option<&'a std::path::Path>,
     icon: Option<Icon>,
+    art: Option<Art<'a>>,
     note: Option<&'a str>,
     keys: &'a [&'a str],
     detail: Option<&'a str>,
-    /// Lit as under the pointer: the row the arrows reached in a filtered list.
-    lit: bool,
+    /// In a filtered list, whether it is the lit row: the one the arrows or the pointer reached last.
+    lit: Option<bool>,
     /// Where a filter matched, in bytes of `text`: drawn in the accent.
     found: Option<std::ops::Range<usize>>,
     /// What cannot be taken back in the menu (Delete): its text and icon in red, lit in red.
@@ -204,7 +262,7 @@ impl<'a> Item<'a> {
         Self { text, ..Self::default() }
     }
 
-    /// A choice, checked when it is the current one.
+    /// A choice, on a grey ground when it is the current one.
     pub fn chosen(mut self, on: bool) -> Self {
         self.chosen = Some(on);
         self
@@ -221,26 +279,31 @@ impl<'a> Item<'a> {
         self
     }
 
+    pub fn art(mut self, art: Option<Art<'a>>) -> Self {
+        self.art = art;
+        self
+    }
+
     /// A dim note at the right: a folder's path.
     pub fn note(mut self, note: &'a str) -> Self {
         self.note = Some(note);
         self
     }
 
-    /// Keys at the right, each in its cap: `&["Ctrl", "O"]`.
+    /// Keys at the right: `&["Ctrl", "O"]`.
     pub fn keys(mut self, keys: &'a [&'a str]) -> Self {
         self.keys = keys;
         self
     }
 
-    /// A line under the text saying what the option does.
+    /// What the option does: said at the menu's foot while the row is lit.
     pub fn detail(mut self, detail: &'a str) -> Self {
         self.detail = Some(detail);
         self
     }
 
     pub fn lit(mut self, lit: bool) -> Self {
-        self.lit = lit;
+        self.lit = Some(lit);
         self
     }
 
@@ -256,23 +319,25 @@ impl<'a> Item<'a> {
         let small = egui::TextStyle::Small.resolve(ui.style());
         let ink = if self.danger { t.red } else { t.fg };
         let text = ui.painter().layout_job(highlighted(self.text, self.found.clone(), body, ink, t.accent));
-        let detail = self.detail.map(|d| ui.painter().layout(d.to_owned(), small.clone(), t.dim, 280.0));
-        let note = self.note.map(|n| ui.painter().layout_no_wrap(n.to_owned(), small.clone(), t.dim));
-        let caps: Vec<_> = self
-            .keys
-            .iter()
-            .map(|k| ui.painter().layout_no_wrap((*k).to_owned(), egui::FontId::proportional(style::text::MICRO), t.dim))
-            .collect();
-        let caps_width: f32 = caps.iter().map(|g| cap_width(g) + 3.0).sum();
+        let detail = self.detail.map(|d| {
+            let mut job = egui::text::LayoutJob::simple_singleline(d.to_owned(), small.clone(), t.dim);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(TELL_WIDTH);
+            ui.painter().layout_job(job)
+        });
+        let keys = (!self.keys.is_empty()).then(|| self.keys.join("+"));
+        let note = self.note.map(str::to_owned).or(keys).map(|n| ui.painter().layout_no_wrap(n, small.clone(), t.dim));
 
-        // Left to right: the check's column, the mark or icon, the text; at the right the note or the keys.
-        let check = if self.chosen.is_some() { SLOT + 6.0 } else { 0.0 };
-        let lead = if self.mark.is_some() || self.icon.is_some() { SLOT + 8.0 } else { 0.0 };
-        let text_width = text.size().x.max(detail.as_ref().map_or(0.0, |d| d.size().x));
-        let right = note.as_ref().map_or(0.0, |n| n.size().x + 24.0) + if caps.is_empty() { 0.0 } else { caps_width + 21.0 };
-        let height = detail.as_ref().map_or(ROW, |d| ROW + d.size().y + 1.0);
-        let desired = egui::vec2(PAD + check + lead + text_width + right + PAD, height);
-        want_width(ui, desired.x);
+        // Left to right: the mark, the icon or the picture, the text; at the right the note or the keys.
+        let lead = if self.art.is_some() {
+            ART.x + 10.0
+        } else if self.mark.is_some() || self.icon.is_some() {
+            SLOT + 8.0
+        } else {
+            0.0
+        };
+        let right = note.as_ref().map_or(0.0, |n| n.size().x + 24.0);
+        let desired = egui::vec2(PAD + lead + text.size().x + right + PAD, ROW);
+        want_width(ui, desired.x.max(detail.as_ref().map_or(0.0, |d| d.size().x + 2.0 * PAD)));
         let (rect, response) = ui.allocate_at_least(desired, egui::Sense::click());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         let label = self.text.to_owned();
@@ -281,56 +346,52 @@ impl<'a> Item<'a> {
             Some(on) => egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &label),
             None => egui::WidgetInfo::labeled(egui::Role::MenuItem, true, &label),
         });
-        let arrived = row_entrance(ui);
+        if self.lit == Some(true) && ui.data(|d| d.get_temp(lit_moved())).unwrap_or(false) {
+            ui.scroll_to_rect(rect, None);
+        }
+        let on = self.lit.unwrap_or(response.hovered()) || response.has_focus();
+        if let Some(d) = detail {
+            let key = width_key(ui);
+            ui.data_mut(|data| {
+                let tell = &mut data.get_temp_mut_or_default::<Width>(key).tell;
+                tell.height = tell.height.max(d.size().y);
+                if on {
+                    tell.lit = Some(d);
+                } else if chosen == Some(true) {
+                    tell.chosen = Some(d);
+                }
+            });
+        }
         if !ui.is_rect_visible(rect) {
             return response;
         }
-        let lit = style::hover_fade(ui, &response, response.hovered() || self.lit || response.has_focus());
-        // The rows come in one after the other as the menu opens.
-        let before = ui.opacity();
-        ui.multiply_opacity(arrived);
+        let lit = style::hover_fade(ui, &response, on);
         let painter = ui.painter();
-        if lit > 0.0 {
-            let tint = if self.danger { t.red } else { t.accent };
-            painter.rect_filled(rect, row_radius(ui), mix(t.card, tint, 0.18).gamma_multiply(lit));
+        let ground = ground(ui);
+        let rest = if chosen == Some(true) { 0.12 } else { 0.0 };
+        let fill = if self.danger { mix(ground, t.red, 0.16 * lit) } else { mix(ground, t.fg, rest + (0.07 - rest * 0.3) * lit) };
+        if fill != ground {
+            painter.rect_filled(rect, row_radius(ui), fill);
         }
         let mut x = rect.left() + PAD;
-        // The first line's middle: the text, the check, the mark sit on it; the detail goes under.
-        let line = rect.top() + ROW / 2.0;
-        if self.chosen == Some(true) {
-            let spot = egui::Rect::from_center_size(egui::pos2(x + SLOT / 2.0, line), egui::vec2(SLOT, SLOT));
-            style::paint_icon(ui, icons::CHECK, spot, 14.0, t.accent);
-        }
-        x += check;
+        let line = rect.center().y;
         let spot = egui::Rect::from_center_size(egui::pos2(x + SLOT / 2.0, line), egui::vec2(SLOT, SLOT));
-        if let Some(folder) = self.mark {
+        if let Some(art) = self.art {
+            art(ui, egui::Rect::from_min_size(egui::pos2(x, line - ART.y / 2.0), ART));
+        } else if let Some(folder) = self.mark {
             style::paint_folder_mark(painter, spot, folder, style::radius(ui).min(3));
         } else if let Some(icon) = self.icon {
             style::paint_icon(ui, icon, spot, 16.0, if self.danger { t.red } else { t.dim });
         }
         x += lead;
         let text_top = line - text.size().y / 2.0;
+        let base = text_top + style::baseline(&text);
         painter.galley(egui::pos2(x, text_top), text, ink);
-        if let Some(d) = detail {
-            painter.galley(egui::pos2(x, text_top + ROW / 2.0 + 3.0), d, t.dim);
-        }
-        let mut end = rect.right() - PAD;
-        for g in caps.into_iter().rev() {
-            let cap = egui::Rect::from_min_max(egui::pos2(end - cap_width(&g), line - 9.0), egui::pos2(end, line + 9.0));
-            painter.rect_filled(cap, style::radius(ui).min(4), mix(t.card, t.accent, 0.22));
-            painter.galley(cap.center() - g.size() / 2.0, g, t.dim);
-            end = cap.left() - 3.0;
-        }
         if let Some(n) = note {
-            painter.galley(egui::pos2(end - n.size().x, line - n.size().y / 2.0), n, t.dim);
+            painter.galley(egui::pos2(rect.right() - PAD - n.size().x, base - style::baseline(&n)), n, t.dim);
         }
-        ui.set_opacity(before);
         response
     }
-}
-
-fn cap_width(galley: &egui::Galley) -> f32 {
-    (galley.size().x + 10.0).max(18.0)
 }
 
 /// `text` in `color`, the `found` part in the accent and semibold.
@@ -363,12 +424,42 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
+/// A few short options on one row under their `title` (two rows if they do not fit): the one clicked. The menu stays
+/// open, so the new choice is seen.
+pub fn choices(ui: &mut egui::Ui, title: &str, options: &[String], current: Option<usize>) -> Option<usize> {
+    let t = style::theme(ui);
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let galleys: Vec<_> = options.iter().map(|o| ui.painter().layout_no_wrap(o.clone(), small.clone(), t.dim)).collect();
+    want_width(ui, galleys.iter().map(|g| g.size().x + 2.0 * PAD).sum());
+    heading(ui, title);
+    let mut pick = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+        for (n, g) in galleys.into_iter().enumerate() {
+            let on = current == Some(n);
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(g.size().x + 2.0 * PAD, 26.0), egui::Sense::click());
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, format!("{title}: {}", options[n])));
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let lit = style::hover_fade(ui, &r, r.hovered() || r.has_focus());
+            let chosen = super::motion::toggle(ui.ctx(), r.id.with("on"), on, super::motion::QUICK);
+            ui.painter().rect_filled(rect, row_radius(ui), mix(ground(ui), t.fg, 0.07 * lit * (1.0 - chosen) + 0.13 * chosen));
+            style::focus_ring(ui, &r, rect);
+            ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, mix(t.dim, t.fg, lit.max(chosen)));
+            if r.clicked() {
+                pick = Some(n);
+            }
+        }
+    });
+    ui.add_space(2.0);
+    pick
+}
+
 /// A hairline between groups.
 pub fn separator(ui: &mut egui::Ui) {
     let t = style::theme(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 7.0), egui::Sense::hover());
     let y = rect.center().y.round() - 0.5;
-    ui.painter().hline(rect.left() + 6.0..=rect.right() - 6.0, y, Stroke::new(1.0, mix(t.card, t.fg, 0.10)));
+    ui.painter().hline(rect.left() + 6.0..=rect.right() - 6.0, y, Stroke::new(1.0, mix(ground(ui), t.fg, 0.10)));
 }
 
 /// A dim line of help in a menu, wrapped at a menu's width: a label would take all the screen's while the menu is
@@ -396,14 +487,21 @@ fn note_in(ui: &mut egui::Ui, text: &str, color: Color32) {
 /// A menu's help line wraps at the menu's width, or this if the menu is narrower.
 const NOTE_WIDTH: f32 = 260.0;
 
-/// A long list's filter: a search field at the top of the menu, focused as it opens. The arrows move the lit row,
-/// Enter picks it.
+/// Whether the lit row moved at this frame other than under the pointer: it is brought into sight.
+fn lit_moved() -> egui::Id {
+    egui::Id::NULL.with("menu lit moved")
+}
+
+/// A long list's filter: a search field at the top of the menu, focused as it opens. The lit row is the current choice at
+/// first, then where the arrows or the pointer take it; Enter picks it.
 pub struct Filter {
     id: egui::Id,
     pub text: String,
     lit: usize,
     step: isize,
     enter: bool,
+    /// The menu opened at this pass.
+    fresh: bool,
 }
 
 #[derive(Clone, Default)]
@@ -423,14 +521,22 @@ impl Filter {
         if fresh {
             state = FilterState::default();
         }
-        // Taken before the field sees them: a single-line field would move its cursor with them.
-        let (up, down, enter) = ui.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-            )
-        });
+        // Taken before the field sees them: a single-line field would move its cursor with them. Once Tab has gone on to a
+        // row, they are the row's.
+        let field_id = id.with("field");
+        let typing = ui.memory(|m| m.focused().is_none_or(|f| f == field_id));
+        let (up, down, enter) = if !typing {
+            Default::default()
+        } else {
+            ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            })
+        };
+        ui.data_mut(|d| d.insert_temp(lit_moved(), up || down || fresh));
         let t = style::theme(ui);
         let field = ui
             .horizontal(|ui| {
@@ -439,14 +545,16 @@ impl Filter {
                 style::paint_icon(ui, icons::SEARCH, spot, 14.0, t.dim);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.text)
+                        .id(field_id)
                         .hint_text(hint)
                         .frame(egui::Frame::NONE)
                         .background_color(Color32::TRANSPARENT)
+                        .align(egui::Align2::LEFT_CENTER)
                         .desired_width(f32::INFINITY),
                 )
             })
             .inner;
-        if fresh || (!field.has_focus() && state.text.is_empty()) {
+        if fresh || ui.memory(|m| m.focused().is_none()) {
             field.request_focus();
         }
         if field.changed() {
@@ -454,7 +562,7 @@ impl Filter {
         }
         separator(ui);
         state.pass = pass;
-        let filter = Filter { id, text: state.text.clone(), lit: state.lit, step: isize::from(down) - isize::from(up), enter };
+        let filter = Filter { id, text: state.text.clone(), lit: state.lit, step: isize::from(down) - isize::from(up), enter, fresh };
         ui.data_mut(|d| d.insert_temp(id, state));
         filter
     }
@@ -464,10 +572,13 @@ impl Filter {
         found_in(text, &self.text)
     }
 
-    /// With `count` rows matching: the lit one (the arrows moved it) and, if Enter was pressed, the one it picked.
-    pub fn rows(&mut self, ui: &egui::Ui, count: usize) -> (usize, Option<usize>) {
+    /// With `count` rows matching, `current` the one chosen now: the lit one and, if Enter was pressed, the one it picked.
+    pub fn rows(&mut self, ui: &egui::Ui, count: usize, current: Option<usize>) -> (usize, Option<usize>) {
         if count == 0 {
             return (0, None);
+        }
+        if self.fresh {
+            self.lit = current.unwrap_or(0);
         }
         self.lit = self.lit.saturating_add_signed(self.step).min(count - 1);
         let picked = self.enter.then_some(self.lit);
@@ -476,11 +587,11 @@ impl Filter {
         (lit, picked)
     }
 
-    /// The help line at the bottom.
-    pub fn footer(ui: &mut egui::Ui) {
-        separator(ui);
-        note(ui, "Arrows to move, Enter to pick");
-        ui.add_space(2.0);
+    /// The pointer moved onto row `n` (`row`): it is the lit one from now on. At rest there, it leaves it to the arrows.
+    pub fn follow(&self, ui: &egui::Ui, n: usize, row: &egui::Response) {
+        if row.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            ui.data_mut(|d| d.get_temp_mut_or_default::<FilterState>(self.id).lit = n);
+        }
     }
 }
 
@@ -495,17 +606,20 @@ fn found_in(text: &str, needle: &str) -> Option<Option<std::ops::Range<usize>>> 
     hay.find(&pin).map(|at| Some(at..at + pin.len()))
 }
 
-/// Picks one of `options` from a menu under `button`: a check on the current one, a filter past `FILTER_OVER`, and
-/// under each option its detail when `details` has one (same order; empty for none).
+/// Picks one of `options` from a menu under `button`: the current one on a grey ground, a filter past `FILTER_OVER`, a
+/// picture before each when `art` draws one, and at the foot the lit one's detail when `details` has them (same order;
+/// empty for none). Returns the lit option while the menu is open: a setting that can be tried
+/// before it is chosen shows it.
 pub fn choose<T: PartialEq + Copy>(
     ui: &mut egui::Ui,
-    button: egui::Button<'_>,
+    button: egui::Response,
     value: &mut T,
     options: &[(T, &str)],
     details: &[&str],
-) -> egui::Response {
-    let filter_id = ui.next_auto_id().with("menu_filter");
-    let (response, picked) = show(ui, button, |ui| {
+    art: Option<ArtOf<T>>,
+) -> Option<T> {
+    let filter_id = button.id.with("menu_filter");
+    let (_, picked) = under(ui, button, |ui| {
         let mut filter = (options.len() > FILTER_OVER).then(|| Filter::show(ui, filter_id, "Filter"));
         let matches: Vec<(usize, Option<std::ops::Range<usize>>)> = options
             .iter()
@@ -515,40 +629,52 @@ pub fn choose<T: PartialEq + Copy>(
                 None => Some((i, None)),
             })
             .collect();
-        let (lit, entered) = filter.as_mut().map_or((usize::MAX, None), |f| f.rows(ui, matches.len()));
+        let current = matches.iter().position(|(i, _)| options[*i].0 == *value);
+        let (lit, entered) = filter.as_mut().map_or((usize::MAX, None), |f| f.rows(ui, matches.len(), current));
         let mut pick = entered.map(|n| matches[n].0);
+        let mut tried = filter.as_ref().and(matches.get(lit)).map(|m| m.0);
         super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(360.0), [false, true], |ui| {
             if matches.is_empty() {
                 note(ui, "Nothing matches.");
             }
             for (n, (i, found)) in matches.iter().enumerate() {
                 let (v, label) = options[*i];
-                let mut item = Item::new(label).chosen(v == *value).lit(n == lit).found(found.clone());
-                if let Some(d) = details.get(*i).filter(|d| !d.is_empty()) {
+                let draw = art.map(|art| move |ui: &egui::Ui, rect| art(ui, rect, v));
+                let mut item = Item::new(label).chosen(v == *value).found(found.clone()).art(draw.as_ref().map(|d| d as Art<'_>));
+                if let Some(d) = details.get(*i) {
                     item = item.detail(d);
                 }
-                if item.show(ui).clicked() {
+                if filter.is_some() {
+                    item = item.lit(n == lit);
+                }
+                let r = item.show(ui);
+                match &filter {
+                    Some(f) => f.follow(ui, n, &r),
+                    None if r.hovered() || r.has_focus() => tried = Some(*i),
+                    None => {}
+                }
+                if r.clicked() {
                     pick = Some(*i);
                 }
             }
         });
-        if filter.is_some() {
-            Filter::footer(ui);
-        }
         if pick.is_some() {
             ui.close();
         }
-        pick
+        (pick, tried)
     });
-    if let Some(Some(i)) = picked {
+    let (pick, tried) = picked?;
+    if let Some(i) = pick {
         *value = options[i].0;
+        return None;
     }
-    response
+    tried.map(|i| options[i].0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::found_in;
+    use super::{egui, found_in};
+    use egui_kittest::kittest::Queryable;
 
     #[test]
     fn a_filter_finds_its_text_whatever_the_case() {
@@ -559,5 +685,34 @@ mod tests {
         assert_eq!(found_in("Cascadia Mono", "arial"), None);
         // Accented letters keep their byte offsets.
         assert_eq!(found_in("Rosé Pine", "pine"), Some(Some(6..10)));
+    }
+
+    /// Where a menu 240 points wide stands, on each picture that shows it, under a button at `x` in a window 1000 wide.
+    fn lefts(x: f32) -> Vec<f32> {
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 400.0]).build_ui(move |ui| {
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.add_space(x - ui.cursor().left());
+                super::show(ui, egui::Button::new("open"), |ui| {
+                    let r = ui.allocate_response(egui::vec2(super::FIELD_WIDTH, 30.0), egui::Sense::hover());
+                    if !ui.is_sizing_pass() {
+                        ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::NULL.with("lefts")).push(r.rect.left()));
+                    }
+                });
+            });
+        });
+        h.get_by_label("open").click();
+        h.run_steps(6);
+        h.ctx.data(|d| d.get_temp(egui::Id::NULL.with("lefts"))).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_menu_opens_under_its_buttons_left_edge_while_there_is_room() {
+        let margin = f32::from(super::MARGIN);
+        let roomy = lefts(700.0);
+        assert!(!roomy.is_empty() && roomy.iter().all(|l| (l - 700.0 - margin).abs() < 2.0), "{roomy:?}");
+        let near_the_edge = lefts(900.0);
+        assert!(!near_the_edge.is_empty() && near_the_edge.iter().all(|l| *l + super::FIELD_WIDTH < 1000.0), "{near_the_edge:?}");
+        assert!(near_the_edge.windows(2).all(|w| w[0] == w[1]), "it does not jump: {near_the_edge:?}");
     }
 }

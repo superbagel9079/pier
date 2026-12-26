@@ -2,14 +2,14 @@
 
 mod approvals;
 
-pub use approvals::{ARM_DELAY, Approval};
+pub use approvals::{ARM_DELAY, Approval, Ask};
 
 use super::diff;
 use super::journal::Record;
 use super::state::State;
 use crate::pi::process::Incoming;
 use crate::pi::protocol::{
-    AssistantPart, ClearedQueue, Command, Event, ForkMessage, HistoryMessage, ImageContent, ModelInfo, PiCommand, Queued, Role,
+    AssistantPart, ClearedQueue, Command, Content, Event, ForkMessage, HistoryMessage, ImageContent, ModelInfo, PiCommand, Queued, Role,
     SessionStats, StateData, StreamEvent, UiRequest, patch_of,
 };
 use std::collections::{HashMap, VecDeque};
@@ -19,7 +19,7 @@ use std::time::Instant;
 /// Status key set by Pier's approval extension once it is active in Pi.
 pub const SUPERVISION_KEY: &str = "pier-supervision";
 /// Permission modes of Pier's extension: the key `/pier-mode` takes, and the label it reports as its status.
-pub const MODES: [(&str, &str); 3] = [("supervised", "Supervised"), ("accept-edits", "Accept edits"), ("plan", "Plan (read-only)")];
+pub const MODES: [(&str, &str); 3] = [("supervised", "Supervised"), ("accept-edits", "Accept edits"), ("plan", "Plan")];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -28,7 +28,7 @@ pub enum Kind {
     Thinking,
     /// A tool call: `name {arguments}`; its `ok` says how it ended.
     Tool,
-    /// A tool's result line; it carries the edit's patch, if any.
+    /// A tool's result line; it carries the pictures the tool gave Pi, if any.
     ToolResult,
     Notice,
     Error,
@@ -42,17 +42,21 @@ pub struct Entry {
     pub text: String,
     /// For tool entries: the call id, linking a call to its result.
     pub tool_id: Option<String>,
-    /// For a tool call: `Some(true)` once it ran fine, `Some(false)` if it failed or was refused.
+    /// For a tool call: `Some(true)` once it ran fine, `Some(false)` if it failed or was refused. For an error:
+    /// `Some(false)` when it ended Pi's answer.
     pub ok: Option<bool>,
-    /// For an `edit` that ran: the exact unified patch Pi reports.
+    /// For a file's change that ran, on its call: the exact unified patch Pi reports.
     pub diff: Option<String>,
     /// Lines added and removed in diff, counted once.
     pub diff_counts: (usize, usize),
-    /// For a checkpoint entry: its id in the folder's checkpoint repository.
+    /// For a checkpoint entry, or a message read back from a saved conversation: the checkpoint's id in the folder's
+    /// checkpoint repository.
     pub checkpoint: Option<String>,
     /// For a checkpoint taken before a message: that message's text (what Fork pairs it by).
     pub before: Option<String>,
-    /// For a tool call that needed a permission: who allowed it ("allowed by you", "allowlist", a mode's name).
+    /// For a message of the user's: its time as Pi keeps it, the same once the conversation is reopened.
+    pub sent_at: Option<u64>,
+    /// For a tool call that needed a permission: who allowed it ("allowed by you", "allowed command", a mode's name).
     pub allowed: Option<String>,
     /// For a message of the user's: the images sent with it; for a tool's result: the pictures it gave Pi (a
     /// screenshot). Base64, shared, so copies of the entry stay cheap.
@@ -64,12 +68,24 @@ pub struct Entry {
     /// For a tool call once it is whole: what it acts on (`tool_summary`'s target), read once, so the views that go
     /// over every call at every frame do not parse its arguments again.
     pub target: Option<String>,
+    /// For a shell command, or a tool that failed: the end of what came back.
+    pub output: Option<String>,
 }
 
 impl Entry {
     /// A call of the agents Pi runs: a card of its own, shown even in a folded run.
     pub fn is_agents(&self) -> bool {
         self.kind == Kind::Tool && self.text.split(' ').next() == Some(crate::session::agents::TOOL)
+    }
+
+    /// An error that ended Pi's answer, not one about something else (a picture not attached, an extension).
+    pub fn is_failed_answer(&self) -> bool {
+        self.kind == Kind::Error && self.ok == Some(false)
+    }
+
+    /// A call the user or a mode did not let run: it failed for no other reason.
+    pub fn is_refused(&self) -> bool {
+        self.output.as_deref().is_some_and(|o| REFUSALS.iter().any(|r| o.starts_with(r)))
     }
 }
 
@@ -84,11 +100,13 @@ impl Entry {
             diff_counts: (0, 0),
             checkpoint: None,
             before: None,
+            sent_at: None,
             allowed: None,
             images: vec![],
             agents: None,
             model: None,
             target: None,
+            output: None,
         }
     }
 
@@ -111,10 +129,29 @@ impl Entry {
     }
 }
 
+/// Where a summary took the place of what is above, for the model only: the conversation keeps it all.
+const SUMMARY_MADE: &str = "Summary made: Pi goes on from it.";
+
+const CUT_SHORT: &str = "The answer was cut: the model reached its length limit.";
+
+/// Pi's own command, which its list of commands leaves out and a prompt does not run: Pier offers it and sends it apart.
+pub(crate) const COMPACT: &str = "compact";
+const BUILT_IN: &str = "built-in";
+
+/// How the line of a retry goes on, after why the last try failed.
+const TRYING_AGAIN: &str = ". Trying again in ";
+const RETRY_REASON_CHARS: usize = 120;
+
 /// Lines of an edit's patch kept for the whole session (the full patch stays in Pi's session file).
 const PATCH_MAX_LINES: usize = 3000;
+/// How the answers of extension/pier-approvals.ts to a call that may not run start.
+const REFUSALS: [&str; 3] = ["The user refused this.", "The user did not answer in time.", "Plan mode in Pier:"];
 /// Tool call text kept for display; the full arguments (a whole written file) stay in Pi's session file.
 const TOOL_TEXT_MAX: usize = 2000;
+
+/// What is kept of a command's output, from its end (all Pi read of it stays in its session file).
+const OUTPUT_LINES: usize = 200;
+const OUTPUT_MAX: usize = 16 * 1024;
 
 /// Stderr lines kept, and the length of one: an unreadable event is logged whole.
 const STDERR_LINES: usize = 200;
@@ -173,8 +210,6 @@ pub struct Transcript {
     pub(crate) thinking: Option<String>,
     /// Models Pi knows, from `get_available_models` (asked when the model menu opens).
     pub(crate) models: Vec<ModelInfo>,
-    /// provider/id of each model in lowercase, for the menu's search.
-    pub(crate) model_keys: Vec<String>,
     /// Pi has answered `get_available_models` at least once: an empty list then means no provider is set up.
     pub(crate) models_known: bool,
     /// Thinking levels the current model accepts.
@@ -189,16 +224,29 @@ pub struct Transcript {
     pub(crate) fork_messages: Vec<ForkMessage>,
     /// A fork just switched the session: the history about to load is the fork's, not a resume.
     forked: bool,
-    /// Checkpoint entry kept across a fork (the undo point of a restore made for it), shown after the fork's history.
+    /// The undo point of a restore, kept across a fork or a new Pi: shown after the history.
     carried: Option<Entry>,
+    /// The entries of the messages Pi has just read, for the tab to write down their checkpoints.
+    pub(crate) just_read: Vec<usize>,
+    /// A saved history has just come: the tab asks for the checkpoints of its messages.
+    pub(crate) history_loaded: bool,
     /// contentIndex -> entry index, for the assistant message being streamed.
     blocks: HashMap<u64, usize>,
     /// State to return to once the approval queue empties (an approval can arrive outside a run).
     blocked_from: Option<State>,
     /// When the current (or last) run started, for the Working clock.
     run_started: Option<Instant>,
+    /// The user asked for a summary and it is not made yet: Pi refuses messages meanwhile.
+    pub(crate) summarising: bool,
     /// How long each finished run took, by the number of entries when it ended (its end).
     run_times: Vec<(usize, std::time::Duration)>,
+}
+
+/// Whether `read`, a message as Pi keeps it, is `sent`: Pi adds a line when it makes a picture smaller ("[Image: …").
+pub(crate) fn same_message(sent: &str, read: &str) -> bool {
+    let (sent, read) = (sent.trim(), read.trim());
+    read.strip_prefix(sent)
+        .is_some_and(|rest| rest.is_empty() || (sent.is_empty() || rest.starts_with("\n")) && rest.trim_start().starts_with("[Image: "))
 }
 
 /// Read-only view for the UI and the live tests.
@@ -262,9 +310,6 @@ impl Transcript {
     pub fn models_known(&self) -> bool {
         self.models_known
     }
-    pub fn model_keys(&self) -> &[String] {
-        &self.model_keys
-    }
     pub fn thinking_levels(&self) -> &[String] {
         &self.thinking_levels
     }
@@ -273,6 +318,13 @@ impl Transcript {
     }
     pub fn stats(&self) -> Option<&SessionStats> {
         self.stats.as_ref()
+    }
+    pub fn summarising(&self) -> bool {
+        self.summarising
+    }
+    /// Whether `/compact` is Pi's own, not a template or an extension's command of that name.
+    pub(crate) fn compact_is_pis(&self) -> bool {
+        self.commands.iter().all(|c| c.name != COMPACT || c.source == BUILT_IN)
     }
     pub fn commands(&self) -> &[PiCommand] {
         &self.commands
@@ -441,6 +493,39 @@ pub fn step_verb(tool: &str) -> &str {
     }
 }
 
+/// The entries of a session from its first to the current one. Its file also keeps the branches left behind.
+fn active_branch(session: &serde_json::Value) -> Vec<&serde_json::Value> {
+    let entries = session["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut by_id: HashMap<&str, _> = entries.iter().filter_map(|e| Some((e["id"].as_str()?, e))).collect();
+    let mut branch = vec![];
+    let mut id = session["leafId"].as_str();
+    // Taken out as it goes, so a damaged file whose entries go round still ends.
+    while let Some(entry) = id.and_then(|id| by_id.remove(id)) {
+        branch.push(entry);
+        id = entry["parentId"].as_str();
+    }
+    branch.reverse();
+    branch
+}
+
+/// What Pi's refusal of a command means for the user, then why.
+fn refusal(command: &str, why: &str) -> String {
+    // Pi's own advice is for its terminal: the card has a button to the settings instead.
+    let why = why.split("Use /login").next().unwrap_or_default().trim_end();
+    let what = match command {
+        "prompt" => return why.to_owned(),
+        "set_model" => "Model not changed",
+        "set_thinking_level" => "Thinking level not changed",
+        "set_session_name" => "Name not changed",
+        "fork" | "get_fork_messages" => "Not forked",
+        "get_entries" => "Conversation not loaded",
+        "clear_queue" => "Waiting messages not taken back",
+        COMPACT => "No summary made",
+        _ => "Pi answered with an error",
+    };
+    format!("{what}: {why}")
+}
+
 fn texts(steering: &[Queued], follow_up: &[Queued]) -> Vec<String> {
     steering.iter().chain(follow_up).map(Queued::text).collect()
 }
@@ -469,6 +554,12 @@ impl Transcript {
         self.push(Kind::Notice, text);
     }
 
+    /// An error that ended Pi's answer: the last message can be sent again.
+    fn answer_failed(&mut self, why: impl Into<String>) {
+        let i = self.push(Kind::Error, why);
+        self.entries[i].ok = Some(false);
+    }
+
     fn push(&mut self, kind: Kind, text: impl Into<String>) -> usize {
         self.entries.push(Entry::new(kind, text));
         self.entries.len() - 1
@@ -489,6 +580,18 @@ impl Transcript {
     /// A message of the user's has left and Pi has not said yet what it does with it: its run may be about to start.
     pub(crate) fn unanswered(&self) -> bool {
         self.prompts_sent.iter().any(|(_, back)| back.is_some())
+    }
+
+    /// The messages Pi has not read, in its queue or on their way to it: they die with it.
+    pub(crate) fn unread(&self) -> impl Iterator<Item = &str> {
+        let sent = self.prompts_sent.iter().filter_map(|(_, back)| back.as_ref()).map(|(text, _)| text.as_str());
+        self.queued.iter().map(|q| q.text.as_str()).chain(sent)
+    }
+
+    /// One of them carries images.
+    pub(crate) fn unread_images(&self) -> bool {
+        let mut sent = self.prompts_sent.iter().filter_map(|(_, back)| back.as_ref());
+        !self.queued_images.is_empty() || sent.any(|(_, images)| !images.is_empty())
     }
 
     /// Puts a message the user wrote back in the editor (`restored`); false when there is none (Pier's own).
@@ -517,18 +620,19 @@ impl Transcript {
             }
             Incoming::Exited => {
                 self.state = State::Crashed;
+                self.summarising = false;
                 self.drop_approvals(false);
                 // Its agents went with it: none works any more.
                 for call in self.entries.iter_mut().filter_map(|e| e.agents.as_mut()) {
                     if call.agents.iter().any(|a| a.status.is_going()) {
                         for a in std::sync::Arc::make_mut(call).agents.iter_mut().filter(|a| a.status.is_going()) {
                             a.status = crate::session::agents::Status::Failed;
-                            a.error.get_or_insert_with(|| "Pi exited".into());
+                            a.error.get_or_insert_with(|| "Pi has quit".into());
                         }
                     }
                 }
                 self.journal.push(Record::PiExited);
-                self.push(Kind::Error, "The Pi process exited.");
+                self.answer_failed("Pi has quit.");
                 // Never answered: most likely never read. Back to the editor rather than lost.
                 // Every one is given back: no `any`, which would stop at the first.
                 // What waited in Pi's queue died with it, unread.
@@ -539,7 +643,7 @@ impl Transcript {
                     back |= self.give_back(sent);
                 }
                 if back {
-                    self.push(Kind::Notice, "Messages Pi had not read are back in the editor.");
+                    self.push(Kind::Notice, "Messages Pi had not read are back in the message box.");
                 }
             }
         }
@@ -588,11 +692,13 @@ impl Transcript {
                 Role::User => {
                     let i = self.push(Kind::User, message.content.text());
                     self.entries[i].images = message.content.images();
+                    self.entries[i].sent_at = message.timestamp;
+                    self.just_read.push(i);
                     // Read: its images wait no more. By the text (Pi adds a line to it when it makes a picture smaller), or
                     // by the picture when Pi rewrote the text (a template).
                     let read = &self.entries[i];
                     let same = |(text, images): &Written| {
-                        let words = read.text.strip_prefix(text.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n["));
+                        let words = same_message(text, &read.text);
                         !read.images.is_empty() && (words || images.first().zip(read.images.first()).is_some_and(|(a, b)| a.data == **b))
                     };
                     if let Some(k) = self.queued_images.iter().position(same) {
@@ -600,7 +706,8 @@ impl Transcript {
                     }
                 }
                 Role::Assistant => self.blocks.clear(),
-                Role::Other => {}
+                Role::Custom if message.display => self.extension_says(&message.content),
+                Role::Custom | Role::Other => {}
             },
             Event::MessageUpdate { assistant_message_event } => self.apply_stream(assistant_message_event),
             // Each finished answer moves the context gauge, even in the middle of a long run.
@@ -614,11 +721,13 @@ impl Transcript {
                     }
                     self.answered_by = Some(by);
                 }
+                if message.stop_reason.as_deref() == Some("length") {
+                    self.push(Kind::Notice, CUT_SHORT);
+                }
             }
             Event::MessageEnd { message } if message.is_error() => {
                 self.run_failed = true;
-                let err = message.error_message.as_deref().unwrap_or("provider error");
-                self.push(Kind::Error, err);
+                self.answer_failed(message.error_message.as_deref().unwrap_or("provider error"));
             }
             Event::ToolExecutionUpdate { tool_call_id, tool_name, partial_result: Some(r) }
                 if tool_name == crate::session::agents::TOOL =>
@@ -632,34 +741,84 @@ impl Transcript {
                     self.set_agents(tool_call_id.as_deref(), &r.details);
                 }
                 let patch = result.as_ref().and_then(|r| patch_of(&r.details));
-                let images = result.as_ref().map(|r| r.content.images()).unwrap_or_default();
-                self.tool_result(tool_call_id.as_deref(), tool_name, *is_error, patch, images);
+                let content = result.as_ref().map(|r| &r.content);
+                self.tool_result(tool_call_id.as_deref(), tool_name, *is_error, patch, content);
             }
             Event::QueueUpdate { steering, follow_up } => self.queued = items(steering, follow_up),
-            Event::AutoRetryStart { attempt } => {
-                self.push(Kind::Notice, format!("Retry {attempt}…"));
+            Event::AutoRetryStart { attempt, max_attempts, delay_ms, error_message } => {
+                // One line for all the tries: it says what the failed try's red card said, and takes the last line's place.
+                self.entries.pop_if(|e| e.is_failed_answer());
+                self.entries.pop_if(|e| e.kind == Kind::Notice && e.text.contains(TRYING_AGAIN));
+                let (reason, _) = crate::text::error_parts(error_message);
+                let reason = crate::text::shorten(reason.lines().next().unwrap_or_default(), RETRY_REASON_CHARS);
+                let (reason, wait) = (reason.trim_end_matches('.'), delay_ms.div_ceil(1000));
+                self.push(Kind::Notice, format!("No answer: {reason}{TRYING_AGAIN}{wait} s ({attempt} of {max_attempts})."));
             }
+            // Said by the end of the summary already.
+            Event::Response { command, success: false, .. } if command == COMPACT => self.summarising = false,
             Event::Response { id, command, success: false, error, .. } => {
                 if command == "clear_queue" {
                     self.queue_edit_pending = false; // or Edit queue stays disabled, and the next Stop goes astray
                 }
-                let err = error.as_deref().unwrap_or("failed");
-                self.push(Kind::Error, format!("{command}: {err}"));
+                self.push(Kind::Error, refusal(command, error.as_deref().unwrap_or("no reason given")));
                 // The editor was emptied when it left: a refused message comes back instead of being lost.
                 if command == "prompt"
                     && let Some(sent) = self.answered(id.as_deref())
                     && self.give_back(Some(sent))
                 {
-                    self.push(Kind::Notice, "Not sent: your message is back in the editor.");
+                    self.push(Kind::Notice, "Not sent: your message is back in the message box.");
+                }
+            }
+            // Stopped before Pi started on what was sent (it was shortening the conversation): it may never answer.
+            Event::Response { command, .. } if command == "abort" && !self.state.is_running() => {
+                let mut back = false;
+                for (_, sent) in std::mem::take(&mut self.prompts_sent) {
+                    back |= self.give_back(sent);
+                }
+                if back {
+                    self.push(Kind::Notice, "Stopped before Pi read your message: it is back in the message box.");
+                }
+            }
+            Event::ExtensionError { extension_path, error } => {
+                let name = extension_path.rsplit(['/', '\\']).next().unwrap_or_default();
+                self.push(Kind::Error, format!("Extension {name}: {error}"));
+            }
+            Event::CompactionStart { reason } => {
+                self.push(
+                    Kind::Notice,
+                    match reason.as_str() {
+                        "manual" => "Pi is making a summary of the conversation to go on from…",
+                        _ => "The conversation is long: Pi is making a summary of it to go on from…",
+                    },
+                );
+            }
+            Event::CompactionEnd { aborted, error_message } => {
+                self.summarising = false;
+                match error_message.as_deref() {
+                    Some(e) if e.contains("Nothing to compact") || e.contains("Already compacted") => {
+                        self.push(Kind::Notice, "No summary made: there is nothing new to shorten yet.");
+                    }
+                    Some(e) => {
+                        let why = e.strip_prefix("Compaction failed: ").or_else(|| e.strip_prefix("Auto-compaction failed: "));
+                        self.push(Kind::Error, refusal(COMPACT, why.unwrap_or(e)));
+                    }
+                    None if *aborted => {
+                        self.push(Kind::Notice, "Summary stopped.");
+                    }
+                    None => {
+                        self.push(Kind::Notice, SUMMARY_MADE);
+                        self.outbox.push(Command::GetSessionStats);
+                    }
                 }
             }
             Event::Response { id, command, data, .. } if command == "prompt" => {
                 // Accepted. Put in the queue: its images are kept until Pi reads it, or it is taken back.
-                if let Some((text, images)) = self.answered(id.as_deref())
-                    && data["disposition"] == "queued"
-                    && !images.is_empty()
-                {
-                    self.queued_images.push((text, images));
+                if let Some((text, images)) = self.answered(id.as_deref()) {
+                    if data["disposition"] == "queued" && !images.is_empty() {
+                        self.queued_images.push((text, images));
+                    } else if data["disposition"] == "handled" && !self.unanswered() {
+                        self.drop_outside_run();
+                    }
                 }
             }
             Event::Response { command, data, .. } if command == "clear_queue" => {
@@ -693,7 +852,6 @@ impl Transcript {
             Event::Response { command, data, .. } if command == "get_available_models" => {
                 self.models = serde_json::from_value(data["models"].clone()).unwrap_or_default();
                 self.models.sort_by_key(ModelInfo::key);
-                self.model_keys = self.models.iter().map(|m| m.key().to_lowercase()).collect();
                 self.models_known = true;
             }
             Event::Response { command, data, .. } if command == "get_available_thinking_levels" => {
@@ -706,6 +864,10 @@ impl Transcript {
             Event::Response { command, .. } if command == "set_session_name" => self.outbox.push(Command::GetState),
             Event::Response { command, data, .. } if command == "get_commands" => {
                 self.commands = serde_json::from_value(data["commands"].clone()).unwrap_or_default();
+                if self.compact_is_pis() {
+                    let description = Some("Make a summary of the conversation, to give Pi more room".to_owned());
+                    self.commands.push(PiCommand { name: COMPACT.into(), description, source: BUILT_IN.into() });
+                }
                 self.commands.sort_by(|a, b| a.name.cmp(&b.name));
             }
             Event::Response { command, data, .. } if command == "get_session_stats" => {
@@ -717,14 +879,20 @@ impl Transcript {
             Event::Response { command, data, .. } if command == "fork" => self.forked_to(data),
             Event::ThinkingLevelChanged { level } => self.thinking = Some(level.clone()),
             Event::SessionInfoChanged { name } => self.session_name = name.clone(),
-            Event::Response { command, data, .. } if command == "get_messages" => self.load_history(&data["messages"]),
+            Event::Response { command, data, .. } if command == "get_entries" => self.load_history(data),
             Event::ExtensionUiRequest(req) => match req {
                 // Dialogs block Pi until answered.
                 UiRequest::Confirm { id, title, message, timeout } => self.request_approval(id, title, message, *timeout, at),
-                // shortcut: other dialogs are refused (fail-closed), add them when an extension Pier relies on needs them.
-                UiRequest::Select { id, title } | UiRequest::Input { id, title } | UiRequest::Editor { id, title } => {
-                    self.push(Kind::Notice, format!("Dialog \"{title}\" denied (type not handled by Pier)."));
-                    self.outbox.push(Command::cancel_dialog(id));
+                UiRequest::Select { id, title, options, timeout } => {
+                    self.request_answer(id, title, Ask::Choice(options.clone()), *timeout, at);
+                }
+                UiRequest::Input { id, title, placeholder, timeout } => {
+                    let ask = Ask::Words { hint: placeholder.clone().unwrap_or_default(), start: String::new(), lines: false };
+                    self.request_answer(id, title, ask, *timeout, at);
+                }
+                UiRequest::Editor { id, title, prefill } => {
+                    let ask = Ask::Words { hint: String::new(), start: prefill.clone().unwrap_or_default(), lines: true };
+                    self.request_answer(id, title, ask, None, at);
                 }
                 UiRequest::SetStatus { status_key, status_text } => {
                     match status_text {
@@ -740,16 +908,32 @@ impl Transcript {
     }
 
     /// Shows a resumed session's past messages, in the same entry kinds as a live run.
-    fn load_history(&mut self, messages: &serde_json::Value) {
+    fn load_history(&mut self, session: &serde_json::Value) {
         self.awaiting_history = false;
-        let list = messages.as_array().map(Vec::as_slice).unwrap_or_default();
-        for raw in list {
-            match <HistoryMessage as serde::Deserialize>::deserialize(raw) {
+        self.history_loaded = true;
+        let before = self.entries.len();
+        for entry in active_branch(session) {
+            match entry["type"].as_str() {
+                Some("message") => {}
+                Some("compaction") => {
+                    self.push(Kind::Notice, SUMMARY_MADE);
+                    continue;
+                }
+                Some("custom_message") if entry["display"] == true => {
+                    self.extension_says(&<Content as serde::Deserialize>::deserialize(&entry["content"]).unwrap_or_default());
+                    continue;
+                }
+                _ => continue,
+            }
+            match <HistoryMessage as serde::Deserialize>::deserialize(&entry["message"]) {
                 Ok(HistoryMessage::User { content }) => {
                     let i = self.push(Kind::User, content.text());
                     self.entries[i].images = content.images();
+                    self.entries[i].sent_at = entry["message"]["timestamp"].as_u64();
                 }
                 Ok(HistoryMessage::Assistant { content, stop_reason, error_message }) => {
+                    // Pi went on by itself after that failure.
+                    self.entries.pop_if(|e| e.is_failed_answer());
                     for part in content {
                         match part {
                             AssistantPart::Text { text } => self.push(Kind::Assistant, text),
@@ -763,15 +947,19 @@ impl Transcript {
                             AssistantPart::Other => continue,
                         };
                     }
-                    if stop_reason.as_deref() == Some("error") {
-                        self.push(Kind::Error, error_message.unwrap_or_else(|| "provider error".into()));
+                    match stop_reason.as_deref() {
+                        Some("error") => self.answer_failed(error_message.unwrap_or_else(|| "provider error".into())),
+                        Some("length") => {
+                            self.push(Kind::Notice, CUT_SHORT);
+                        }
+                        _ => {}
                     }
                 }
                 Ok(HistoryMessage::ToolResult { tool_call_id, tool_name, is_error, details, content }) => {
                     if tool_name == crate::session::agents::TOOL {
                         self.set_agents(tool_call_id.as_deref(), &details);
                     }
-                    self.tool_result(tool_call_id.as_deref(), &tool_name, is_error, patch_of(&details), content.images());
+                    self.tool_result(tool_call_id.as_deref(), &tool_name, is_error, patch_of(&details), Some(&content));
                 }
                 Ok(HistoryMessage::Other) => {}
                 Err(e) => {
@@ -780,10 +968,18 @@ impl Transcript {
             }
         }
         if std::mem::take(&mut self.forked) {
-            self.push(Kind::Notice, "Forked: a new session goes on from here; the original is in Resume.");
-            self.entries.extend(self.carried.take());
-        } else if !list.is_empty() {
-            self.push(Kind::Notice, "Session resumed.");
+            self.push(Kind::Notice, "Forked: a new conversation goes on from here. The original is in the sidebar.");
+        } else if self.entries.len() > before {
+            self.push(Kind::Notice, "Conversation opened again.");
+        }
+        self.entries.extend(self.carried.take());
+    }
+
+    /// A message an extension put in the conversation for the user.
+    fn extension_says(&mut self, content: &Content) {
+        let text = content.text();
+        if !text.trim().is_empty() {
+            self.push(Kind::Notice, cap(text));
         }
     }
 
@@ -806,9 +1002,13 @@ impl Transcript {
                 // An agent's allowed step is its own business (its card shows it); a refusal is said, with its name.
                 let tagged = a.auto == "allowed" && (a.agent.is_some() || self.tag_allowed(&a.tool, &a.mode.to_lowercase()));
                 if !tagged {
-                    let first = a.detail.lines().next().unwrap_or_default();
                     let who = a.agent.as_deref().map(|n| format!("{n}: ")).unwrap_or_default();
-                    self.push(Kind::Notice, cap(format!("{who}{} {first} → {} ({})", a.tool, a.auto, a.mode)));
+                    let verdict = match a.mode.as_str() {
+                        _ if a.auto == "denied" => format!("Refused in {} mode", a.mode),
+                        "allowed command" => "Allowed command".to_owned(),
+                        mode => format!("Allowed by {mode}"),
+                    };
+                    self.push(Kind::Notice, cap(format!("{who}{verdict}: {}", approvals::call_in_words(&a.tool, &a.detail))));
                 }
                 let decision = if a.auto == "allowed" { "auto-allowed" } else { "auto-denied" };
                 self.journal.push(Record::AutoDecided { tool: a.tool, detail: a.detail, decision, mode: a.mode });
@@ -835,6 +1035,22 @@ impl Transcript {
         }
     }
 
+    /// The undo point of files just restored; only notices, no conversation, may follow it.
+    fn undo_point(&self) -> Option<Entry> {
+        let talk = |e: &&Entry| matches!(e.kind, Kind::Checkpoint | Kind::User | Kind::Assistant | Kind::Tool | Kind::ToolResult);
+        self.entries.iter().rev().find(talk).filter(|e| e.kind == Kind::Checkpoint).cloned()
+    }
+
+    /// The same conversation goes on here, its Pi started again: what its history does not have.
+    pub(crate) fn take_over(&mut self, old: &mut Transcript) {
+        self.queue_draft = old.queue_draft.take();
+        // `carried` still there: that Pi quit before the history came.
+        self.carried = old.carried.take().or_else(|| old.undo_point());
+        if !self.awaiting_history {
+            self.entries.extend(self.carried.take());
+        }
+    }
+
     /// Pi switched to a fork: the transcript starts over from the fork's history, and the message it was forked
     /// from goes back to the editor, to be edited and sent again.
     fn forked_to(&mut self, data: &serde_json::Value) {
@@ -844,12 +1060,7 @@ impl Transcript {
             return;
         }
         self.journal.push(Record::Forked { from: self.session_file.clone() });
-        // Files restored for this fork keep their undo point; only notices, no conversation, may follow it.
-        let last = self
-            .entries
-            .iter()
-            .rposition(|e| matches!(e.kind, Kind::Checkpoint | Kind::User | Kind::Assistant | Kind::Tool | Kind::ToolResult));
-        self.carried = last.filter(|&i| self.entries[i].kind == Kind::Checkpoint).map(|i| self.entries[i].clone());
+        self.carried = self.undo_point();
         self.entries.clear();
         self.run_times.clear();
         self.blocks.clear();
@@ -862,7 +1073,7 @@ impl Transcript {
         if let Some(text) = data["text"].as_str().filter(|t| !t.is_empty()) {
             self.restored.push(text.to_owned());
         }
-        self.outbox.extend([Command::GetState, Command::GetMessages, Command::GetSessionStats]);
+        self.outbox.extend([Command::GetState, Command::GetEntries, Command::GetSessionStats]);
     }
 
     /// The agents of a `subagent` call, onto its step.
@@ -870,25 +1081,28 @@ impl Transcript {
         let Some(call) = crate::session::agents::Call::from_details(details) else { return };
         if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool && id.is_some() && e.tool_id.as_deref() == id) {
             e.agents = Some(std::sync::Arc::new(call));
+            self.drop_ended_agents();
         }
     }
 
-    /// A tool finished: marks its call entry and adds a result line tagged with the call id.
-    /// An edit's exact patch goes on the result line, where the transcript shows it.
-    fn tool_result(&mut self, id: Option<&str>, tool_name: &str, is_error: bool, patch: Option<String>, images: Vec<std::sync::Arc<str>>) {
+    /// A tool finished: marks its call entry, with a change's exact patch, and adds a result line tagged with the call id.
+    fn tool_result(&mut self, id: Option<&str>, tool_name: &str, is_error: bool, patch: Option<String>, content: Option<&Content>) {
         if let Some(id) = id
             && let Some(call) = self.entries.iter_mut().rev().find(|e| e.tool_id.as_deref() == Some(id) && e.ok.is_none())
         {
             call.ok = Some(!is_error);
+            if is_error || matches!(tool_name, "bash" | "powershell") {
+                let text = content.map(Content::text).unwrap_or_default();
+                call.output = Some(crate::text::tail(text.trim_end(), OUTPUT_LINES, OUTPUT_MAX)).filter(|o| !o.is_empty());
+            }
+            call.diff = patch.map(|p| diff::cap_lines(p, PATCH_MAX_LINES));
+            call.diff_counts = call.diff.as_deref().map(diff::counts).unwrap_or_default();
         }
         let status = if is_error { "error" } else { "ok" };
         let i = self.push(Kind::ToolResult, format!("{tool_name} → {status}"));
         self.entries[i].tool_id = id.map(str::to_owned);
         self.entries[i].ok = Some(!is_error);
-        let patch = patch.map(|p| diff::cap_lines(p, PATCH_MAX_LINES));
-        self.entries[i].diff_counts = patch.as_deref().map(diff::counts).unwrap_or_default();
-        self.entries[i].diff = patch;
-        self.entries[i].images = images;
+        self.entries[i].images = content.map(Content::images).unwrap_or_default();
     }
 
     fn apply_stream(&mut self, e: &StreamEvent) {

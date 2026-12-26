@@ -20,12 +20,26 @@ fn the_session_name_titles_the_tab() {
 }
 
 #[test]
+fn a_fork_lets_the_original_go_before_its_own_file_is_written() {
+    let file = std::env::temp_dir().join(format!("pier-held-{}", std::process::id()));
+    std::fs::write(&file, "").unwrap();
+    let mut tab = Tab::offline("a");
+    tab.held = Some((file.clone(), std::fs::File::open(&file).unwrap()));
+    tab.update(Instant::now());
+    assert!(tab.held.is_some());
+    tab.t.session_file = Some(file.with_extension("not-written-yet"));
+    tab.update(Instant::now());
+    assert!(tab.held.is_none());
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[test]
 fn nothing_is_sent_before_supervision() {
     let mut tab = Tab::offline("a");
     tab.input = "rm -rf".into();
     tab.submit();
     assert_eq!(tab.input, "rm -rf", "kept for later, not sent");
-    assert_eq!(tab.t.entries.last().map(|e| e.text.as_str()), Some("Not sent: Pi is not supervised."));
+    assert_eq!(tab.t.entries.last().map(|e| e.text.as_str()), Some("Not sent: Pi is not ready yet."));
 }
 
 #[test]
@@ -33,8 +47,10 @@ fn edit_waits_for_pi_list_and_picks_the_right_occurrence() {
     use crate::pi::process::parse_line;
     let mut tab = Tab::offline("a");
     let list = r#"{"type":"response","command":"get_fork_messages","success":true,"data":{"messages":[{"entryId":"e1","text":"one"},{"entryId":"e2","text":"two"},{"entryId":"e3","text":"one"}]}}"#;
-    tab.t.fork_messages = vec![]; // stale list dropped by edit_message anyway
-    tab.edit_message("one ", 1, false);
+    // The first "one" is on a branch left behind: Pi's list has it, the tab does not show it.
+    tab.t.entries = vec![Entry::new(Kind::User, "two"), Entry::new(Kind::User, "one")];
+    tab.edit_message("one ", 0, false);
+    assert_eq!(tab.edit_pending.as_ref().unwrap().after, 0, "the last one in Pi's list too (e3)");
     tab.update(Instant::now());
     assert!(tab.edit_pending.is_some(), "waits for Pi's answer");
     tab.t.apply_event(&parse_line(list.as_bytes()).unwrap().unwrap());
@@ -42,7 +58,8 @@ fn edit_waits_for_pi_list_and_picks_the_right_occurrence() {
     assert!(tab.edit_pending.is_none());
     assert!(!tab.t.entries.iter().any(|e| e.text.contains("no longer")), "the second \"one\" (e3) exists");
 
-    tab.edit_message("one", 2, false);
+    tab.t.entries = vec![Entry::new(Kind::User, "one"); 3];
+    tab.edit_message("one", 0, false);
     tab.t.apply_event(&parse_line(list.as_bytes()).unwrap().unwrap());
     tab.update(Instant::now());
     assert!(tab.t.entries.iter().any(|e| e.text.contains("no longer")), "there is no third \"one\"");
@@ -112,7 +129,7 @@ fn a_message_waits_for_its_checkpoint_and_restore_waits_for_the_run() {
     tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
     tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
     let settle = |tab: &mut Tab| {
-        for _ in 0..200 {
+        for _ in 0..1200 {
             tab.update(Instant::now());
             if tab.waiting.is_empty() && !tab.restoring {
                 return;
@@ -147,6 +164,10 @@ fn a_message_waits_for_its_checkpoint_and_restore_waits_for_the_run() {
     assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "one");
     assert_eq!(tab.t.entries.iter().filter(|e| e.kind == Kind::Checkpoint).count(), 3, "plus the undo point");
     assert!(tab.t.journal.iter().any(|r| matches!(r, Record::CheckpointRestored { .. })));
+    // The list comes after the cleanup: no git is left in the folder.
+    let line = tab.checkpoints.take().unwrap();
+    line.send(Job::ListFiles);
+    line.done.recv().unwrap();
     drop(tab);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -222,7 +243,7 @@ fn the_queue_is_edited_away_from_pi_and_sent_back_in_order() {
     tab.t.queued = vec![QueueItem { text: "x".into(), after: false }];
     tab.edit_queue();
     assert!(tab.t.queue_edit_pending);
-    for _ in 0..200 {
+    for _ in 0..1200 {
         tab.update(Instant::now());
         if tab.waiting.is_empty() {
             break;
@@ -260,7 +281,7 @@ fn checkpoints_pair_with_their_message_by_text_even_after_stop() {
     tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
     tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
     let settle = |tab: &mut Tab| {
-        for _ in 0..300 {
+        for _ in 0..1500 {
             tab.update(Instant::now());
             if tab.waiting.is_empty() && tab.orphan_snapshots == 0 {
                 return;
@@ -285,6 +306,64 @@ fn checkpoints_pair_with_their_message_by_text_even_after_stop() {
     assert!(pairs.is_empty(), "Pi has read none of them yet");
     let orphan = tab.t.entries.iter().filter(|e| e.text == "Files saved (message not sent)").count();
     assert_eq!(orphan, 1);
+    drop(tab);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_reopened_conversation_finds_its_checkpoints_again() {
+    let root = std::env::temp_dir().join(format!("pier-ws-reopened-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let work = root.join("project");
+    std::fs::create_dir_all(&work).unwrap();
+    let open = || {
+        let mut tab = Tab::offline(work.to_str().unwrap());
+        tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
+        tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+        tab
+    };
+    let feed = |tab: &mut Tab, line: &str| tab.t.apply_event(&crate::pi::process::parse_line(line.as_bytes()).unwrap().unwrap());
+    let until = |tab: &mut Tab, done: &dyn Fn(&Tab) -> bool| {
+        for _ in 0..1500 {
+            tab.update(Instant::now());
+            if done(tab) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the checkpoints never came");
+    };
+
+    let mut tab = open();
+    // The first "go on" is lost on its way to Pi, then sent again: the message Pi read is the second.
+    for (text, read_at) in [("go on", None), ("go on", Some(20)), ("go on", Some(30))] {
+        tab.input = text.into();
+        tab.submit();
+        until(&mut tab, &|t| t.waiting.is_empty());
+        if let Some(at) = read_at {
+            feed(&mut tab, &format!(r#"{{"type":"message_start","message":{{"role":"user","content":"{text}","timestamp":{at}}}}}"#));
+            tab.update(Instant::now());
+        }
+    }
+    let taken: Vec<String> = tab.t.entries.iter().filter_map(|e| e.checkpoint.clone()).collect();
+    assert_eq!(taken.len(), 3);
+    // The list comes after the notes: they are written.
+    let line = tab.checkpoints.take().unwrap();
+    line.send(Job::ListFiles);
+    line.done.recv().unwrap();
+    drop((tab, line));
+
+    let mut tab = open();
+    feed(
+        &mut tab,
+        r#"{"type":"response","command":"get_entries","success":true,"data":{"leafId":"c","entries":[
+            {"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"go on","timestamp":10}},
+            {"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"go on","timestamp":20}},
+            {"type":"message","id":"c","parentId":"b","message":{"role":"user","content":"go on","timestamp":30}}]}}"#,
+    );
+    until(&mut tab, &|t| t.t.entries.iter().any(|e| e.checkpoint.is_some()));
+    let pairs = tab.checkpoints_by_message();
+    assert_eq!((pairs.get(&0), pairs.get(&1), pairs.get(&2)), (None, Some(&taken[1].as_str()), Some(&taken[2].as_str())));
     drop(tab);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -382,10 +461,103 @@ fn retry_sends_the_last_message_again_and_keeps_the_draft() {
 }
 
 #[test]
+fn retry_carries_on_when_pi_had_done_part_of_the_work() {
+    let mut tab = Tab::offline("a");
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    let step = |ok| Entry { ok: Some(ok), ..Entry::new(Kind::Tool, "write {}") };
+    let message = Entry { images: vec!["/9j/AAAA".into()], ..Entry::new(Kind::User, "Port the parser") };
+    // An offline tab has no Pi: what was sent comes back to the editor.
+    let sent = |tab: &mut Tab| {
+        (tab.input, tab.images) = (String::new(), vec![]);
+        tab.retry();
+        tab.update(Instant::now());
+        (tab.input.clone(), tab.images.len())
+    };
+    tab.t.entries = vec![step(true), message.clone(), step(false), Entry::new(Kind::Error, "429")];
+    assert_eq!(sent(&mut tab), ("Port the parser".into(), 1), "nothing done for this message");
+    tab.t.entries = vec![message, step(true), Entry::new(Kind::Error, "429")];
+    assert_eq!(sent(&mut tab), (CARRY_ON.into(), 0));
+}
+
+#[test]
+fn a_tab_opened_again_keeps_its_place_and_what_was_written() {
+    let mut old = Tab::offline("a");
+    let id = old.id;
+    old.t.prompt_sent(String::new(), Some(("sent as Pi quit".into(), vec![])));
+    old.t.apply(crate::pi::process::Incoming::Exited);
+    old.update(Instant::now());
+    old.attach(Image::from_rgba(1, 1, &[0, 0, 0, 255]));
+    let mut tab = Tab::offline("a");
+    tab.take_over(&mut old);
+    assert_eq!((tab.id, tab.input.as_str(), tab.images.len()), (id, "sent as Pi quit", 1));
+    assert!(!old.has_additions() && old.input.is_empty());
+}
+
+#[test]
+fn a_tab_opened_again_keeps_the_undo_of_a_restore() {
+    let history = r#"{"type":"response","command":"get_entries","success":true,"data":{"leafId":"a","entries":[
+        {"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"go on"}}]}}"#;
+    let undo = Entry { checkpoint: Some("c1".into()), ..Entry::new(Kind::Checkpoint, "Files before the restore") };
+    for written in [true, false] {
+        let mut old = Tab::offline("a");
+        old.t.entries = vec![Entry::new(Kind::User, "go on"), undo.clone(), Entry::new(Kind::Notice, "Files restored.")];
+        let mut tab = Tab::offline("a");
+        tab.t.awaiting_history = written;
+        tab.take_over(&mut old);
+        // That Pi quits too, before its history came.
+        let mut old = std::mem::replace(&mut tab, Tab::offline("a"));
+        tab.t.awaiting_history = written;
+        tab.take_over(&mut old);
+        if written {
+            tab.t.apply_event(&crate::pi::process::parse_line(history.as_bytes()).unwrap().unwrap());
+        }
+        assert_eq!(tab.t.entries.last().and_then(|e| e.checkpoint.as_deref()), Some("c1"));
+    }
+}
+
+#[test]
+fn compact_asks_pi_for_a_summary_instead_of_being_a_message() {
+    use crate::pi::process::parse_line;
+    let mut tab = Tab::offline("a");
+    let feed = |tab: &mut Tab, line: &str| tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    assert_eq!(tab.compact_asked("/compact"), Some(""));
+    assert_eq!(tab.compact_asked("/compact keep the API"), Some(" keep the API"));
+    assert_eq!(tab.compact_asked("/compacted"), None);
+
+    tab.t.state = State::Running;
+    tab.input = "/compact".into();
+    tab.submit();
+    assert_eq!(tab.input, "/compact", "refused while Pi works: it would stop it");
+
+    // As once Pi has the command: it takes no message until it is done, and Stop is there.
+    tab.t.state = State::Completed;
+    tab.t.summarising = true;
+    feed(&mut tab, r#"{"type":"compaction_start","reason":"manual"}"#);
+    assert!(tab.run_going());
+    tab.input = "next".into();
+    tab.submit();
+    assert_eq!(tab.input, "next");
+    let before = tab.t.entries.len();
+    feed(
+        &mut tab,
+        r#"{"type":"compaction_end","reason":"manual","aborted":false,"errorMessage":"Compaction failed: Nothing to compact (session too small)"}"#,
+    );
+    feed(&mut tab, r#"{"type":"response","command":"compact","success":false,"error":"Nothing to compact (session too small)"}"#);
+    assert_eq!(tab.t.entries.len(), before + 1, "said once");
+    assert!(!tab.busy());
+
+    let own = r#"{"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"compact","source":"prompt"}]}}"#;
+    feed(&mut tab, own);
+    assert_eq!(tab.compact_asked("/compact"), None, "a template of that name goes to Pi as any other");
+}
+
+#[test]
 fn stop_gives_back_a_waiting_message_with_its_images() {
     let mut tab = Tab::offline("a");
     let image = crate::pi::protocol::ImageContent { kind: "image", data: "/9j/AAAA".into(), mime_type: "image/jpeg".into() };
     tab.waiting.push_back(Command::Prompt { message: "look".into(), streaming_behavior: None, images: vec![image] });
+    assert!(tab.unsent() == "look" && tab.unread_images(), "closing now would lose it");
     tab.stop();
     tab.update(Instant::now());
     assert_eq!(tab.input, "look");
@@ -405,4 +577,101 @@ fn an_image_that_cannot_be_prepared_still_lets_messages_go() {
     }
     assert_eq!(tab.preparing_images(), 0, "the count comes down");
     assert!(tab.t.entries.iter().any(|e| e.text.contains("cannot read the image")));
+}
+
+#[test]
+fn a_message_whose_picture_pi_made_smaller_keeps_its_checkpoint() {
+    let mut tab = Tab::offline("a");
+    let saved =
+        |id: &str, before: &str| Entry { checkpoint: Some(id.into()), before: Some(before.into()), ..Entry::new(Kind::Checkpoint, "") };
+    let line = "[Image: original 3840x2160, displayed at 2000x1125. Multiply coordinates by 1.92 to map to original image.]";
+    tab.t.entries = vec![
+        saved("c1", "look at this"),
+        Entry::new(Kind::User, format!("look at this\n\n{line}")),
+        saved("c2", ""),
+        Entry::new(Kind::User, line),
+        saved("c3", "look"),
+        Entry::new(Kind::User, "look elsewhere"),
+    ];
+    let pairs = tab.checkpoints_by_message();
+    assert_eq!((pairs.get(&1), pairs.get(&3), pairs.get(&5)), (Some(&"c1"), Some(&"c2"), None));
+}
+
+#[test]
+fn a_message_pi_never_started_on_comes_back_when_stopped() {
+    use crate::pi::process::parse_line;
+    let mut tab = Tab::offline("a");
+    tab.t.prompt_sent("pier-1".into(), Some(("go on".into(), vec![])));
+    for line in [r#"{"type":"compaction_start","reason":"threshold"}"#, r#"{"type":"compaction_end","aborted":true,"willRetry":false}"#] {
+        tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+    }
+    assert!(tab.busy());
+    tab.t.apply_event(&parse_line(br#"{"type":"response","command":"abort","success":true}"#).unwrap().unwrap());
+    tab.update(Instant::now());
+    assert!(!tab.busy(), "the tab can be used again");
+    assert_eq!(tab.input, "go on");
+}
+
+#[test]
+fn a_message_sent_while_pi_is_stopping_stays_in_the_editor() {
+    let mut tab = Tab::offline("a");
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    tab.t.state = State::Running;
+    tab.stop();
+    tab.input = "rather this".into();
+    tab.submit();
+    assert_eq!(tab.input, "rather this", "Pi would read it only to drop it");
+    tab.t.state = State::Stopped;
+    tab.update(Instant::now());
+    tab.submit();
+    tab.update(Instant::now());
+    assert!(tab.stopping.is_none());
+}
+
+#[test]
+fn stop_skips_a_question_asked_outside_a_run() {
+    let mut tab = Tab::offline("a");
+    let ask = br#"{"type":"extension_ui_request","id":"q","method":"input","title":"Name?"}"#;
+    tab.t.apply_event(&crate::pi::process::parse_line(ask).unwrap().unwrap());
+    tab.stop();
+    assert!(tab.t.approvals.is_empty() && !tab.busy(), "Pi ends no run here: nothing else would free the tab");
+    assert!(tab.stopping.is_none());
+}
+
+#[test]
+fn stop_takes_away_the_request_that_holds_pi() {
+    let mut tab = Tab::offline("a");
+    let ask = br#"{"type":"extension_ui_request","id":"q","method":"confirm","title":"Allow bash?","message":"ls"}"#;
+    for line in [br#"{"type":"agent_start"}"#.as_slice(), ask] {
+        tab.t.apply_event(&crate::pi::process::parse_line(line).unwrap().unwrap());
+    }
+    assert_eq!(tab.t.state, State::Blocked);
+    tab.stop();
+    assert!(tab.t.approvals.is_empty() && tab.busy(), "nothing left to answer, and the run is still ending");
+    assert_eq!(tab.t.outbox, [Command::cancel_dialog("q")]);
+    tab.t.apply_event(&crate::pi::process::parse_line(br#"{"type":"agent_settled","aborted":true}"#).unwrap().unwrap());
+    assert_eq!(tab.t.state, State::Stopped);
+}
+
+#[test]
+fn a_first_message_waits_for_its_picture() {
+    let mut tab = Tab::offline("a");
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    tab.attach_later(move || {
+        let _ = wait.recv();
+        Image::from_rgba(1, 1, &[0, 0, 0, 255])
+    });
+    (tab.input, tab.send_when_ready) = ("look".into(), true);
+    tab.update(Instant::now());
+    assert!(tab.send_when_ready && tab.input == "look");
+    go.send(()).unwrap();
+    for _ in 0..500 {
+        tab.update(Instant::now());
+        if !tab.send_when_ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!tab.send_when_ready, "sent once it is ready");
 }

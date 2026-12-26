@@ -22,7 +22,7 @@ type Config = { accounts?: Account[]; roles?: Record<string, string[]> };
 const FILE = process.env.PIER_ROLES || join(process.env.APPDATA || tmpdir(), "pier", "roles.json");
 /** The roles of Pier's agents, each a model of its own (`pier/<role>`). */
 const AGENT_ROLES = ["scout", "planner", "worker", "reviewer"];
-const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** How long a model that ran out is passed over, while another of its role can answer. */
 const RESTING_MS = 30 * 60_000;
 
@@ -41,11 +41,6 @@ export function config(): Config {
 	}
 }
 
-/** The model a role names first (`pier/<role>` for an agent), when it names one. */
-export function roleModel(role: string): string | undefined {
-	return config().roles?.[role]?.length ? `pier/${role}` : undefined;
-}
-
 /** Why a failed request means its account is out for now: a limit, no credit, a key refused. Other failures: none. */
 export function exhausted(error: string): string | undefined {
 	if (/credit balance|insufficient_quota|quota exceeded|billing|available balance|out of budget|payment required|\b402\b/i.test(error)) {
@@ -53,7 +48,7 @@ export function exhausted(error: string): string | undefined {
 	}
 	if (/usage.?limit|rate.?limit|too many requests|(?<![a-z0-9])429(?![a-z0-9])|allowance/i.test(error)) return "hit its limit";
 	if (/invalid.?(x-)?api.?key|authentication_error|unauthori[sz]ed|(?<![a-z0-9])401(?![a-z0-9])|token.*(expired|revoked)|permission_error/i.test(error)) {
-		return "was refused";
+		return "needs a new key or sign-in";
 	}
 	return undefined;
 }
@@ -181,7 +176,7 @@ export default function (pi: any) {
 						out.set(keyOf(failed), Date.now() + RESTING_MS);
 						const then = after(registry, model, failed, request.messages);
 						if (then) {
-							ctx.ui?.notify?.(`${label(failed)} ${why}: carrying on with ${label(then)}.`, "info");
+							ctx.ui?.notify?.(`${label(failed)} ${why}. Pi goes on with ${label(then)}.`, "info");
 							return { model: then, thinkingLevel: level };
 						}
 					}
@@ -236,7 +231,7 @@ export default function (pi: any) {
 		const p = pending;
 		pending = undefined;
 		if (!p || event.aborted) return;
-		ctx.ui?.notify?.(`${label(p.failed)} ${p.why}: carrying on with ${label(p.then)}.`, "info");
+		ctx.ui?.notify?.(`${label(p.failed)} ${p.why}. Pi goes on with ${label(p.then)}.`, "info");
 		pi.sendMessage(
 			{ customType: "pier-account", content: `(${label(p.failed)} ${p.why}. Carry on with the request above.)`, display: false },
 			{ triggerTurn: true },

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 pub(super) enum Action {
     /// Take this project out of Pier (none of its conversations is open).
     Remove(PathBuf),
+    /// Show what Pi is told in every project.
+    Everywhere,
 }
 
 fn open_id() -> egui::Id {
@@ -28,12 +30,8 @@ pub(super) fn edit(ctx: &egui::Context, folder: &Path) {
 
 /// The projects as the sidebar lists them: those with a conversation open, then the recent ones, in the user's order.
 pub(super) fn listed(ws: &Workspace, projects: &mut Projects) -> Vec<PathBuf> {
-    let mut present: Vec<PathBuf> = Vec::new();
-    for folder in ws.tabs.iter().map(|t| &t.folder).chain(&ws.recent) {
-        if !present.iter().any(|p| same(p, folder)) && !pier::recent::is_no_folder(folder) {
-            present.push(folder.clone());
-        }
-    }
+    let mut present = ws.folders();
+    present.retain(|folder| !pier::recent::is_no_folder(folder));
     projects.arrange(&present)
 }
 
@@ -43,73 +41,77 @@ pub(super) fn projects(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Project
     let folders = listed(ws, projects);
     match open.and_then(|f| folders.iter().find(|p| same(p, &f)).cloned()) {
         Some(folder) => project(ui, ws, projects, &folder),
-        None => {
-            list(ui, ws, &folders);
-            None
-        }
+        None => list(ui, ws, &folders),
     }
 }
 
-fn list(ui: &mut egui::Ui, ws: &Workspace, folders: &[PathBuf]) {
+/// Every project's own row first, then the projects.
+fn list(ui: &mut egui::Ui, ws: &Workspace, folders: &[PathBuf]) -> Option<Action> {
     let t = style::theme(ui);
+    let every = row(ui, "Every project", "What Pi is told everywhere", "", |ui, at| style::paint_icon(ui, icons::GLOBE, at, 18.0, t.dim));
+    let action = every.clicked().then_some(Action::Everywhere);
+    style::hairline(ui);
     if folders.is_empty() {
-        style::notice(ui, t.link, "No project yet: open a folder from a new conversation and it shows here.", |_| ());
-        return;
+        ui.add_space(12.0);
+        ui.label(RichText::new("No project yet: open a folder from a new conversation and it shows here.").small().weak());
+        return action;
     }
-    let mut pick = None;
-    style::card(ui).inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for folder in folders {
-            let name = super::folder_name(folder);
-            let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::click());
-            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let lit = style::hover_fade(ui, &r, r.hovered());
-            if lit > 0.0 {
-                ui.painter().rect_filled(rect, style::radius(ui), t.wash(0.05 * lit));
-            }
-            let mark = egui::Rect::from_center_size(egui::pos2(rect.left() + 22.0, rect.center().y), egui::vec2(22.0, 22.0));
-            style::paint_folder_mark(ui.painter(), mark, folder, style::radius(ui).min(5));
-            let left = mark.right() + 12.0;
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let small = egui::TextStyle::Small.resolve(ui.style());
-            ui.painter().text(egui::pos2(left, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, &name, font, t.fg);
-            let open = ws.tabs.iter().filter(|tab| same(&tab.folder, folder)).count();
-            let mut detail = folder.display().to_string();
-            if open > 0 {
-                detail.push_str(&format!(" · {open} open"));
-            }
-            let missing = !folder.is_dir();
-            if missing {
-                detail.push_str(" · folder missing");
-            }
-            ui.painter().text(egui::pos2(left, rect.center().y + 10.0), egui::Align2::LEFT_CENTER, detail, small.clone(), t.dim);
-            // What Pi is told there beyond its defaults, at the right.
-            let own = files(folder).iter().filter(|f| f.path.is_file()).map(|f| f.short).collect::<Vec<_>>().join(", ");
-            let chevron = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(16.0, 16.0));
-            style::paint_icon(ui, icons::CHEVRON_RIGHT, chevron, 14.0, t.dim);
-            if !own.is_empty() {
-                let g = ui.painter().layout_no_wrap(own, small, t.dim);
-                let at = egui::pos2(chevron.left() - 8.0 - g.size().x, rect.center().y - g.size().y / 2.0);
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(at, g.size()).expand2(egui::vec2(8.0, 3.0)),
-                    style::radius(ui),
-                    t.wash(0.06),
-                );
-                ui.painter().galley(at, g, t.dim);
-            }
-            if r.clicked() {
-                pick = Some(folder.clone());
-            }
+    for folder in folders {
+        let open = ws.tabs.iter().filter(|tab| same(&tab.folder, folder)).count();
+        let mut detail = folder.display().to_string();
+        if open > 0 {
+            detail.push_str(&format!(" · {open} open"));
         }
-    });
-    ui.add_space(8.0);
+        let of = folder.clone();
+        let (missing, own) = super::from_disk(ui.ctx(), ("project row", folder), 2.0, move || {
+            // What Pi is told there beyond its defaults, at the right.
+            let own = files(&of).iter().filter(|f| f.path.is_file()).map(|f| f.short).collect::<Vec<_>>().join(", ");
+            (!of.is_dir(), own)
+        })
+        .unwrap_or_default();
+        if missing {
+            detail.push_str(" · folder missing");
+        }
+        let mark = |ui: &egui::Ui, at| style::paint_folder_mark(ui.painter(), at, folder, style::radius(ui).min(5));
+        if row(ui, &super::folder_name(folder), &detail, &own, mark).clicked() {
+            ui.data_mut(|d| d.insert_temp(open_id(), Some(folder.clone())));
+        }
+        style::hairline(ui);
+    }
+    ui.add_space(12.0);
     ui.label(
         RichText::new("Drag projects in the sidebar to reorder them. Open a folder from a new conversation to add one.").small().weak(),
     );
-    if let Some(folder) = pick {
-        ui.data_mut(|d| d.insert_temp(open_id(), Some(folder)));
-    }
+    action
+}
+
+/// A row that opens a page: a mark, a name over a line on it, a word at the right.
+fn row(ui: &mut egui::Ui, name: &str, detail: &str, note: &str, mark: impl FnOnce(&egui::Ui, egui::Rect)) -> egui::Response {
+    let t = style::theme(ui);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let lit = style::hover_fade(ui, &r, r.hovered());
+    ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, 0.0)), style::radius(ui), t.wash(0.05 * lit));
+    let at = egui::Rect::from_center_size(egui::pos2(rect.left() + 11.0, rect.center().y), egui::vec2(22.0, 22.0));
+    mark(ui, at);
+    let left = at.right() + 12.0;
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let chevron = egui::Rect::from_center_size(egui::pos2(rect.right() - 7.0, rect.center().y), egui::vec2(14.0, 14.0));
+    style::paint_icon(ui, icons::CHEVRON_RIGHT, chevron, 14.0, t.dim);
+    let note = ui.painter().layout_no_wrap(note.to_owned(), small.clone(), t.dim);
+    let end = chevron.left() - 10.0 - note.size().x;
+    ui.painter().galley(egui::pos2(end, rect.center().y - note.size().y / 2.0), note, t.dim);
+    let room = (end - 16.0 - left).max(40.0);
+    let line = |text: &str, font, color, y: f32| {
+        let g = style::faded(ui, text, font, color, room);
+        ui.painter().galley(egui::pos2(left, rect.center().y + y - g.size().y / 2.0), g, color);
+    };
+    line(name, egui::TextStyle::Body.resolve(ui.style()), t.fg, -9.0);
+    line(detail, small, t.dim, 10.0);
+    style::focus_ring(ui, &r, rect.expand2(egui::vec2(8.0, 0.0)));
+    r
 }
 
 /// A project's own page.
@@ -117,7 +119,7 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
     let t = style::theme(ui);
     let mut look = pier::projects::look_of(folder).unwrap_or_else(|| Look { folder: folder.to_path_buf(), ..Look::default() });
     let before = look.clone();
-    let own_name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let own_name = pier::text::file_name(folder);
     let shown = look.name.clone().unwrap_or_else(|| own_name.clone());
 
     // Back, the mark as it is now, the name, and the folder at the right.
@@ -144,12 +146,10 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
         });
     });
     ui.label(RichText::new(folder.display().to_string()).weak());
-    ui.add_space(16.0);
-
-    section(ui, "Look");
-    style::card(ui).inner_margin(egui::Margin::symmetric(16, 4)).show(ui, |ui| {
+    style::section(ui, "Look", true);
+    ui.scope(|ui| {
         ui.set_width(ui.available_width());
-        line(ui, "Name", "Shown in Pier; the folder keeps its own.", |ui| {
+        line(ui, "Name", "", |ui| {
             // What is typed is kept as typed while the field has focus (a space at the end, the folder's own name
             // on its way to another); the name itself is set from it, trimmed.
             let buffer_id = egui::Id::NULL.with(("project name field", folder));
@@ -171,10 +171,10 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
                 ui.data_mut(|d| d.remove::<String>(buffer_id));
             }
         });
-        divider(ui);
+        style::hairline(ui);
         mark_picker(ui, &mut look, &shown);
-        divider(ui);
-        line(ui, "Colour", "Its mark's colour; Auto picks one from its name.", |ui| {
+        style::hairline(ui);
+        line(ui, "Colour", "", |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for c in style::PROJECT_COLORS.iter().rev() {
                 let (rect, r) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
@@ -196,11 +196,12 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
         projects.set_look(look);
     }
 
-    ui.add_space(20.0);
-    section(ui, "How Pi works here");
-    instructions(ui, &files(folder), "this project", Some(folder));
+    style::section(ui, "How Pi works here", true);
+    ui.add_space(6.0);
+    super::addons_page::trust_line(ui, folder);
+    instructions(ui, &files(folder), "this project");
 
-    ui.add_space(20.0);
+    ui.add_space(26.0);
     let open = ws.tabs.iter().filter(|tab| same(&tab.folder, folder)).count();
     // Armed only while the page stays in sight: leaving it (Back, another page, the settings closed) disarms it.
     let confirm_id = egui::Id::NULL.with(("remove project", folder));
@@ -210,26 +211,26 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
         ui.data_mut(|d| d.insert_temp(confirm_id, frame));
     }
     let mut action = None;
-    style::card(ui).inner_margin(egui::Margin::symmetric(16, 4)).stroke(egui::Stroke::new(1.0, t.tint(t.red, 0.35))).show(ui, |ui| {
+    style::hairline(ui);
+    ui.scope(|ui| {
         ui.set_width(ui.available_width());
         let help = if open > 0 {
             "Close its conversations first."
         } else {
-            "Out of the sidebar and of Pier's lists. Its files, instructions and Pi's conversations stay; opening the folder again brings it back as it was."
+            "Its files, instructions and conversations stay: opening the folder again brings it back as it was."
         };
         line(ui, "Remove from Pier", help, |ui| {
             if open > 0 {
-                ui.add_enabled(false, egui::Button::new("Remove")).tip(format!("{open} conversation(s) open in it"));
+                ui.add_enabled(false, egui::Button::new("Remove")).tip(format!("{} open in it", pier::text::count(open, "conversation")));
             } else if confirming {
-                let red = egui::Button::new(RichText::new("Remove").color(style::ink_on(t.red))).fill(t.red);
-                if ui.add(red).clicked() {
+                if ui.add(style::danger(ui, "Remove")).clicked() {
                     action = Some(Action::Remove(folder.to_path_buf()));
                     ui.data_mut(|d| {
                         d.remove::<u64>(confirm_id);
                         d.insert_temp::<Option<PathBuf>>(open_id(), None);
                     });
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.add(style::button(ui, "Cancel")).clicked() {
                     ui.data_mut(|d| d.remove::<u64>(confirm_id));
                 }
             } else if ui.add(egui::Button::new(RichText::new("Remove").color(t.red))).clicked() {
@@ -244,10 +245,10 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
 fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
     let t = style::theme(ui);
     ui.add_space(10.0);
-    ui.label(style::strong("Icon"));
-    ui.add(egui::Label::new(RichText::new("Its first letter, an icon for what it is, or a picture of yours.").small().weak()).wrap());
+    ui.label("Icon");
     ui.add_space(8.0);
     let plain = look.picture.is_none();
+    let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         let letter = shown.trim_start_matches(['~', '/', '\\', '.']).chars().next().unwrap_or('?').to_uppercase().to_string();
@@ -257,6 +258,7 @@ fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
         })
         .clicked()
         {
+            changed = true;
             set_picture(look, None);
             look.icon = None;
         }
@@ -271,6 +273,7 @@ fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
             })
             .clicked()
             {
+                changed = true;
                 set_picture(look, None);
                 look.icon = Some((*key).to_owned());
             }
@@ -283,13 +286,17 @@ fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
             && let Some(source) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "bmp"]).pick_file()
         {
             match pier::projects::import_picture(&source) {
-                Ok(name) => set_picture(look, Some(name)),
+                Ok(name) => {
+                    changed = true;
+                    set_picture(look, Some(name));
+                }
                 Err(e) => {
-                    ui.data_mut(|d| d.insert_temp(picture_error_id(), e));
+                    ui.data_mut(|d| d.insert_temp(picture_error_id(shown), e));
                 }
             }
         }
-        if !plain && ui.button("Remove the picture").clicked() {
+        if !plain && ui.add(style::button(ui, "Remove the picture")).clicked() {
+            changed = true;
             set_picture(look, None);
         }
         // Wrapped beside the button: one long line would push the card past the page's right margin.
@@ -299,17 +306,18 @@ fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
         );
         ui.add(egui::Label::new(RichText::new(hint).small().weak()).wrap());
     });
-    if let Some(e) = ui.data(|d| d.get_temp::<String>(picture_error_id())) {
+    // Another choice made since: why the last picture failed no longer matters.
+    if changed {
+        ui.data_mut(|d| d.remove::<String>(picture_error_id(shown)));
+    }
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(picture_error_id(shown))) {
         style::notice(ui, t.red, &e, |_| ());
-        if look.picture.is_some() {
-            ui.data_mut(|d| d.remove::<String>(picture_error_id()));
-        }
     }
     ui.add_space(10.0);
 }
 
-fn picture_error_id() -> egui::Id {
-    egui::Id::NULL.with("project picture error")
+fn picture_error_id(shown: &str) -> egui::Id {
+    egui::Id::NULL.with(("project picture error", shown))
 }
 
 /// Sets the look's picture, deleting the one it replaces.
@@ -335,20 +343,19 @@ fn cell(ui: &mut egui::Ui, hint: &str, on: bool, paint: impl FnOnce(&egui::Paint
     r.tip(hint)
 }
 
-/// The Everywhere page: what Pi is told in every project.
-pub(super) fn everywhere(ui: &mut egui::Ui) {
+/// The page of what Pi is told in every project; `true` for back to the projects.
+pub(super) fn everywhere(ui: &mut egui::Ui) -> bool {
     let dir = pier::pi::config::agent_dir();
-    section(ui, "How Pi works everywhere");
-    instructions(ui, &files_in(&dir, &dir, true), "every project", None);
+    let back = ui.horizontal(|ui| {
+        let back = style::icon_button(ui, icons::ARROW_LEFT, "All projects", false).clicked();
+        ui.label(RichText::new("Every project").heading());
+        back
+    });
+    ui.add_space(16.0);
+    instructions(ui, &files_in(&dir, &dir, true), "every project");
     ui.add_space(12.0);
-    ui.label(
-        RichText::new(
-            "Instructions add up: Pi reads these, then the ones of each folder up to the project. A project's own \"Add to \
-             the prompt\" or \"Replace the prompt\" file is used instead of the one here, not with it.",
-        )
-        .small()
-        .weak(),
-    );
+    ui.label(RichText::new("Pi reads these first, then the project's own. A project's prompt file replaces the one here.").small().weak());
+    back.inner
 }
 
 /// One of Pi's instruction files.
@@ -437,8 +444,7 @@ fn unsaved_paths(ctx: &egui::Context) -> Vec<PathBuf> {
 
 /// The names of the instructions edited and not saved.
 pub(super) fn unsaved(ctx: &egui::Context) -> Vec<String> {
-    let name = |p: &PathBuf| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-    unsaved_paths(ctx).iter().map(name).collect()
+    unsaved_paths(ctx).iter().map(|p| pier::text::file_name(p)).collect()
 }
 
 /// Saves them all; which one could not be, and why.
@@ -477,7 +483,7 @@ impl Draft {
     fn save(&mut self, path: &Path, now: f64) {
         let disk = Self::read(path, now);
         if disk.unreadable || disk.saved != self.saved {
-            let why = "It changed on disk since you opened it. Copy your text, then Revert to see theirs.";
+            let why = "Pi or another program changed this file. Copy your text, then press Revert to load it.";
             self.error = Some(disk.error.unwrap_or_else(|| why.to_owned()));
             return;
         }
@@ -506,13 +512,12 @@ impl Draft {
 
 /// The three files of a place: which one (a segmented control), what it does, its text, and Save. Saving empty
 /// deletes the file, so Pi goes back to its own (an empty SYSTEM.md would leave it with no prompt at all).
-/// `project`: the folder, whose `.pi` files Pi only reads once the project is trusted.
-fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Option<&Path>) {
+fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str) {
     let t = style::theme(ui);
     // Keyed by the place's own prompt file, which does not move (the instructions may: AGENTS.md, CLAUDE.md).
     let which_id = egui::Id::NULL.with(("instructions file", &files[2].path));
     let mut which: usize = ui.data(|d| d.get_temp(which_id)).unwrap_or(0);
-    style::card(ui).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+    ui.scope(|ui| {
         ui.set_width(ui.available_width());
         let options: Vec<(usize, &str)> = files.iter().enumerate().map(|(i, f)| (i, f.label)).collect();
         style::segmented(ui, &mut which, &options);
@@ -549,34 +554,30 @@ fn instructions(ui: &mut egui::Ui, files: &[File; 3], place: &str, project: Opti
         ui.add_space(8.0);
         let changed = draft.changed();
         let save_keys = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-        ui.horizontal(|ui| {
-            let exists = file.path.is_file();
-            let status = match (changed, exists) {
-                _ if draft.unreadable => "Can't be read",
-                (true, _) => "Not saved",
-                (false, true) => "Saved",
-                (false, false) => "No file: Pi uses its own",
-            };
+        let exists = file.path.is_file();
+        let status = match (changed, exists) {
+            _ if draft.unreadable => "Can't be read",
+            (true, _) => "Not saved",
+            (false, true) => "Saved",
+            (false, false) => "No file: Pi uses its own",
+        };
+        let path = |ui: &mut egui::Ui| {
             let (spot, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             style::paint_icon(ui, icons::FILE, spot, 14.0, t.dim);
-            ui.label(RichText::new(file.path.display().to_string()).small().weak()).tip(status);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save = ui.add_enabled(changed, style::primary(ui, "Save")).tip("Ctrl+S").clicked() || (save_keys && changed);
-                if changed && ui.button("Revert").clicked() {
-                    draft = Draft::read(&file.path, now);
-                }
-                ui.label(RichText::new(status).small().color(if changed { t.accent } else { t.dim }));
-                if save {
-                    draft.save(&file.path, now);
-                }
-            });
+            ui.label(RichText::new(file.path.display().to_string()).small().weak());
+        };
+        style::sides(ui, style::CONTROL_H, path, |ui| {
+            let save = ui.add_enabled(changed, style::primary(ui, "Save")).tip("Ctrl+S").clicked() || (save_keys && changed);
+            if changed && ui.add(style::button(ui, "Revert")).clicked() {
+                draft = Draft::read(&file.path, now);
+            }
+            ui.label(RichText::new(status).small().color(if changed { t.accent } else { t.dim }));
+            if save {
+                draft.save(&file.path, now);
+            }
         });
         if let Some(e) = &draft.error {
             style::notice(ui, t.red, e, |_| ());
-        }
-        if which > 0 && project.is_some() && !draft.text.trim().is_empty() {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Pi reads a project's .pi files once you trust the project: it asks the first time.").small().weak());
         }
         draft.keep(ui.ctx(), &file.path);
     });
@@ -602,30 +603,10 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     pier::files::write_atomic(&target, text.as_bytes()).map_err(said)
 }
 
-/// A section's heading over its card.
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title).small().weak());
-    ui.add_space(6.0);
-}
-
-/// A row of a card: what it is on the left, its control on the right.
+/// A line of the page: what it is on the left, its control on the right.
 fn line(ui: &mut egui::Ui, title: &str, help: &str, control: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(56.0);
-        ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 360.0).max(180.0));
-            ui.add_space(10.0);
-            ui.label(style::strong(title));
-            ui.add(egui::Label::new(RichText::new(help).small().weak()).wrap());
-            ui.add_space(10.0);
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
-}
-
-fn divider(ui: &mut egui::Ui) {
-    let y = ui.cursor().top();
-    ui.painter().hline(ui.max_rect().x_range().expand(16.0), y, egui::Stroke::new(1.0, style::theme(ui).line));
+    let id = egui::Id::NULL.with(("project line", title));
+    style::setting_row(ui, id, 46.0, 360.0, |ui| style::named(ui, title, help), control);
 }
 
 #[cfg(test)]

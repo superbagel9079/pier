@@ -8,13 +8,13 @@ edition = "2024"
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wgpu_no_default_features"] }
 # DirectX 12 only: each extra backend loads its driver at start (OpenGL ES added 15 MB). Without DX12, glow takes over.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
-# Markdown parsing for Pi's answers; Pier draws them itself (app/markdown.rs).
-# Draws the Lucide icons (SVG) of pier-interface; svg only, no other image format.
+# Draws the Lucide icons (SVG); svg only, no other image format.
 egui_extras = { version = "0.37", default-features = false, features = ["svg", "image"] }
 # Pier's icons drawn for the size they are shown at (app/icons.rs); the same resvg egui_extras builds.
 resvg = { version = "0.45", default-features = false }
 # Reads the backdrop picture (the wallpaper or the user's); already built for the previews.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp"] }
+# Markdown parsing for Pi's answers; Pier draws them itself (app/markdown.rs).
 pulldown-cmark = { version = "0.13", default-features = false }
 png = "0.18" # already built by eframe; encodes pasted images
 raw-window-handle = "0.6" # already built by eframe; gives the window's handle

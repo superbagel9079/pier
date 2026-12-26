@@ -1,7 +1,8 @@
 //! A project's git repository, as Pier shows it: the branch and how far it is from its remote, the changed files,
 //! the branches, the recent commits with the lanes to draw them as a tree. Read with git itself (no window), and
-//! the few actions the user starts from Pier: switch, create a branch, pull, push, fetch.
+//! the few actions the user starts from Pier: switch, create a branch, commit, pull, push, fetch.
 
+use crate::session::agents::Worktree;
 use std::path::{Path, PathBuf};
 
 /// How many commits the history shows.
@@ -25,6 +26,30 @@ pub struct Repo {
     pub remote: Option<String>,
     /// There is an `origin` remote to push to (a web address or not).
     pub has_origin: bool,
+    /// Set when this is a copy Pier made for a conversation (see `new_worktree`).
+    pub copy: Option<ProjectCopy>,
+}
+
+/// A copy of a project, to bring back into it or to discard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectCopy {
+    pub tree: Worktree,
+    /// The branch the project itself is on. `None` when detached.
+    pub into: Option<String>,
+    pub only_here: OnlyHere,
+}
+
+/// What a copy alone holds: lost for good if it is discarded.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OnlyHere {
+    pub files: usize,
+    /// Commits on no other branch, tag or remote.
+    pub commits: usize,
+    /// It has files git ignores (a `.env`, what was built).
+    pub ignored: bool,
+    /// Git repositories of their own at its top, with their history.
+    // shortcut: one deeper counts as a file not committed; look for them all if a copy ever holds such a one.
+    pub repositories: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,25 +83,14 @@ pub struct GraphRow {
 
 /// Runs git in `dir`; its output, or what it said went wrong.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = crate::command::quiet_command("git");
     // Names as they are: `résumé.md`, not `"r\303\251sum\303\251.md"`.
     cmd.args(["-c", "core.quotepath=false"]).args(args).current_dir(dir).stdin(std::process::Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     cmd.envs(crate::pi::process::git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
     // The branch chip's `git status` every few seconds must not take index.lock and make Pi's own `git add` fail.
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let out = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
-        Err(reason(&said))
-    }
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(reason(&crate::command::said(&out))) }
 }
 
 /// What an agent changed in its worktree since it started: each file (git's status letter and its path), and the
@@ -87,7 +101,7 @@ pub struct AgentChanges {
     pub diff: String,
 }
 
-pub fn agent_changes(w: &crate::session::agents::Worktree) -> Result<AgentChanges, String> {
+pub fn agent_changes(w: &Worktree) -> Result<AgentChanges, String> {
     git(&w.path, &["add", "-A"])?;
     let names = git(&w.path, &["diff", "--cached", "--name-status", &w.base])?;
     let files = names
@@ -102,41 +116,144 @@ pub fn agent_changes(w: &crate::session::agents::Worktree) -> Result<AgentChange
     Ok(AgentChanges { files, diff })
 }
 
-/// Brings an agent's work into the user's branch: its changes committed in its worktree (`message`), then merged
-/// into the repository's current branch, and the worktree and its branch removed. On a conflict the merge is undone
-/// and git's reason returned: the worktree stays, to merge by hand.
-pub fn merge_agent(w: &crate::session::agents::Worktree, message: &str) -> Result<String, String> {
+/// The copy `repo` is, when Pier made it and a branch of Pier's is on it.
+fn project_copy(repo: &Repo) -> Option<ProjectCopy> {
+    let branch = repo.branch.clone().filter(|b| b.starts_with("pier/"))?;
+    // The project itself comes first: "worktree <path>", "HEAD <commit>", "branch refs/heads/<name>" or "detached".
+    let list = git(&repo.root, &["worktree", "list", "--porcelain"]).ok()?;
+    let mut lines = list.lines().take_while(|l| !l.is_empty());
+    let project = PathBuf::from(lines.next()?.strip_prefix("worktree ")?);
+    let head = lines.next()?.strip_prefix("HEAD ")?;
+    let into = lines.next().and_then(|l| l.strip_prefix("branch refs/heads/")).map(str::to_owned);
+    let base = git(&repo.root, &["merge-base", "HEAD", head]).ok()?.trim().to_owned();
+    let tree = Worktree { path: repo.root.clone(), branch, base, repo: project };
+    if !tree.is_piers() || crate::recent::same(&tree.path, &tree.repo) {
+        return None;
+    }
+    let only_here = only_here(&tree).ok()?;
+    Some(ProjectCopy { tree, into, only_here })
+}
+
+fn only_here(w: &Worktree) -> Result<OnlyHere, String> {
+    let status = git(&w.path, &["status", "--porcelain", "--untracked-files=all", "--ignored=matching"])?;
+    let ignored = status.lines().filter(|l| l.starts_with("!!")).count();
+    let (its, but) = (format!("refs/heads/{}", w.branch), format!("--exclude={}", w.branch));
+    let own = git(&w.path, &["rev-list", "--count", "HEAD", &its, "--not", &but, "--branches", "--tags", "--remotes"])?;
+    let commits = own.trim().parse().map_err(|_| "Cannot count the commits".to_owned())?;
+    let repositories = repositories_in(&w.path).len();
+    Ok(OnlyHere { files: status.lines().count() - ignored, commits, ignored: ignored > 0, repositories })
+}
+
+/// Deletes a copy and its branch, all or nothing, if it holds alone what the user was told (`told`) and no more. Its
+/// conversations are closed: what still ends there is waited for.
+pub fn discard_copy(w: &Worktree, told: OnlyHere) -> Result<(), String> {
+    if only_here(w)? != told {
+        return Err("Not discarded: the copy has changed meanwhile".into());
+    }
+    let name = w.path.file_name().unwrap_or_default().to_string_lossy();
+    let going = w.path.with_file_name(format!("{name}.deleting"));
+    let _ = std::fs::remove_dir_all(&going); // left by a discard that could not end
+    // Windows does not rename a folder a program is in: nothing is deleted then.
+    let moved = (0..20).any(|_| {
+        let moved = std::fs::rename(&w.path, &going).is_ok();
+        if !moved {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        moved
+    });
+    if !moved {
+        return Err(format!("Not discarded: a program is open in {name}. Close it, then try again"));
+    }
+    let deleted = std::fs::remove_dir_all(&going);
+    discard_agent(w)?;
+    deleted.map_err(|e| format!("Discarded, but {} is still there: {e}", going.display()))
+}
+
+/// Brings an agent's work into the user's branch (see `merge_copy`), then removes the worktree and its branch.
+pub fn merge_agent(w: &Worktree, message: &str) -> Result<String, String> {
+    let merged = merge_copy(w, message)?;
+    let _ = remove_worktree(w); // merged all the same; a folder in use stays
+    let _ = git(&w.repo, &["branch", "-d", &w.branch]);
+    Ok(merged)
+}
+
+/// Brings a worktree's work into the project: its changes committed there (`message`), then merged into the project's
+/// current branch. On a conflict the merge is undone.
+pub fn merge_copy(w: &Worktree, message: &str) -> Result<String, String> {
     // The user's own merge under way: git would refuse, and undoing "ours" below would undo theirs.
     if git(&w.repo, &["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).is_ok() {
         return Err("A merge is already under way in your folder: finish it first".into());
     }
-    git(&w.path, &["add", "-A"])?;
+    add_all(&w.path)?;
     if git(&w.path, &["diff", "--cached", "--quiet"]).is_err() {
         git(&w.path, &["commit", "--quiet", "-m", message])?;
     }
-    let ahead = git(&w.repo, &["rev-list", "--count", &format!("{}..{}", w.base, w.branch)])?;
+    // A repository inside its folder is recorded as a commit id only: its files would go with the worktree.
+    let raw = git(&w.path, &["diff", "--raw", "-z", "--no-renames", &w.base, "HEAD"])?;
+    let mut fields = raw.split('\0');
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        if meta.split(' ').nth(1) == Some("160000") {
+            let at = w.path.join(path).display().to_string();
+            return Err(format!(
+                "Not merged: {path}, a git repository of its own, changed, and what is only in the copy would be lost. Merge it by hand from {at}"
+            ));
+        }
+    }
+    // What its folder has checked out: an agent may have made a branch of its own, or left its first one.
+    let head = git(&w.path, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let ahead = git(&w.repo, &["rev-list", "--count", &format!("{}..{head}", w.base)])?;
     if ahead.trim() == "0" {
-        return Err("Nothing to merge: the agent changed nothing".into());
+        return Err("Nothing to merge".into());
     }
     let into = git(&w.repo, &["branch", "--show-current"]).map(|b| b.trim().to_owned()).unwrap_or_default();
-    if let Err(e) = git(&w.repo, &["merge", "--no-ff", "--no-edit", &w.branch]) {
-        let _ = git(&w.repo, &["merge", "--abort"]);
-        return Err(e);
+    if let Err(e) = git(&w.repo, &["merge", "--no-ff", "-m", &format!("Merge branch '{}'", w.branch), &head]) {
+        // Else git did not start, or a hook refused: its own words say it.
+        let conflict = in_conflict(&w.repo).unwrap_or(false);
+        let undone = git(&w.repo, &["merge", "--abort"]).is_ok();
+        return Err(if conflict && undone { "Not merged: the project has other changes in the same lines".into() } else { e });
     }
-    let _ = git(&w.repo, &["worktree", "remove", "--force", &w.path.to_string_lossy()]);
-    let _ = git(&w.repo, &["branch", "-d", &w.branch]);
-    remove_if_empty(&w.path);
     Ok(if into.is_empty() { "Merged".into() } else { format!("Merged into {into}") })
 }
 
+/// Commits every changed file of the repository at `root`.
+pub fn commit_all(root: &Path, message: &str) -> Result<String, String> {
+    add_all(root)?;
+    git(root, &["commit", "--quiet", "-m", message])
+}
+
+/// Adds every changed file. Not with a conflict among them: git would take it as settled, its marks still in the file.
+fn add_all(root: &Path) -> Result<(), String> {
+    if in_conflict(root)? {
+        return Err("A file is in conflict: settle it first".into());
+    }
+    git(root, &["add", "-A"]).map(|_| ())
+}
+
+fn in_conflict(root: &Path) -> Result<bool, String> {
+    git(root, &["ls-files", "--unmerged"]).map(|files| !files.is_empty())
+}
+
 /// Throws an agent's work away: its worktree and its branch.
-pub fn discard_agent(w: &crate::session::agents::Worktree) -> Result<(), String> {
-    if w.path.exists() {
-        git(&w.repo, &["worktree", "remove", "--force", &w.path.to_string_lossy()])?;
+pub fn discard_agent(w: &Worktree) -> Result<(), String> {
+    remove_worktree(w)?;
+    git(&w.repo, &["branch", "-D", &w.branch]).map(|_| ())
+}
+
+/// Removes an agent's folder. When a program still runs in it, git deletes its files and forgets it, but the folder
+/// stays, and git then no longer knows it: what is left is deleted here, now or the next time.
+fn remove_worktree(w: &Worktree) -> Result<(), String> {
+    if w.path.exists()
+        && let Err(e) = git(&w.repo, &["worktree", "remove", "--force", &w.path.to_string_lossy()])
+        && w.path.exists()
+    {
+        if w.path.join(".git").exists() {
+            return Err(e);
+        }
+        std::fs::remove_dir_all(&w.path).map_err(|_| format!("Close what still runs in {}, then try again", w.path.display()))?;
     }
     let _ = git(&w.repo, &["worktree", "prune"]);
     remove_if_empty(&w.path);
-    git(&w.repo, &["branch", "-D", &w.branch]).map(|_| ())
+    Ok(())
 }
 
 /// The folder Pier's worktrees of a repository go in, once its last one is gone.
@@ -146,10 +263,50 @@ fn remove_if_empty(worktree: &Path) {
     }
 }
 
+/// Where Pier's worktrees go (the agents' too: extension/pier-agents.ts).
+pub fn worktrees_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("worktrees")
+}
+
+/// A copy of the project at `folder` to work in apart: a worktree of its repository under `root`, on a new branch
+/// `pier/<what>` that starts from the branch `from`. Returns the folder in it that is `folder`'s.
+pub fn new_worktree(root: &Path, folder: &Path, what: &str, from: &str) -> Result<PathBuf, String> {
+    let top = PathBuf::from(git(folder, &["rev-parse", "--show-toplevel"])?.trim());
+    let inside = git(folder, &["rev-parse", "--show-prefix"])?.trim().to_owned();
+    let root = root.join(top.file_name().unwrap_or("project".as_ref()));
+    let what = worktree_name(what);
+    let free = |name: &String| {
+        !root.join(name).exists() && git(&top, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/pier/{name}")]).is_err()
+    };
+    let mut names = std::iter::once(what.clone()).chain((2..1000).map(|n| format!("{what}-{n}")));
+    let name = names.find(free).ok_or("Too many worktrees with this name")?;
+    let path = root.join(&name);
+    let (branch, from) = (format!("pier/{name}"), format!("refs/heads/{from}"));
+    git(&top, &["worktree", "add", "--quiet", "--no-track", "-b", &branch, &path.to_string_lossy(), &from])?;
+    let at = path.join(inside.trim_end_matches('/'));
+    std::fs::create_dir_all(&at).map_err(|e| format!("cannot make {}: {e}", at.display()))?; // not committed yet
+    Ok(at)
+}
+
+/// A folder and branch name from the first words of a message: "Fix the login page!" is `fix-the-login-page`.
+fn worktree_name(what: &str) -> String {
+    let words = what.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(4);
+    let name: String = words.collect::<Vec<_>>().join("-").to_lowercase().chars().take(32).collect();
+    let name = name.trim_end_matches('-');
+    match name.len() {
+        0 => "work".to_owned(),
+        // Names Windows keeps for itself (con, nul, com1) are this short.
+        1..=4 => format!("work-{name}"),
+        _ => name.to_owned(),
+    }
+}
+
 /// What git said went wrong, in a line: its first `fatal:` or `error:` (the cause; the last one is often only
 /// "failed to push some refs"), else its last line.
 fn reason(said: &str) -> String {
-    let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // A hook refused a merge: its own words come just before this line of git's.
+    let useful = |l: &&str| !l.is_empty() && !l.starts_with("Not committing merge");
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(useful).collect();
     let cause = lines.iter().find(|l| l.starts_with("fatal:")).or_else(|| lines.iter().find(|l| l.starts_with("error:"))).or(lines.last());
     let line = cause.map_or("git failed", |l| l.trim_start_matches("fatal:").trim_start_matches("error:").trim());
     let mut out = line.to_owned();
@@ -181,11 +338,14 @@ pub fn read(folder: &Path) -> Result<Option<Repo>, String> {
         .collect();
     // A repository with no commit yet has no log.
     let n = format!("-n{COMMITS}");
-    let log = git(&root, &["log", "--all", "--topo-order", &n, "--format=%H%x1f%P%x1f%h%x1f%cr%x1f%an%x1f%D%x1f%s"]).unwrap_or_default();
+    let log =
+        git(&root, &["log", "--exclude=refs/stash", "--all", "--topo-order", &n, "--format=%H%x1f%P%x1f%h%x1f%cr%x1f%an%x1f%D%x1f%s"])
+            .unwrap_or_default();
     repo.commits = log.lines().filter_map(commit).collect();
     repo.graph = graph(&repo.commits);
     let origin = git(&root, &["remote", "get-url", "origin"]).ok();
     repo.has_origin = origin.is_some();
+    repo.copy = project_copy(&repo);
     repo.remote = origin.and_then(|u| web_address(u.trim()));
     Ok(Some(repo))
 }
@@ -200,7 +360,13 @@ fn status(repo: &mut Repo, text: &str) {
             let mut p = ab.split(' ');
             repo.ahead = p.next().and_then(|a| a.trim_start_matches('+').parse().ok()).unwrap_or(0);
             repo.behind = p.next().and_then(|b| b.trim_start_matches('-').parse().ok()).unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("u ")) {
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            // "u XY sub m1 m2 m3 mW h1 h2 h3 path"
+            let parts: Vec<&str> = rest.splitn(10, ' ').collect();
+            if let (Some(xy), Some(path)) = (parts.first(), parts.get(9)) {
+                repo.changed.push(((*xy).to_owned(), (*path).to_owned()));
+            }
+        } else if let Some(rest) = line.strip_prefix("1 ") {
             // "1 XY sub mH mI mW hH hI path"
             let parts: Vec<&str> = rest.splitn(8, ' ').collect();
             if let (Some(xy), Some(path)) = (parts.first(), parts.get(7)) {
@@ -300,22 +466,33 @@ fn free(lanes: &mut Vec<Option<&str>>) -> usize {
 
 /// A remote's web address: `git@github.com:o/r.git` and `https://github.com/o/r.git` give `https://github.com/o/r`.
 pub fn web_address(remote: &str) -> Option<String> {
-    let rest = if let Some(r) = remote.strip_prefix("git@") {
-        r.replacen(':', "/", 1)
-    } else if let Some(r) = remote.strip_prefix("ssh://git@") {
-        r.to_owned()
+    // A company's own server may have a one-word name.
+    let scheme_given = remote.starts_with("http://") || remote.starts_with("https://");
+    // Who signs in, and with what, stays out of the address: before the host only, as a path may have an `@`.
+    let without_user = |authority: &str| authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_owned();
+    let (scheme, host, path) = if let Some((scheme, rest)) = remote.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = without_user(authority);
+        match scheme {
+            "http" | "https" => (scheme, host, path),
+            // ssh's own port is not the web's.
+            "ssh" | "git+ssh" | "git" => ("https", host.split(':').next()?.to_owned(), path),
+            _ => return None,
+        }
     } else {
-        // Credentials in the address stay out of it.
-        let r = remote.strip_prefix("https://").or_else(|| remote.strip_prefix("http://"))?;
-        r.rsplit_once('@').map_or(r, |(_, host)| host).to_owned()
+        // `git@github.com:o/r.git`; a path (`C:\\x`, `../r`) has no web address, nor an ssh alias (`work:o/r`).
+        let (authority, path) = remote.split_once(':').filter(|(authority, _)| authority.contains('.'))?;
+        ("https", without_user(authority), path)
     };
-    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
-    Some(format!("https://{rest}"))
+    // GitHub's and GitLab's ssh through the web's port.
+    let host = host.strip_prefix("ssh.").or(host.strip_prefix("altssh.")).unwrap_or(&host);
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    ((host.contains('.') || scheme_given) && !path.is_empty()).then(|| format!("{scheme}://{host}/{path}"))
 }
 
 /// Which forge hosts a web address, by its name: GitHub, GitLab, or Forgejo/Gitea (Codeberg runs Forgejo).
 pub fn forge(web: &str) -> Option<&'static str> {
-    let host = web.strip_prefix("https://")?.split('/').next()?.to_ascii_lowercase();
+    let host = web.split_once("://")?.1.split('/').next()?.to_ascii_lowercase();
     if host == "github.com" || host.starts_with("github.") {
         Some("GitHub")
     } else if host == "gitlab.com" || host.contains("gitlab") {
@@ -510,6 +687,11 @@ error: failed to push some refs"
     #[test]
     fn remotes_become_web_addresses_and_forges() {
         assert_eq!(web_address("git@github.com:o/r.git").as_deref(), Some("https://github.com/o/r"));
+        assert_eq!(web_address("ssh://git@ssh.github.com:443/o/r.git").as_deref(), Some("https://github.com/o/r"));
+        assert_eq!(web_address("ssh://me@git.example.org:2222/o/r").as_deref(), Some("https://git.example.org/o/r"));
+        assert_eq!(web_address("http://git.example.org:3000/o/r@2.git").as_deref(), Some("http://git.example.org:3000/o/r@2"));
+        assert_eq!(web_address("http://gitea:3000/o/r").as_deref(), Some("http://gitea:3000/o/r"));
+        assert_eq!((web_address("work:o/r.git"), web_address(r"C:\\repos\\r"), web_address("../r")), (None, None, None));
         assert_eq!(web_address("https://user:tok@gitlab.com/o/r.git").as_deref(), Some("https://gitlab.com/o/r"));
         assert_eq!(forge("https://codeberg.org/o/r"), Some("Forgejo"));
         assert_eq!(forge("https://github.com/o/r"), Some("GitHub"));
@@ -529,23 +711,8 @@ error: failed to push some refs"
 
     #[test]
     fn an_agents_worktree_is_merged_or_discarded() {
-        use crate::session::agents::Worktree;
-        let root = std::env::temp_dir().join(format!("pier-agent-wt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let (root, make) = repo_with_agents("merged");
         let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"]] {
-            git(&repo, args).unwrap();
-        }
-        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
-        git(&repo, &["add", "-A"]).unwrap();
-        git(&repo, &["commit", "-q", "-m", "first"]).unwrap();
-        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
-        let make = |name: &str| {
-            let w = Worktree { path: root.join(name), branch: format!("pier/{name}"), base: base.clone(), repo: repo.clone() };
-            git(&repo, &["worktree", "add", "-q", "-b", &w.branch, &w.path.to_string_lossy(), &base]).unwrap();
-            w
-        };
 
         let w = make("worker-1");
         std::fs::write(w.path.join("a.txt"), "two\n").unwrap();
@@ -560,7 +727,7 @@ error: failed to push some refs"
         // The user in the middle of a merge of their own: an agent's work waits, and theirs is not undone.
         let late = make("worker-3");
         std::fs::write(late.path.join("c.txt"), "c\n").unwrap();
-        git(&repo, &["checkout", "-q", "-b", "side", &base]).unwrap();
+        git(&repo, &["checkout", "-q", "-b", "side", &late.base]).unwrap();
         std::fs::write(repo.join("a.txt"), "three\n").unwrap();
         git(&repo, &["commit", "-q", "-am", "side"]).unwrap();
         assert!(git(&repo, &["merge", "main"]).is_err(), "a conflict");
@@ -581,5 +748,236 @@ error: failed to push some refs"
         assert!(!idle.path.exists());
         assert!(git(&repo, &["rev-parse", "--verify", "pier/scout-2"]).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repository with one commit and a way to make an agent's worktree of it.
+    fn repo_with_agents(name: &str) -> (PathBuf, impl Fn(&str) -> Worktree) {
+        let root = std::env::temp_dir().join(format!("pier-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"]] {
+            git(&repo, args).unwrap();
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "first"]).unwrap();
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        let at = root.clone();
+        let make = move |name: &str| {
+            let (path, branch) = (at.join("worktrees").join(name), format!("pier/{name}"));
+            git(&repo, &["worktree", "add", "-q", "-b", &branch, &path.to_string_lossy(), &base]).unwrap();
+            Worktree { path, branch, base: base.clone(), repo: repo.clone() }
+        };
+        (root, make)
+    }
+
+    #[test]
+    fn a_conversation_gets_a_worktree_of_its_own() {
+        let (root, _) = repo_with_agents("own-tree");
+        let (repo, trees) = (root.join("repo"), root.join("trees"));
+        git(&repo, &["branch", "old"]).unwrap();
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        std::fs::write(repo.join("app/b.txt"), "b\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "second"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "not committed\n").unwrap();
+
+        let first = new_worktree(&trees, &repo.join("app"), "Fix the login page, please", "main").unwrap();
+        assert_eq!(first, trees.join("repo/fix-the-login-page/app"), "the same folder, in the copy");
+        assert!(first.join("b.txt").exists());
+        let second = new_worktree(&trees, &repo, "fix the login: page", "old").unwrap();
+        assert_eq!(second, trees.join("repo/fix-the-login-page-2"), "a name of its own");
+        assert!(!second.join("app/b.txt").exists(), "from the branch asked for");
+        assert_eq!(git(&second, &["branch", "--show-current"]).unwrap().trim(), "pier/fix-the-login-page-2");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "not committed\n", "the user's files stay");
+        assert_eq!(git(&repo, &["branch", "--show-current"]).unwrap().trim(), "main");
+        assert!(new_worktree(&trees, &repo, "x", "no such branch").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_is_committed_but_a_conflict() {
+        let (root, _) = repo_with_agents("commit-all");
+        let repo = root.join("repo");
+        git(&repo, &["checkout", "-q", "-b", "side"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "side\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        commit_all(&repo, "-1 bug: \"quoted\"").unwrap();
+        let now = read(&repo).unwrap().unwrap();
+        assert_eq!((now.changed.len(), now.commits[0].subject.as_str()), (0, "-1 bug: \"quoted\""));
+        assert!(commit_all(&repo, "again").is_err(), "nothing to commit");
+
+        git(&repo, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "main\n").unwrap();
+        commit_all(&repo, "main").unwrap();
+        assert!(git(&repo, &["merge", "side"]).is_err());
+        assert!(commit_all(&repo, "merge").unwrap_err().contains("in conflict"));
+        assert!(read(&repo).unwrap().unwrap().changed.contains(&("UU".into(), "a.txt".into())), "still to settle");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stash_is_not_in_the_history() {
+        let (root, _) = repo_with_agents("stash");
+        let repo = root.join("repo");
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        git(&repo, &["stash"]).unwrap();
+        let subjects: Vec<String> = read(&repo).unwrap().unwrap().commits.into_iter().map(|c| c.subject).collect();
+        assert_eq!(subjects, ["first"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_conversations_copy_is_merged_then_discarded() {
+        let (root, _) = repo_with_agents("copy");
+        let (repo, trees) = (root.join("repo"), root.join("pier/worktrees"));
+        std::fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
+        commit_all(&repo, "ignore").unwrap();
+        assert_eq!(read(&repo).unwrap().unwrap().copy, None, "the project itself");
+        let at = new_worktree(&trees, &repo, "Fix the login", "main").unwrap();
+        let copy = || read(&at).unwrap().unwrap().copy.expect("a copy");
+        assert_eq!((copy().into.as_deref(), copy().only_here), (Some("main"), OnlyHere::default()));
+        assert!(merge_copy(&copy().tree, "x").unwrap_err().starts_with("Nothing to merge"));
+
+        std::fs::write(at.join("b.txt"), "b\n").unwrap();
+        commit_all(&at, "b").unwrap();
+        std::fs::create_dir_all(at.join("new")).unwrap();
+        std::fs::write(at.join("new/c.txt"), "c\n").unwrap();
+        std::fs::write(at.join("new/d.txt"), "d\n").unwrap();
+        std::fs::write(at.join("my.env"), "KEY=1\n").unwrap();
+        assert_eq!(copy().only_here, OnlyHere { files: 2, commits: 1, ignored: true, ..OnlyHere::default() });
+
+        // The same lines changed in the project: undone, and both stay as they were.
+        std::fs::write(at.join("a.txt"), "copy\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "project\n").unwrap();
+        commit_all(&repo, "a in the project").unwrap();
+        assert!(merge_copy(&copy().tree, "the rest").unwrap_err().starts_with("Not merged"));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "project");
+        assert!(read(&repo).unwrap().unwrap().changed.is_empty());
+        std::fs::write(at.join("a.txt"), "one\n").unwrap();
+        assert_eq!(merge_copy(&copy().tree, "a as it was").unwrap(), "Merged into main");
+        assert!(repo.join("new/c.txt").exists() && at.join("b.txt").exists(), "merged, and the copy stays");
+        assert_eq!(copy().only_here, OnlyHere { ignored: true, ..OnlyHere::default() });
+
+        // Told of nothing, then a file more: kept.
+        let told = copy();
+        std::fs::write(at.join("late.txt"), "late\n").unwrap();
+        assert!(discard_copy(&told.tree, told.only_here).unwrap_err().contains("changed meanwhile"));
+        assert!(at.join("late.txt").exists());
+        let told = copy();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(at.join("new/c.txt")).unwrap();
+            assert!(discard_copy(&told.tree, told.only_here).unwrap_err().contains("a program is open"));
+            assert!(at.join("late.txt").exists() && at.join("a.txt").exists(), "nothing deleted");
+            drop(held);
+        }
+        discard_copy(&told.tree, told.only_here).unwrap();
+        assert!(!at.exists() && !trees.join("repo").exists());
+        assert!(git(&repo, &["rev-parse", "--verify", "pier/fix-the-login"]).is_err());
+        assert_eq!(git(&repo, &["worktree", "list"]).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(repo.join("new/c.txt")).unwrap().trim(), "c", "the project keeps what was merged");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_is_not_merged_over_a_conflict_and_a_hook_that_refuses_is_not_one() {
+        let (root, _) = repo_with_agents("copy-refused");
+        let repo = root.join("repo");
+        let at = new_worktree(&root.join("pier/worktrees"), &repo, "Fix the login", "main").unwrap();
+        let copy = || read(&at).unwrap().unwrap().copy.expect("a copy");
+        std::fs::write(at.join("a.txt"), "copy\n").unwrap();
+        commit_all(&at, "a in the copy").unwrap();
+        std::fs::write(repo.join("a.txt"), "project\n").unwrap();
+        commit_all(&repo, "a in the project").unwrap();
+        // Pi merges the project into the copy, and stops at the conflict.
+        assert!(git(&at, &["merge", "main"]).is_err());
+        assert!(merge_copy(&copy().tree, "x").unwrap_err().contains("in conflict"));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "project", "no conflict marks in the project");
+        git(&at, &["merge", "--abort"]).unwrap();
+
+        git(&at, &["reset", "-q", "--hard", "main"]).unwrap();
+        std::fs::write(at.join("b.txt"), "b\n").unwrap();
+        commit_all(&at, "b").unwrap();
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::write(repo.join(".git/hooks/commit-msg"), "#!/bin/sh\necho 'No ticket number' >&2\nexit 1\n").unwrap();
+        assert_eq!(merge_copy(&copy().tree, "x").unwrap_err(), "No ticket number");
+        assert!(read(&repo).unwrap().unwrap().changed.is_empty(), "undone");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_says_the_repositories_in_it_and_goes_over_what_an_earlier_one_left() {
+        let (root, _) = repo_with_agents("copy-nested");
+        let repo = root.join("repo");
+        let at = new_worktree(&root.join("pier/worktrees"), &repo, "Fix the login", "main").unwrap();
+        std::fs::create_dir_all(at.join("tool")).unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"]] {
+            git(&at.join("tool"), args).unwrap();
+        }
+        git(&at.join("tool"), &["commit", "-q", "--allow-empty", "-m", "tool"]).unwrap();
+        // Told of still once the copy has it committed, as a link without its files.
+        commit_all(&at, "tool").unwrap();
+        let copy = read(&at).unwrap().unwrap().copy.unwrap();
+        assert_eq!(copy.only_here, OnlyHere { commits: 1, repositories: 1, ..OnlyHere::default() });
+        let left = at.with_file_name("fix-the-login.deleting");
+        std::fs::create_dir_all(left.join("old")).unwrap();
+        discard_copy(&copy.tree, copy.only_here).unwrap();
+        assert!(!at.exists() && !left.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_worktrees_name_is_one_windows_and_git_take() {
+        assert_eq!(worktree_name("  "), "work");
+        assert_eq!(worktree_name("con"), "work-con");
+        assert_eq!(worktree_name("../..\\Évite: l'erreur"), "évite-l-erreur");
+        assert!(valid_branch(&worktree_name(&"long".repeat(40))));
+    }
+
+    #[test]
+    fn an_agents_own_repository_is_not_lost_by_a_merge() {
+        let (root, make) = repo_with_agents("nested");
+        let w = make("worker-1");
+        let app = w.path.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("main.rs"), "work").unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"], &["add", "-A"]] {
+            git(&app, args).unwrap();
+        }
+        git(&app, &["commit", "-q", "-m", "app"]).unwrap();
+        let why = merge_agent(&w, "app").unwrap_err();
+        assert!(why.contains("app"), "{why}");
+        assert_eq!(std::fs::read_to_string(app.join("main.rs")).unwrap(), "work");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn what_the_agent_has_checked_out_is_merged() {
+        let (root, make) = repo_with_agents("head");
+        let w = make("worker-1");
+        std::fs::write(w.path.join("b.txt"), "b").unwrap();
+        git(&w.path, &["add", "-A"]).unwrap();
+        git(&w.path, &["commit", "-q", "-m", "b"]).unwrap();
+        git(&w.path, &["checkout", "-q", "-b", "feature/x"]).unwrap();
+        std::fs::write(w.path.join("c.txt"), "c").unwrap();
+        assert_eq!(merge_agent(&w, "c").unwrap(), "Merged into main");
+        assert!(w.repo.join("b.txt").exists() && w.repo.join("c.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_git_no_longer_knows_can_still_be_discarded() {
+        let (root, make) = repo_with_agents("half");
+        let w = make("worker-1");
+        // As left when a program was running in it: its files gone from git's side, the folder still there.
+        std::fs::remove_file(w.path.join(".git")).unwrap();
+        git(&w.repo, &["worktree", "prune"]).unwrap();
+        discard_agent(&w).unwrap();
+        assert!(!w.path.exists());
+        assert!(git(&w.repo, &["rev-parse", "--verify", &w.branch]).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

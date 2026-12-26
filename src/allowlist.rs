@@ -12,7 +12,7 @@ pub fn path() -> PathBuf {
     if let Some(p) = std::env::var_os("PIER_ALLOWLIST") {
         return p.into();
     }
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("allowlist.json")
+    crate::files::data_dir().join("allowlist.json")
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

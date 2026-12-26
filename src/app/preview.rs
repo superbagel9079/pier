@@ -7,6 +7,8 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use pier::pi::process::parse_line;
 use pier::workspace::{Tab, Workspace};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 /// The tests that render take turns: two DirectX 12 devices made at once crashed the test process
@@ -20,7 +22,7 @@ fn gpu() -> std::sync::MutexGuard<'static, ()> {
 
 /// A conversation with every kind of entry: a question, thinking, tool calls (done, failed, running), a Markdown
 /// answer with an edit's patch, a notice, a pending approval.
-fn sample_tab(live: bool) -> Tab {
+pub(super) fn sample_tab(live: bool) -> Tab {
     let mut tab = Tab::offline("C:/work/blog");
     let feed = |tab: &mut Tab, line: &str| {
         let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
@@ -40,17 +42,17 @@ fn sample_tab(live: bool) -> Tab {
         r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"read","isError":false}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":2,"id":"c2","toolName":"bash"}}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":2,"toolCall":{"id":"c2","name":"bash","arguments":{"command":"git log --oneline v1.9..HEAD"}}}}"#,
-        r#"{"type":"tool_execution_end","toolCallId":"c2","toolName":"bash","isError":true}"#,
+        r#"{"type":"tool_execution_end","toolCallId":"c2","toolName":"bash","isError":true,"result":{"content":[{"type":"text","text":"fatal: ambiguous argument 'v1.9..HEAD': unknown revision\nexit code 128"}]}}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":3,"id":"c3","toolName":"edit"}}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":3,"toolCall":{"id":"c3","name":"edit","arguments":{"path":"RELEASE-NOTES.md"}}}}"#,
         r#"{"type":"tool_execution_end","toolCallId":"c3","toolName":"edit","isError":false,"result":{"details":{"patch":"--- RELEASE-NOTES.md\n+++ RELEASE-NOTES.md\n@@ -1,1 +1,2 @@\n # Release notes\n+## 2.0"}}}"#,
         r##"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":4}}"##,
         r##"{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":4,"content":"The notes are in `RELEASE-NOTES.md`:\n\n- **New**: the Resume window and the queue editor.\n- **Changed**: checkpoints are shared by the tabs of a folder.\n- **Fixed**: a restore no longer deletes ignored files.\n\n```sh\ncargo test\n```\n\nDone ✓ the file is saved 📝"}}"##,
         r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}"#,
-        r#"{"type":"extension_ui_request","id":"n","method":"notify","message":"Context compacted."}"#,
+        r#"{"type":"extension_ui_request","id":"n","method":"notify","message":"Summary made: Pi goes on from it."}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":5,"id":"c4","toolName":"bash"}}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":5,"toolCall":{"id":"c4","name":"bash","arguments":{"command":"cargo test"}}}}"#,
-        r#"{"type":"extension_ui_request","id":"a1","method":"confirm","title":"Allow bash?","message":"{\"pier\":1,\"tool\":\"bash\",\"detail\":\"cargo test\",\"outside\":[],\"outsideGuessed\":true,\"diff\":null,\"risks\":[],\"allowAs\":\"cargo test\"}","timeout":60000}"#,
+        r#"{"type":"extension_ui_request","id":"a1","method":"confirm","title":"Allow bash?","message":"{\"pier\":1,\"tool\":\"bash\",\"detail\":\"cargo test\",\"outside\":[],\"outsideGuessed\":true,\"diff\":null,\"risks\":[],\"allowAs\":\"cargo test\"}"}"#,
     ] {
         // A finished run: Pi settled, nothing waits for an approval.
         if !live && line.contains("a1") {
@@ -64,7 +66,7 @@ fn sample_tab(live: bool) -> Tab {
 }
 
 /// A conversation where Pi called three agents in parallel: one done, one running, one failed.
-fn agents_tab() -> Tab {
+pub(super) fn agents_tab() -> Tab {
     agents_tab_in("C:/work/blog")
 }
 
@@ -147,7 +149,7 @@ fn agents_worktree_tab(root: &std::path::Path) -> Tab {
 
 /// The conversation of a run that failed at once: an extension's notice and statuses (with emoji and em dashes), a
 /// short message, the provider's error as raw JSON.
-fn failed_tab() -> Tab {
+pub(super) fn failed_tab() -> Tab {
     let mut tab = Tab::offline("C:/work/test");
     for line in [
         r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"pier-supervision","statusText":"Supervised"}"#,
@@ -176,7 +178,7 @@ fn a_right_click_on_a_tab_renames_its_conversation() {
     h.get_by_label("Save").click();
     h.run_steps(2);
     // An offline tab has no Pi to take the name: its refusal shows the name was sent.
-    assert!(h.query_by_label_contains("no Pi process").is_some());
+    assert!(h.query_by_label_contains("Pi is not running").is_some());
 }
 
 /// Draws the window as `setup` leaves it, at `size`, in the dark or light theme, into `target/ui-preview/<name>.png`.
@@ -214,25 +216,46 @@ pub(super) fn harness_with<'a>(
     first: impl Fn(&egui::Context) + 'a,
     setup: impl FnOnce(&mut PierApp),
 ) -> Harness<'a> {
+    harness_app(builder, ppp, size, dark, first, setup).0
+}
+
+/// As `harness_with`, with the app itself, to read what a click or a key did.
+pub(super) fn harness_app<'a>(
+    builder: egui_kittest::HarnessBuilder,
+    ppp: f32,
+    size: egui::Vec2,
+    dark: bool,
+    first: impl Fn(&egui::Context) + 'a,
+    setup: impl FnOnce(&mut PierApp),
+) -> (Harness<'a>, Rc<RefCell<PierApp>>) {
+    // Never a line in the user's own log.
+    pier::diag::memory_only();
     // Each shot as its animations end.
-    super::motion::still();
-    let recent = std::env::temp_dir().join("pier-preview-recent.json");
+    super::motion::still(true);
+    // A folder each: tests run together would read and write one another's messages.
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nth = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let recent = std::env::temp_dir().join(format!("pier-preview-{}", std::process::id())).join(nth.to_string()).join("recent.json");
+    // Windows gives a finished run's number to a later one.
+    let _ = std::fs::remove_dir_all(recent.with_file_name(""));
     // Not PierApp::new: that also prunes the real checkpoints.
     // The projects' order and folds too: never the user's own file.
     let mut history = super::sidebar::History::default();
-    let projects = std::env::temp_dir().join(format!("pier-preview-projects-{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&projects);
-    history.projects = Some(pier::projects::Projects::load(projects));
+    history.projects = Some(pier::projects::Projects::load(recent.with_file_name("projects.json")));
     let mut app = PierApp {
         ws: Workspace::new(vec![], recent),
         history,
-        sidebar_open: false,
+        sidebar_hidden: false,
+        sidebar_over: false,
+        narrow: false,
         new_page: None,
+        kept_page: None,
         presets: Ok(vec![]),
         title: String::new(),
         awake: Default::default(),
         awake_failed: false,
         background_set: true,
+        tried: None,
         settings: Default::default(),
         settings_error: None,
         settings_unsaved: None,
@@ -245,25 +268,30 @@ pub(super) fn harness_with<'a>(
         closing_file: None,
         quit_ask: false,
         quitting: false,
+        close_after_restore: false,
         file_tab: None,
         review: None,
         panes: None,
         pane_focus: 0,
+        lone: None,
         lift: None,
         browsers: Default::default(),
+        browser_due: None,
     };
     setup(&mut app);
     let settings = app.settings.clone();
+    let app = Rc::new(RefCell::new(app));
+    let shown = Rc::clone(&app);
     let mut harness = builder.with_size(size).with_pixels_per_point(ppp).build_ui(move |ui| {
         if ui.ctx().cumulative_pass_nr() == 0 {
             first(ui.ctx());
             super::style::apply(ui.ctx(), &settings);
         }
         ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
-        app.draw(ui);
+        shown.borrow_mut().draw(ui);
     });
     harness.run_steps(4);
-    harness
+    (harness, app)
 }
 
 fn save(harness: &mut Harness<'_>, name: &str) {
@@ -297,6 +325,255 @@ fn page(key: &'static str) -> impl Fn(&egui::Context) {
             d.insert_temp(super::settings_page::page_id(), key);
         })
     }
+}
+
+/// A conversation Pi is working in (nothing asked), with a model that thinks and a list to choose from.
+pub(super) fn working_tab(waiting: bool) -> Tab {
+    let mut tab = sample_tab(false);
+    for line in [
+        r#"{"type":"response","command":"get_available_thinking_levels","success":true,"data":{"levels":["off","minimal","low","medium","high","xhigh"]}}"#,
+        r#"{"type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"auto","provider":"pier","name":"Auto","reasoning":true,"input":["text","image"]},{"id":"claude-opus-5-5","provider":"anthropic","name":"Claude Opus 5.5","reasoning":true,"input":["text","image"]},{"id":"deepseek-v4.1-flash","provider":"openrouter","name":"DeepSeek V4.1 Flash","reasoning":true,"input":["text"]}]}}"#,
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_start","message":{"role":"user","content":"Now run the tests."}}"#,
+        if waiting {
+            r#"{"type":"queue_update","steering":["Skip the slow ones, and tell me which of them you skipped when you are done with it"],"followUp":["Then write the changelog"]}"#
+        } else {
+            r#"{"type":"queue_update","steering":[],"followUp":[]}"#
+        },
+    ] {
+        tab.t.apply_event(&parse_line(line.as_bytes()).expect("a line").expect("an event"));
+    }
+    tab
+}
+
+/// An extension's questions, in the place of an approval: a choice, then a text.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_questions() {
+    let _gpu = gpu();
+    for (name, fields) in [
+        (
+            "question-choice",
+            r#""method":"select","title":"Which database should the blog use?\nThe notes are kept in it.","options":["SQLite, one file in the project, nothing to install","Postgres","Files only: each note stays a Markdown file in the posts folder, and the list is made again each time the blog starts, which is slower with many notes"]"#,
+        ),
+        ("question-text", r#""method":"input","title":"What is the blog's address?","placeholder":"https://…","timeout":60000"#),
+    ] {
+        let dark = name == "question-choice";
+        let mut h = harness(
+            egui::vec2(1000.0, 640.0),
+            dark,
+            |_| {},
+            |app| {
+                let mut tab = working_tab(false);
+                let line = format!(r#"{{"type":"extension_ui_request","id":"q",{fields}}}"#);
+                tab.t.apply_event(&parse_line(line.as_bytes()).expect("a line").expect("an event"));
+                app.ws.tabs = vec![tab];
+            },
+        );
+        std::thread::sleep(pier::session::transcript::ARM_DELAY);
+        h.run_steps(4);
+        save(&mut h, name);
+    }
+}
+
+/// The message box in its states, wide and narrow.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_composer() {
+    let _gpu = gpu();
+    let typed = |mut tab: Tab| {
+        tab.input = "Skip the release build, the tests are enough".into();
+        tab
+    };
+    for (name, tab) in [
+        ("composer-empty", sample_tab(false)),
+        ("composer-typed", typed(sample_tab(false))),
+        ("composer-working", working_tab(false)),
+        ("composer-steer", typed(working_tab(true))),
+    ] {
+        shoot(name, egui::vec2(1200.0, 700.0), true, |app| app.ws.tabs = vec![tab]);
+    }
+    for width in [560.0, 420.0, 320.0] {
+        shoot(&format!("composer-{width}"), egui::vec2(width, 500.0), true, |app| app.ws.tabs = vec![typed(working_tab(true))]);
+    }
+    let mut menu = harness(egui::vec2(1200.0, 700.0), true, |_| {}, |app| app.ws.tabs = vec![working_tab(false)]);
+    menu.get_by_label_contains("deepseek-v4.1-flash · Medium").click();
+    menu.run_steps(4);
+    save(&mut menu, "composer-model");
+    let mut plus = harness(egui::vec2(1200.0, 700.0), true, |_| {}, |app| app.ws.tabs = vec![sample_tab(false)]);
+    plus.get_by_label("Add to the message").click();
+    plus.run_steps(4);
+    save(&mut plus, "composer-plus");
+    shoot("composer-long", egui::vec2(1200.0, 700.0), true, |app| {
+        let mut tab = sample_tab(false);
+        tab.input = (1..40).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        app.ws.tabs = vec![tab];
+    });
+    shoot("composer-queue", egui::vec2(1200.0, 700.0), true, |app| {
+        let mut tab = working_tab(false);
+        tab.t.apply_event(
+            &parse_line(br#"{"type":"queue_update","steering":["Skip the slow ones"],"followUp":["Then write the changelog"]}"#)
+                .unwrap()
+                .unwrap(),
+        );
+        tab.edit_queue();
+        let cleared = br#"{"type":"response","command":"clear_queue","success":true,"data":{"steering":["Skip the slow ones"],"followUp":["Then write the changelog"]}}"#;
+        tab.t.apply_event(&parse_line(cleared).unwrap().unwrap());
+        app.ws.tabs = vec![tab];
+    });
+    let mut palette = harness(
+        egui::vec2(1200.0, 700.0),
+        true,
+        |_| {},
+        |app| {
+            let mut tab = sample_tab(false);
+            let commands = br#"{"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"review","description":"Read the changes and say what is wrong","source":"prompt"},{"name":"release-notes","description":"Write them from the commits","source":"prompt"}]}}"#;
+            tab.t.apply_event(&parse_line(commands).unwrap().unwrap());
+            tab.input = "/re".into();
+            app.ws.tabs = vec![tab];
+        },
+    );
+    save(&mut palette, "composer-slash");
+    let mut ring = harness(egui::vec2(1200.0, 700.0), true, |_| {}, |app| app.ws.tabs = vec![sample_tab(false)]);
+    ring.get_by_label("Context 12%").click();
+    ring.run_steps(4);
+    save(&mut ring, "composer-summary");
+    // Two accounts have the model: the button says which one answers.
+    let listed = |provider: &str| pier::pi::config::Listed {
+        provider: provider.into(),
+        id: "claude-haiku-4-5".into(),
+        context: "200K".into(),
+        thinks: true,
+        images: true,
+    };
+    super::catalog::show(vec![listed("anthropic"), listed("anthropic~work")]);
+    let mut account = harness(
+        egui::vec2(1200.0, 700.0),
+        true,
+        |_| {},
+        |app| {
+            let mut tab = working_tab(false);
+            let state = br#"{"type":"response","command":"get_state","success":true,"data":{"sessionFile":"a.jsonl","model":{"id":"claude-haiku-4-5","name":"Claude Haiku 4.5","provider":"anthropic~work"},"thinkingLevel":"medium"}}"#;
+            tab.t.apply_event(&parse_line(state).unwrap().unwrap());
+            app.ws.tabs = vec![tab];
+        },
+    );
+    account.get_by_label_contains("claude-haiku-4-5 · ").click();
+    account.run_steps(4);
+    save(&mut account, "composer-account");
+}
+
+/// The right column's five views, wide and narrow, empty and full.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_column() {
+    let _gpu = gpu();
+    let size = egui::vec2(1200.0, 640.0);
+    let edited = |tab: &mut Tab, n: usize, path: &str, patch: &str| {
+        for line in [
+            format!(
+                r#"{{"type":"message_update","assistantMessageEvent":{{"type":"toolcall_start","contentIndex":{n},"id":"e{n}","toolName":"edit"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"message_update","assistantMessageEvent":{{"type":"toolcall_end","contentIndex":{n},"toolCall":{{"id":"e{n}","name":"edit","arguments":{{"path":"{path}"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"tool_execution_end","toolCallId":"e{n}","toolName":"edit","isError":false,"result":{{"details":{{"patch":"{patch}"}}}}}}"#
+            ),
+        ] {
+            tab.t.apply_event(&parse_line(line.as_bytes()).expect("a line").expect("an event"));
+        }
+    };
+    let project = sample_project();
+    let full = || {
+        let mut tab = sample_tab(false);
+        tab.folder.clone_from(&project);
+        edited(
+            &mut tab,
+            20,
+            "src/app/a_long_name_for_a_rust_file.rs",
+            "@@ -1,2 +1,3 @@\\n fn main() {\\n-    old();\\n+    new();\\n+    more();\\n }",
+        );
+        edited(&mut tab, 21, "docs/changes.md", "@@ -0,0 +1,1 @@\\n+# Changes");
+        edited(&mut tab, 22, "data/readers.csv", ""); // written whole, too long for a diff
+        tab
+    };
+    let mut h = harness(size, true, |_| {}, |app| app.ws.tabs = vec![full(), sample_tab(true)]);
+    save(&mut h, "column-overview");
+    for (view, name) in [("Changes 4", "column-changes"), ("Files", "column-files"), ("Restore", "column-restore")] {
+        h.get_by_role_and_label(egui::accesskit::Role::Tab, view).click();
+        h.run_steps(4);
+        save(&mut h, name);
+    }
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Changes 4").click();
+    h.run_steps(4);
+    h.get_by_label("a_long_name_for_a_rust_file.rs").click();
+    h.run_steps(4);
+    save(&mut h, "column-changes-open");
+    let mut none = harness(size, true, |_| {}, |app| app.ws.tabs = vec![Tab::offline("C:/work/blog")]);
+    save(&mut none, "column-nothing");
+    none.get_by_role_and_label(egui::accesskit::Role::Tab, "Changes").click();
+    none.run_steps(4);
+    save(&mut none, "column-changes-none");
+    // A long conversation pointed at: its bar, and a mark for each of the user's messages.
+    let mut long = harness(size, true, |_| {}, |app| app.ws.tabs = vec![long_tab(6)]);
+    long.hover_at(egui::pos2(560.0, 300.0));
+    long.run_steps(4);
+    save(&mut long, "scroll-marks");
+    let mut git = harness(egui::vec2(1200.0, 900.0), true, |_| {}, |app| app.ws.tabs = vec![Tab::offline(env!("CARGO_MANIFEST_DIR"))]);
+    git.get_by_role_and_label(egui::accesskit::Role::Tab, "Git").click();
+    for _ in 0..20 {
+        git.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    save(&mut git, "column-git");
+}
+
+/// Every settings page in the smallest window: nothing may run past its edge.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn narrow() {
+    let _gpu = gpu();
+    let mut h = harness(egui::vec2(super::MIN_SIZE[0], 900.0), true, |_| {}, |app| app.settings_open = true);
+    for (key, ..) in super::settings_page::PAGES {
+        page(key)(&h.ctx);
+        h.run_steps(3);
+        std::thread::sleep(std::time::Duration::from_millis(150)); // what it reads on a thread
+        h.run_steps(3);
+        save(&mut h, &format!("narrow-{key}"));
+    }
+    drop(h);
+    let size = egui::vec2(super::MIN_SIZE[0], 1150.0);
+    shoot_on(
+        "narrow-project",
+        size,
+        true,
+        |ctx| {
+            super::projects_page::edit(ctx, std::path::Path::new("C:/work/blog"));
+            page("projects")(ctx);
+        },
+        |app| {
+            tabs(true)(app);
+            app.settings_open = true;
+        },
+    );
+    shoot("narrow-conversation", size, true, tabs(true));
+    for (width, name) in [(1200.0, "file-head"), (640.0, "narrow-file"), (430.0, "narrowest-file")] {
+        shoot(name, egui::vec2(width, 700.0), true, |app| {
+            let folder = sample_project();
+            app.ws.tabs = vec![Tab::offline(&folder.to_string_lossy())];
+            app.files = vec![super::files_view::FilePage::open(folder.join("README.md"), folder, None)];
+            app.show_file(0);
+        });
+    }
+    shoot("narrow-review", size, false, |app| {
+        app.ws.tabs = vec![sample_tab(true)];
+        app.review = Some(app.ws.tabs[0].id);
+    });
+    shoot("narrow-new", size, true, |app| {
+        app.ws.recent.push("C:/work/a-project-with-a-rather-long-name".into());
+        app.open_new_page(None);
+    });
 }
 
 /// Three tabs, the sample one active.
@@ -350,38 +627,78 @@ fn preview() {
     shoot("conversation-done", egui::vec2(1200.0, 820.0), true, tabs(false));
     // A finished run unfolded, one command opened: its steps as they read.
     let mut steps = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(false));
-    steps.get_by_label_contains("Thought once").click();
+    steps.get_all_by_label_contains("Thought once").last().unwrap().click();
     // Until the list has settled (it sticks to the bottom as it grows), or the next click lands on another line.
     steps.run_steps(10);
-    steps.get_by_label_contains("1 sentence").click();
+    steps.get_all_by_label_contains("1 sentence").last().unwrap().click();
     steps.run_steps(3);
     save(&mut steps, "steps-open");
-    // pier-interface's captures' size, to set the two side by side.
+    steps.get_by_label("Show changes").click();
+    steps.run_steps(10);
+    save(&mut steps, "steps-changes");
     shoot("compare-conversation", egui::vec2(1456.0, 916.0), true, tabs(false));
     shoot("compare-new", egui::vec2(1456.0, 916.0), true, |app| app.ws.recent = vec!["C:/work/blog".into()]);
     shoot_on("compare-settings", egui::vec2(1456.0, 916.0), true, page("conversations"), |app| app.settings_open = true);
     shoot_on("compare-palette", egui::vec2(1456.0, 916.0), true, super::palette::open, tabs(false));
+    shoot_on("palette-projects", egui::vec2(1200.0, 820.0), true, super::palette::open, |app| {
+        app.ws.recent = vec!["C:/work/blog".into(), "C:/work/api".into()];
+        app.ws.browser.sessions = super::palette::saved_samples();
+    });
+    let mut actions = harness(egui::vec2(1456.0, 916.0), true, super::palette::open, tabs(false));
+    actions.event(egui::Event::Text("con".into()));
+    actions.run_steps(3);
+    save(&mut actions, "palette-actions");
     shoot("conversation-light", egui::vec2(1200.0, 820.0), false, tabs(true));
     // The inspector's Changes tab, beside the conversation that edited a file.
     shoot_on("inspector-changes", egui::vec2(1200.0, 820.0), true, super::info::choose_changes, tabs(true));
     // The Changes page of the conversation that edited a file.
     shoot("review-page", egui::vec2(1200.0, 820.0), true, |app| {
         tabs(true)(app);
-        let tab = app.ws.tabs.iter().find(|t| super::info::touched(t.t.entries()).iter().any(|f| !f.diffs.is_empty()));
+        let tab = app.ws.tabs.iter().find(|t| super::info::touched(&t.folder, t.t.entries()).iter().any(|f| !f.diffs.is_empty()));
         app.review = tab.map(|t| t.id);
         if let Some(i) = app.ws.tabs.iter().position(|t| Some(t.id) == app.review) {
             app.ws.active = i;
         }
     });
     shoot("conversation-narrow", egui::vec2(640.0, 820.0), true, tabs(true));
+    // Pier's own repository, for its branches: the worktree chosen, and its menu.
+    let mut tree = harness(
+        egui::vec2(1200.0, 820.0),
+        true,
+        |_| {},
+        |app| {
+            app.new_page = Some(super::new_page::NewPage {
+                folder: Some(env!("CARGO_MANIFEST_DIR").into()),
+                worktree: Some("main".into()),
+                ..Default::default()
+            });
+        },
+    );
+    // Read in the background.
+    for _ in 0..50 {
+        tree.run_steps(2);
+        if tree.query_by_label("New worktree").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    save(&mut tree, "new-worktree");
+    tree.get_by_label("New worktree").click();
+    tree.run_steps(4);
+    save(&mut tree, "new-worktree-menu");
     shoot("new-first-launch", egui::vec2(1200.0, 820.0), true, |app| app.ws.recent = vec!["C:/work/blog".into()]);
+    // The conversations open when Pier stopped, one click away.
+    shoot("new-last-time", egui::vec2(1200.0, 820.0), true, |app| {
+        app.ws.recent = vec!["C:/work/blog".into()];
+        app.ws.last_time = ["a", "b", "c"].map(|n| ("C:/work/blog".into(), n.into())).into();
+    });
     shoot("new-with-tabs", egui::vec2(1200.0, 820.0), false, |app| {
         tabs(true)(app);
         app.new_page = Some(Default::default());
     });
-    // The presets' menu under its row (as presets.json has them on this PC).
+    // The presets over the models, under the model's button (as presets.json has them on this PC); then one picked.
     let mut presets = harness(egui::vec2(1200.0, 820.0), true, |_| {}, |app| app.ws.recent = vec!["C:/work/blog".into()]);
-    presets.get_by_label("Start from a preset").click();
+    presets.get_by_label("Default model").click();
     presets.run_steps(4);
     save(&mut presets, "new-presets");
     // The model to start with: Pi's models under their providers.
@@ -402,11 +719,38 @@ fn preview() {
     model.get_by_label("Default model").click();
     model.run_steps(4);
     save(&mut model, "new-model-menu");
-    // A first message under the pointer: lit.
-    let mut idea = harness(egui::vec2(1200.0, 820.0), true, |_| {}, |app| app.ws.recent = vec!["C:/work/blog".into()]);
-    idea.get_by_label("Find a failing test and fix it").hover();
-    idea.run_steps(4);
-    save(&mut idea, "new-idea-hover");
+    // Nothing chosen: the projects to work in, with what waits in them; one chosen: what there is to do there.
+    let mut none = harness(
+        egui::vec2(1200.0, 820.0),
+        true,
+        |_| {},
+        |app| {
+            app.ws.recent = vec![env!("CARGO_MANIFEST_DIR").into(), "C:/work/blog".into(), "C:/work/api".into()];
+            app.new_page = Some(super::new_page::NewPage {
+                folder: Some(pier::recent::no_folder()),
+                preset: Some(pier::presets::Preset {
+                    name: "Read-only review".into(),
+                    cwd: None,
+                    model: None,
+                    thinking: None,
+                    tools: None,
+                    append_system_prompt: None,
+                }),
+                ..Default::default()
+            });
+        },
+    );
+    for _ in 0..30 {
+        none.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    save(&mut none, "new-no-folder");
+    none.get_by_label("Work in pier").click();
+    for _ in 0..30 {
+        none.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    save(&mut none, "new-project");
     // The projects unfolded: their conversations at the column's edge, under quiet headings.
     shoot("sidebar-open", egui::vec2(1200.0, 820.0), true, |app| {
         tabs(true)(app);
@@ -419,14 +763,21 @@ fn preview() {
     // A very wide window: the run's line, the approval and the message box stay in the reading column.
     shoot("wide-running", egui::vec2(2000.0, 900.0), true, |app| {
         tabs(true)(app);
-        app.sidebar_open = true;
+        app.sidebar_hidden = true;
     });
     // The list folded: the projects with conversations open, under the rail's buttons.
     shoot("rail-folded", egui::vec2(1000.0, 600.0), true, |app| {
         tabs(true)(app);
-        app.sidebar_open = true;
+        app.sidebar_hidden = true;
         app.ws.recent.push("C:/work/notes".into());
     });
+}
+
+/// The settings, the menus open and the hover help.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_settings() {
+    let _gpu = gpu();
     shoot("settings", egui::vec2(1200.0, 1000.0), true, |app| {
         tabs(true)(app);
         app.settings_open = true;
@@ -539,6 +890,17 @@ fn preview() {
         material.run_steps(3);
         save(&mut material, name);
     }
+    // The themes' list, each with its colours, another one tried on the window; then the backdrops'.
+    for (name, dark, value) in [("menu-theme", true, "Pier"), ("menu-theme-light", false, "Pier"), ("menu-backdrop", true, "Aurora")] {
+        let mut list = harness(egui::vec2(1200.0, 820.0), dark, page("appearance"), |app| app.settings_open = true);
+        list.get_by_role_and_label(egui::accesskit::Role::ComboBox, value).click();
+        list.run_steps(3);
+        for _ in 0..3 {
+            list.key_press(egui::Key::ArrowDown);
+            list.run_steps(2);
+        }
+        save(&mut list, name);
+    }
     let mut mode = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(true));
     mode.get_all_by_label("Supervised").last().expect("the mode picker").click();
     mode.run_steps(3);
@@ -555,16 +917,8 @@ fn preview() {
             },
         );
         // The picker under the page's title (the sidebar and the page's list have a "blog" too).
-        let at = egui::pos2(350.0, 273.0);
-        folders.hover_at(at);
-        for pressed in [true, false] {
-            folders.event(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-        }
+        let at = egui::pos2(500.0, 286.0);
+        super::behaviour::click_at(&mut folders, at);
         folders.run_steps(3);
         if !typed.is_empty() {
             folders.event(egui::Event::Text(typed.to_owned()));
@@ -573,7 +927,7 @@ fn preview() {
         save(&mut folders, name);
     }
     // Hover help: beside a rail icon with its keys, under a button with its key, at the pointer along a row.
-    for (name, at) in [("tip-rail", egui::pos2(30.0, 28.0)), ("tip-allow", egui::pos2(370.0, 610.0)), ("tip-row", egui::pos2(150.0, 66.0))]
+    for (name, at) in [("tip-rail", egui::pos2(30.0, 28.0)), ("tip-allow", egui::pos2(766.0, 676.0)), ("tip-row", egui::pos2(150.0, 66.0))]
     {
         let mut hovered = harness(egui::vec2(1200.0, 820.0), true, |_| {}, tabs(true));
         hovered.hover_at(at);
@@ -641,7 +995,7 @@ fn preview() {
     fork.get_all_by_label_contains("Keep them short.").last().expect("the message").hover();
     fork.run_steps(3);
     save(&mut fork, "fork-under-message");
-    for name in ["conversations", "notifications", "models", "approvals", "restore", "advanced"] {
+    for name in ["conversations", "models", "approvals", "skills", "advanced"] {
         shoot_on(&format!("settings-{name}"), egui::vec2(1200.0, 700.0), true, page(name), |app| app.settings_open = true);
     }
 }
@@ -712,7 +1066,91 @@ fn preview_roles() {
         std::env::set_var("PI_CODING_AGENT_DIR", &dir);
         std::env::set_var("PIER_ROLES", dir.join("roles.json"));
     }
-    shoot_on("settings-models-roles", egui::vec2(1200.0, 1500.0), true, page("models"), |app| app.settings_open = true);
+    shoot_on("settings-models-roles", egui::vec2(1200.0, 1000.0), true, page("models"), |app| app.settings_open = true);
+    shoot_on("settings-models-roles-narrow", egui::vec2(640.0, 1000.0), true, page("models"), |app| app.settings_open = true);
+    // An account's menu, the providers to add, then one chosen: its key to paste.
+    let mut models = harness(egui::vec2(1200.0, 1000.0), true, page("models"), |app| app.settings_open = true);
+    models.get_by_label("Change Anthropic (work)").click();
+    models.run_steps(3);
+    save(&mut models, "models-account-menu");
+    models.get_by_label("Rename…").click();
+    models.run_steps(3);
+    models.event(egui::Event::Text(" 2".into()));
+    models.run_steps(2);
+    save(&mut models, "models-rename");
+    models.key_press(egui::Key::Enter);
+    models.run_steps(4);
+    let _renamed = models.get_by_label("Anthropic (work 2)");
+    models.get_by_label("Add a provider").click();
+    models.run_steps(3);
+    save(&mut models, "models-add-menu");
+    models.event(egui::Event::Text("mistral".into()));
+    models.run_steps(2);
+    models.key_press(egui::Key::Enter);
+    models.run_steps(3);
+    save(&mut models, "models-add-key");
+    // Named and its key pasted, in this preview's own folder.
+    let name = models.get_all_by_role(egui::accesskit::Role::TextInput).last().expect("the name's field").rect();
+    models.hover_at(name.center());
+    models.drag_at(name.center());
+    models.drop_at(name.center());
+    models.run_steps(2);
+    models.event(egui::Event::Text("perso".into()));
+    models.run_steps(2);
+    let key = models.get_all_by_role(egui::accesskit::Role::PasswordInput).next().expect("the key's field").rect();
+    models.drag_at(key.center());
+    models.drop_at(key.center());
+    models.run_steps(2);
+    models.event(egui::Event::Text("x".into()));
+    models.run_steps(2);
+    models.key_press(egui::Key::Enter);
+    models.run_steps(4);
+    let _named = models.get_by_label("Mistral (perso)");
+    save(&mut models, "models-named");
+}
+
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_trust() {
+    let _gpu = gpu();
+    // Pi's folder and a project of their own: the user's real files are not read or changed.
+    let dir = std::env::temp_dir().join("pier-preview-trust");
+    let (agent, project) = (dir.join("agent"), dir.join("blog"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir_all(project.join(".pi")).unwrap();
+    std::fs::write(project.join(".pi/mcp.json"), r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","docs-mcp"]}}}"#).unwrap();
+    // SAFETY: an ignored test run alone; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("PI_CODING_AGENT_DIR", &agent) };
+    // What Pi skips is looked at on a thread.
+    let looked = |h: &mut egui_kittest::Harness| {
+        h.run_steps(3);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        h.run_steps(3);
+    };
+    let setup = |app: &mut super::PierApp| {
+        app.settings_open = true;
+        app.ws.recent = vec![project.clone()];
+    };
+    let mut servers = harness(egui::vec2(1200.0, 700.0), true, page("mcp"), setup);
+    servers.get_by_label("Everywhere").click();
+    servers.run_steps(3);
+    servers.get_by_label("blog").click();
+    looked(&mut servers);
+    save(&mut servers, "addons-trust");
+    let known = project.clone();
+    let on_project = move |ctx: &egui::Context| {
+        super::projects_page::edit(ctx, &known);
+        page("projects")(ctx);
+    };
+    let mut its_page = harness(egui::vec2(820.0, 1150.0), true, on_project, setup);
+    looked(&mut its_page);
+    save(&mut its_page, "project-trust");
+    assert!(!agent.join("trust.json").exists(), "nothing is trusted by itself");
+    servers.get_by_label("Trust").click();
+    looked(&mut servers);
+    assert!(servers.query_by_label("Trust").is_none());
+    assert!(std::fs::read_to_string(agent.join("trust.json")).unwrap().contains("blog"));
 }
 
 /// The tab the search preview looks in.
@@ -739,6 +1177,108 @@ fn sample_project() -> std::path::PathBuf {
     let _ = std::fs::write(dir.join("docs/empty.txt"), "");
     let _ = std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"blog\"\nversion = \"0.1.0\"\n");
     dir
+}
+
+/// The Git view of the project at `folder`, read.
+fn git_view_of(folder: &std::path::Path) -> Harness<'static> {
+    let folder = folder.to_string_lossy().into_owned();
+    let mut h = harness(egui::vec2(1300.0, 620.0), true, |_| {}, move |app| app.ws.tabs = vec![Tab::offline(&folder)]);
+    h.get_by_label("Git").click();
+    wait_for(&mut h, "Not committed");
+    h
+}
+
+/// Leaves git the time to answer: until `label` shows.
+fn wait_for(h: &mut Harness<'_>, label: &str) {
+    wait_until(h, label, |h| h.query_by_label(label).is_some());
+}
+
+fn wait_until(h: &mut Harness<'_>, what: &str, done: impl Fn(&Harness<'_>) -> bool) {
+    for _ in 0..200 {
+        h.run_steps(2);
+        if done(h) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("no {what}");
+}
+
+/// A conversation's own copy of a project: merge it, or discard it once told what is lost.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_git_copy() {
+    let _gpu = gpu();
+    let root = std::env::temp_dir().join(format!("pier-preview-copy-{}", std::process::id()));
+    let project = agents_worktree_tab(&root).folder.clone();
+    let at = pier::git::new_worktree(&root.join("pier/worktrees"), &project, "Fix the login page", "main").unwrap();
+    std::fs::write(at.join("src/login.rs"), "pub fn login() {}\n").unwrap();
+    pier::git::commit_all(&at, "Login: ask again after a wrong password").unwrap();
+    std::fs::write(at.join("src/config.rs"), "pub fn read() {}\n").unwrap();
+    std::fs::write(at.join("notes.md"), "notes\n").unwrap();
+    let folder = at.to_string_lossy().into_owned();
+    let (mut h, app) = harness_app(
+        Harness::builder(),
+        1.0,
+        egui::vec2(1300.0, 620.0),
+        true,
+        |_| {},
+        |app| {
+            app.ws.tabs = vec![Tab::offline(&folder)];
+            app.ws.recent = vec![at.clone(), project.clone()];
+        },
+    );
+    h.get_by_label("Git").click();
+    wait_for(&mut h, "Discard copy…");
+    save(&mut h, "git-copy");
+    h.get_by_label("Discard copy…").click();
+    h.run_steps(8);
+    save(&mut h, "git-copy-discard");
+    // A program has a file of it open: nothing is deleted, and the sidebar says why.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(at.join("notes.md")).unwrap();
+        h.get_by_label("Discard").click();
+        wait_until(&mut h, "Not discarded", |h| h.query_by_label_contains("Not discarded").is_some());
+        save(&mut h, "git-copy-kept");
+        assert!(app.borrow().ws.tabs.is_empty() && at.join("src/config.rs").exists());
+        drop(held);
+        app.borrow_mut().ws.tabs = vec![Tab::offline(&folder)];
+        app.borrow_mut().new_page = None;
+        wait_for(&mut h, "Discard copy…");
+        h.get_by_label("Discard copy…").click();
+        h.run_steps(8);
+    }
+    h.get_by_label("Discard").click();
+    wait_until(&mut h, "end of the discard", |_| !app.borrow().ws.recent.contains(&at));
+    assert!(app.borrow().ws.tabs.is_empty() && !at.exists() && project.join("src/config.rs").exists());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Files to commit: the line under them, then with its message.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_git_commit() {
+    let _gpu = gpu();
+    let root = std::env::temp_dir().join(format!("pier-preview-commit-{}", std::process::id()));
+    let tab = agents_worktree_tab(&root);
+    std::fs::write(tab.folder.join("src/config.rs"), "pub fn read() {}\n").unwrap();
+    std::fs::write(tab.folder.join("notes.md"), "notes\n").unwrap();
+    let mut h = git_view_of(&tab.folder);
+    save(&mut h, "git-commit-empty");
+    h.get_by_role(egui::Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(egui::Role::TextInput).type_text("Read the config in one place");
+    h.run_steps(4);
+    save(&mut h, "git-commit");
+    h.key_press(egui::Key::Enter);
+    wait_for(&mut h, "nothing");
+    save(&mut h, "git-commit-done");
+    assert_eq!(pier::git::read(&tab.folder).unwrap().unwrap().commits[0].subject, "Read the config in one place");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -794,7 +1334,7 @@ fn preview_features() {
         "search",
         egui::vec2(1200.0, 820.0),
         true,
-        |ctx| super::search::open_with(ctx, SEARCHED.load(std::sync::atomic::Ordering::Relaxed), "release"),
+        |ctx| super::search::open_with(ctx, SEARCHED.load(std::sync::atomic::Ordering::Relaxed), "release", usize::MAX),
         |app| {
             tabs(false)(app);
             app.ws.active = 0;
@@ -816,6 +1356,13 @@ fn preview_features() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     save(&mut git, "git-view");
+    // The branches under their short button: the field to start one is not cut.
+    let branch = pier::git::git(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), &["branch", "--show-current"]).expect("a branch");
+    git.get_all_by_label(branch.trim()).next().expect("the branch").click();
+    git.run_steps(6);
+    save(&mut git, "git-branches");
+    git.key_press(egui::Key::Escape);
+    git.run_steps(4);
     // The same, while Pi waits on a GitHub sign-in: the code to enter, on top.
     pier::forge::show_for_preview(Some(pier::forge::SignIn {
         forge: pier::forge::Forge::GitHub,
@@ -874,7 +1421,7 @@ fn preview_features() {
     // A browser beside the conversation (its page is a window of its own: only the bar shows here).
     shoot("browser-beside", egui::vec2(1400.0, 820.0), true, |app| {
         in_project(app);
-        let id = app.browsers.open(&egui::Context::default(), "localhost:5173");
+        let id = app.browsers.open("localhost:5173");
         app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
     });
     // The help of a pane's head, under its title.
@@ -884,7 +1431,7 @@ fn preview_features() {
         |_| {},
         |app| {
             in_project(app);
-            let id = app.browsers.open(&egui::Context::default(), "localhost:5173");
+            let id = app.browsers.open("localhost:5173");
             app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
         },
     );
@@ -894,10 +1441,21 @@ fn preview_features() {
     // The same, narrow: the bar keeps the address, the page stays in its pane.
     shoot("browser-narrow", egui::vec2(900.0, 700.0), true, |app| {
         in_project(app);
-        let id = app.browsers.open(&egui::Context::default(), "localhost:5173");
+        let id = app.browsers.open("localhost:5173");
         app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
     });
     let empty = project.join("docs").join("empty.txt");
+    // Opened at a line Pi named, then Ctrl+F in it.
+    let main = project.join("src/main.rs");
+    let mut line = harness(egui::vec2(1300.0, 820.0), true, |_| {}, in_project);
+    super::files_view::request_line(&line.ctx, main, Some(6));
+    line.run_steps(4);
+    save(&mut line, "file-line");
+    line.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    line.run_steps(2);
+    line.event(egui::Event::Text("post".into()));
+    line.run_steps(4);
+    save(&mut line, "file-search");
     shoot_on("file-empty", egui::vec2(1300.0, 820.0), true, move |ctx| super::files_view::request(ctx, empty.clone(), None), in_project);
     let readme = project.join("README.md");
     shoot_on(
@@ -907,7 +1465,20 @@ fn preview_features() {
         move |ctx| super::files_view::request(ctx, readme.clone(), Some(super::files_view::Mode::Source)),
         in_project,
     );
-    // Settings › MCP servers: the registry's servers as cards, then one's sheet before it is installed.
+    // A selection through a table, and its Copy under the pointer.
+    let readme = project.join("README.md");
+    let open = move |ctx: &egui::Context| super::files_view::request(ctx, readme.clone(), None);
+    let mut table = harness(egui::vec2(1300.0, 820.0), true, open, in_project);
+    table.run_steps(10);
+    let (from, to) = (table.get_by_label_contains("The worker wrote").rect(), table.get_by_label("pier/worker-mxnw02qn1").rect());
+    table.drag_at(from.left_top() + egui::vec2(60.0, 8.0));
+    table.run_steps(2);
+    for y in [0.3, 0.6, 1.0] {
+        table.hover_at(from.left_top().lerp(to.center(), y));
+        table.run_steps(2);
+    }
+    save(&mut table, "table-selected");
+    // Settings › MCP servers: the registry's servers in a list, then one's sheet before it is installed.
     let servers = || {
         let entry = |id: &str, title: &str, description: &str, package: bool| pier::addons::McpEntry {
             id: id.into(),
@@ -954,7 +1525,6 @@ fn preview_features() {
         true,
         |ctx| {
             use pier::diag::{self, Source};
-            diag::memory_only();
             diag::info(Source::Browser, "mcp__pier_browser__browser_navigate ok · 812 ms");
             diag::error(Source::Mcp, "mcp__context7__resolve-library-id failed · 30012 ms: connection refused");
             diag::info(Source::Pi, "answer from claude-haiku-4-5 · 18402 tokens");
@@ -972,7 +1542,6 @@ fn preview_features() {
         true,
         |ctx| {
             use pier::diag::{self, Source};
-            diag::memory_only();
             diag::info(Source::Pier, "Pier 0.1.0 started");
             diag::info(Source::Pi, r"Pi started (process 18412) in C:\Users\leo\cafe");
             diag::info(Source::Pi, "run started");
@@ -1010,6 +1579,17 @@ fn preview_features() {
         },
         |_| {},
     );
+    shoot_on(
+        "addons-unread",
+        egui::vec2(1300.0, 860.0),
+        true,
+        |ctx| {
+            super::settings_page::open_at(ctx, "skills");
+            super::addons_page::preset(ctx, super::addons_page::Kind::Skills, servers(), false);
+            super::addons_page::preset_unread(super::addons_page::Kind::Skills, "GitHub: too many questions, try later");
+        },
+        |_| {},
+    );
     // A picture opened over the window.
     let picture = sunset();
     let (w, h) = picture.dimensions();
@@ -1040,22 +1620,18 @@ fn preview_features() {
             },
         );
         let at = egui::pos2(1010.0, 170.0);
-        clicked.hover_at(at);
-        clicked.run_steps(2);
-        for pressed in [true, false] {
-            clicked.event(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-            clicked.run_steps(1);
-        }
+        super::behaviour::click_at(&mut clicked, at);
         clicked.run_steps(4);
         save(&mut clicked, "image-viewer-clicked");
     }
-    // The New conversation page with a picture and a file for its first message.
+    // The New conversation page with a picture and a file for its first message, another picture on its way.
     shoot("new-attached", egui::vec2(1100.0, 700.0), true, |app| {
+        let mut preparing = pier::attach::Preparing::default();
+        preparing.add(|| {
+            loop {
+                std::thread::park();
+            }
+        });
         let picture = sunset();
         let (w, h) = picture.dimensions();
         let image = pier::attach::Image::from_rgba(w, h, picture.as_raw()).unwrap();
@@ -1064,6 +1640,7 @@ fn preview_features() {
         app.new_page = Some(super::new_page::NewPage {
             folder: Some("C:/work/blog".into()),
             images: vec![image],
+            preparing,
             attached: vec![file],
             ..Default::default()
         });
@@ -1117,7 +1694,7 @@ fn own_wallpaper() {
 
 /// A long conversation: `turns` questions, each answered with a read, a command and a Markdown answer (a list, a table,
 /// code), so twice as many messages.
-fn long_tab(turns: usize) -> Tab {
+pub(super) fn long_tab(turns: usize) -> Tab {
     let mut tab = Tab::offline("C:/work/blog");
     let feed = |tab: &mut Tab, line: &str| {
         let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
@@ -1166,7 +1743,88 @@ fn long_tab(turns: usize) -> Tab {
     tab
 }
 
-/// What building a frame costs Pier (layout and shapes, no GPU) in the big cases, the wheel turning all along:
+/// Pi edits `path` with `patch` (hunks only), as call number `n`.
+pub(super) fn edited(tab: &mut Tab, n: usize, path: &str, patch: &str) {
+    let id = format!("c{n}");
+    for line in [
+        serde_json::json!({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start", "contentIndex": 0,
+            "id": id, "toolName": "edit"}}),
+        serde_json::json!({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_end", "contentIndex": 0,
+            "toolCall": {"id": id, "name": "edit", "arguments": {"path": path}}}}),
+        serde_json::json!({"type": "tool_execution_end", "toolCallId": id, "toolName": "edit", "isError": false,
+            "result": {"content": [{"type": "text", "text": "done"}],
+                "details": {"patch": format!("--- a/{path}\n+++ b/{path}\n{patch}")}}}),
+    ] {
+        tab.t.apply_event(&parse_line(line.to_string().as_bytes()).unwrap().unwrap());
+    }
+}
+
+/// A patch where `n` lines in a row each change two words.
+fn replaced_lines(n: usize) -> String {
+    let lines = |sign: char, of: &str, by: usize| -> String {
+        (0..n).map(|i| format!("{sign}    let value_{i} = {of}(\"text {i}\", {}); // why it is so\n", i * by)).collect()
+    };
+    format!("@@ -1,{n} +1,{n} @@\n{}{}", lines('-', "compute", 1), lines('+', "measure", 7))
+}
+
+/// A conversation in which Pi wrote `files` files of `lines` lines, each `width` letters wide.
+fn changes_tab(files: usize, lines: usize, width: usize) -> Tab {
+    let mut tab = Tab::offline("C:/work/blog");
+    for f in 0..files {
+        let body: String = (0..lines).map(|i| format!("+{}\n", format!("line {i} ").repeat(width / 7 + 1).get(..width).unwrap())).collect();
+        edited(&mut tab, f, &format!("src/f{f}.rs"), &format!("@@ -1,0 +1,{lines} @@\n{body}"));
+    }
+    tab
+}
+
+fn review_of(app: &mut PierApp, tab: Tab) {
+    assert!(super::info::touched(&tab.folder, tab.t.entries()).iter().all(|f| f.added > 0), "the diffs are there");
+    app.review = Some(tab.id);
+    app.ws.tabs = vec![tab];
+}
+
+/// The changed words of a line, in both themes: the Changes page and the conversation.
+#[test]
+#[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
+fn preview_changed_words() {
+    let _gpu = gpu();
+    let patch = [
+        "@@ -1,12 +1,13 @@",
+        " fn timeout() -> Duration {",
+        "-    Duration::from_secs(60) // how long a request waits for you",
+        "+    Duration::from_secs(300) // how long a request waits for you",
+        " }",
+        " ",
+        "-let old = read(path)?;",
+        "-let name = old.title.unwrap_or_default();",
+        "+let page = read(path)?;",
+        "+let name = page.title.unwrap_or(\"Été à Paris\").to_owned();",
+        " ",
+        "-    return None;",
+        "+    log::warn!(\"{path}: {e}\");",
+        " ",
+        "-    a();",
+        "+    a();   ",
+        "+    b();",
+        " // end",
+    ];
+    for dark in [true, false] {
+        let name = |what: &str| format!("words-{what}-{}", if dark { "dark" } else { "light" });
+        let tab = || {
+            let mut tab = Tab::offline("C:/work/blog");
+            edited(&mut tab, 0, "src/wait.rs", &patch.join("\n"));
+            tab
+        };
+        let mut page = harness(egui::vec2(1000.0, 520.0), dark, |_| {}, |app| review_of(app, tab()));
+        save(&mut page, &name("page"));
+        let mut talk = harness(egui::vec2(1000.0, 520.0), dark, |_| {}, |app| app.ws.tabs = vec![tab()]);
+        talk.query_all_by_label_contains("Edited").last().unwrap().click();
+        talk.run_steps(60);
+        save(&mut talk, &name("talk"));
+    }
+}
+
+/// What building a frame costs Pier (layout, shapes and triangles, no GPU) in the big cases, the wheel turning all along:
 /// `cargo test --release --bin pier frame_cost -- --ignored --nocapture`.
 #[test]
 #[ignore = "measures frames: cargo test --release --bin pier frame_cost -- --ignored --nocapture"]
@@ -1185,22 +1843,111 @@ fn frame_cost() {
             }),
         ),
     ];
+    let folder = std::env::temp_dir().join(format!("pier-frame-cost-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |name: &str, text: String| {
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let page = |path: std::path::PathBuf| -> Setup {
+        let folder = folder.clone();
+        Box::new(move |app: &mut PierApp| {
+            app.ws.tabs = vec![long_tab(10)];
+            app.files = vec![super::files_view::FilePage::open(path, folder, Some(super::files_view::Mode::Source))];
+            app.show_file(0);
+        })
+    };
+    let words = "Some words of a long document, with `code`, **bold** and [a link](https://example.com).";
+    let doc: String = (0..5_000).map(|i| if i % 20 == 0 { format!("## Part {i}\n") } else { format!("{words}\n") }).collect();
+    let code: String = (0..5_000).map(|i| format!("    let value_{i} = compute(\"text {i}\", {i}); // why\n")).collect();
+    let cases = cases.into_iter().chain([
+        ("10,000-line diff", Box::new(|app: &mut PierApp| review_of(app, changes_tab(100, 100, 60))) as Setup),
+        (
+            "same, words changed",
+            Box::new(|app: &mut PierApp| {
+                let mut tab = Tab::offline("C:/work/blog");
+                (0..100).for_each(|f| edited(&mut tab, f, &format!("src/f{f}.rs"), &replaced_lines(50)));
+                review_of(app, tab)
+            }),
+        ),
+        (
+            "same, rows of numbers",
+            Box::new(|app: &mut PierApp| {
+                let row = |sign: char, by: usize| -> String {
+                    (0..50)
+                        .map(|l| format!("{sign}{}\n", (0..380).map(|i| (1000 + (i + l) * by).to_string()).collect::<Vec<_>>().join(",")))
+                        .collect()
+                };
+                let mut tab = Tab::offline("C:/work/blog");
+                (0..20).for_each(|f| {
+                    edited(&mut tab, f, &format!("src/f{f}.rs"), &format!("@@ -1,50 +1,50 @@\n{}{}", row('-', 1), row('+', 3)))
+                });
+                review_of(app, tab)
+            }),
+        ),
+        ("one 1 MB line", Box::new(|app: &mut PierApp| review_of(app, changes_tab(1, 1, 1_000_000))) as Setup),
+        ("Markdown, 5,000 lines", page(file("doc.md", doc))),
+        ("Rust, 5,000 lines", page(file("code.rs", code.clone()))),
+        ("typing in that file", page(file("typed.rs", code))),
+    ]);
     let resizing: Setup = Box::new(|app: &mut PierApp| app.ws.tabs = vec![long_tab(1000)]);
-    for (name, setup) in cases.into_iter().chain([("resizing, 2,000", resizing)]) {
+    // An answer of 300 lines, 40 letters more every other frame: as it was sent, then flowing in, then one block of code.
+    let line = "- a line with `code`, **bold** and [a link](https://example.com)\\n";
+    let code = "    let value = compute(1, 2); // why\\n";
+    let arriving = |name, start: &'static str, line: &'static str| -> (&'static str, Setup) {
+        let setup = move |app: &mut PierApp| {
+            let mut tab = working_tab(false);
+            let text = start.to_owned() + &line.repeat(300);
+            for e in [r#"{"type":"text_start","contentIndex":0}"#, &format!(r#"{{"type":"text_delta","contentIndex":0,"delta":"{text}"}}"#)]
+            {
+                let line = format!(r#"{{"type":"message_update","assistantMessageEvent":{e}}}"#);
+                tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+            }
+            app.ws.tabs = vec![tab];
+        };
+        (name, Box::new(setup))
+    };
+    let arriving = [
+        arriving("arriving at once", "", line),
+        arriving("arriving, flowing", "", line),
+        arriving("arriving, all code", "```rust\\n", code),
+        // There, and the wheel turned over it.
+        arriving("300 lines, there", "", line),
+    ];
+    for (name, setup) in cases.into_iter().chain(arriving).chain([("resizing, 2,000", resizing)]) {
         let resize = name.starts_with("resizing");
-        let mut h = harness(egui::vec2(1600.0, 1000.0), true, |_| {}, setup);
+        let (h, app) = harness_app(Harness::builder(), 1.0, egui::vec2(1600.0, 1000.0), true, |_| {}, setup);
+        // Drawn as the window does, one frame at a time: the harness keeps an accessibility tree of every line, which
+        // the real window makes only for a screen reader.
+        let ctx = h.ctx.clone();
+        ctx.disable_accesskit();
+        let mut size = egui::vec2(1600.0, 1000.0);
         let over = egui::pos2(800.0, 500.0);
         let mut times = Vec::new();
         for frame in 0..400 {
-            if resize {
+            let mut events = Vec::new();
+            super::motion::still(!name.starts_with("arriving, "));
+            if name.starts_with("arriving") {
+                if frame % 2 == 0 {
+                    let line = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"some more words of it, as they are sent, "}}"#;
+                    app.borrow_mut().ws.tabs[0].t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+                }
+            } else if name.starts_with("typing") {
+                let path = app.borrow().files[0].path.clone();
+                ctx.memory_mut(|m| m.request_focus(egui::Id::NULL.with(("file_editor", &path))));
+                if frame % 10 == 5 {
+                    events.push(egui::Event::Text("x".into()));
+                }
+            } else if resize {
                 // A window edge dragged back and forth, 4 points a frame.
                 let w = 1200.0 + 4.0 * (frame % 100) as f32 * if (frame / 100) % 2 == 0 { 1.0 } else { -1.0 };
-                h.set_size(egui::vec2(w.max(900.0), 1000.0));
+                size.x = w.max(900.0);
             } else {
-                h.event(egui::Event::PointerMoved(over));
+                events.push(egui::Event::PointerMoved(over));
                 // Up and down in bursts, as a fast wheel does.
                 let down = (frame / 50) % 2 == 0;
-                h.event(egui::Event::MouseWheel {
+                events.push(egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, if down { -120.0 } else { 120.0 }),
                     phase: egui::TouchPhase::Move,
@@ -1208,13 +1955,24 @@ fn frame_cost() {
                     modifiers: Default::default(),
                 });
             }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(100.0 + frame as f64 / 60.0),
+                events,
+                ..Default::default()
+            };
             let start = std::time::Instant::now();
-            h.step();
+            let mut out = ctx.run_ui(input, |ui| app.borrow_mut().draw(ui));
+            out.textures_delta.clear(); // no GPU here
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
             times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(f64::total_cmp);
+        if name.starts_with("typing") {
+            times.drain(..times.len() - 40); // the letters' own frames
+        }
         let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
-        println!("{name:>20}: median {:.2} ms, p95 {:.2} ms, max {:.2} ms", at(0.5), at(0.95), at(1.0));
+        println!("{name:>22}: median {:.2} ms, p95 {:.2} ms, max {:.2} ms", at(0.5), at(0.95), at(1.0));
     }
 }
 
@@ -1242,6 +2000,13 @@ fn preview_icons_beside_text() {
     save(&mut agents, "icons150-agents");
     let mut changes = harness_at(1.5, size, true, super::info::choose_changes, |app| app.ws.tabs = vec![agents_tab()]);
     save(&mut changes, "icons150-changes");
+    // The other text sizes of the settings on that screen: 90, 110 and 125 %.
+    for (name, ppp) in [("90", 1.35), ("110", 1.65), ("125", 1.875)] {
+        let mut talk = harness_at(ppp, size, true, |_| {}, tabs(true));
+        save(&mut talk, &format!("icons150-text{name}-conversation"));
+        let mut changes = harness_at(ppp, size, true, super::info::choose_changes, |app| app.ws.tabs = vec![agents_tab()]);
+        save(&mut changes, &format!("icons150-text{name}-changes"));
+    }
     // The Changes page: a file an agent wrote, shown as it is on disk, and Pi's own edit.
     let folder = std::env::temp_dir().join(format!("pier-preview-changes-{}", std::process::id()));
     std::fs::create_dir_all(folder.join("src")).unwrap();
@@ -1273,7 +2038,7 @@ fn preview_icons_beside_text() {
             |_| {},
             |app| {
                 tabs(true)(app);
-                app.sidebar_open = true;
+                app.sidebar_hidden = true;
                 app.settings.look = pier::settings::Look::Flexoki;
                 app.settings.peek_column = column;
             },
@@ -1316,7 +2081,7 @@ fn a_folded_projects_conversations_are_a_hover_away() {
             |_| {},
             move |app| {
                 tabs(false)(app);
-                app.sidebar_open = true;
+                app.sidebar_hidden = true;
                 app.settings.peek_column = column;
             },
         )
@@ -1333,7 +2098,7 @@ fn a_folded_projects_conversations_are_a_hover_away() {
     window.hover_at(mark + egui::vec2(120.0, 40.0));
     window.run_steps(40);
     assert!(shown(&window));
-    let row = window.get_all_by_role_and_label(egui::accesskit::Role::ListItem, "New session").next().expect("its conversation");
+    let row = window.get_all_by_role_and_label(egui::accesskit::Role::ListItem, "New conversation").next().expect("its conversation");
     row.click();
     window.run_steps(3);
     assert!(!shown(&window), "a conversation chosen: the list goes");
@@ -1350,7 +2115,7 @@ fn a_folded_projects_conversations_are_a_hover_away() {
     whole.hover_at(mark);
     whole.run_steps(40);
     assert!(whole.query_by_label("Keep the conversations open").is_some(), "the whole column");
-    let rows = |window: &Harness<'_>| window.query_all_by_role_and_label(egui::accesskit::Role::ListItem, "New session").count();
+    let rows = |window: &Harness<'_>| window.query_all_by_role_and_label(egui::accesskit::Role::ListItem, "New conversation").count();
     assert_eq!(rows(&whole), 1, "the project under the pointer is unfolded");
 }
 
@@ -1359,15 +2124,23 @@ fn a_folded_projects_conversations_are_a_hover_away() {
 #[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
 fn preview_error_card() {
     let _gpu = gpu();
+    // An edit waiting for an answer: every line of its diff, in the code's colours.
+    shoot("approval-edit", egui::vec2(1200.0, 820.0), true, |app| {
+        let diff = "--- q.sql\n+++ q.sql\n@@ -1,4 +1,4 @@\n select id, title from posts\n--- only those shown\n-where hidden = 0\n+-- the last ten\n+order by day desc limit 10\n ;\n";
+        let message = serde_json::json!({ "pier": 1, "tool": "edit", "detail": "q.sql", "outside": [], "diff": diff, "risks": [] });
+        let ask = serde_json::json!({ "type": "extension_ui_request", "id": "a", "method": "confirm", "title": "Allow edit?", "message": message.to_string(), "timeout": 60000 });
+        let mut tab = Tab::offline("C:/work/blog");
+        tab.t.apply_event(&parse_line(ask.to_string().as_bytes()).unwrap().unwrap());
+        app.ws.tabs = vec![tab];
+    });
     let error_tab = || {
         let mut tab = Tab::offline("C:/work/blog");
-        let event = parse_line(br#"{"type":"message_start","message":{"role":"user","content":"Write the release notes."}}"#)
-            .expect("a line")
-            .expect("an event");
-        tab.t.apply_event(&event);
-        tab.t.error(
-            r#"429 {"error":{"message":"You have sent too many requests in the last minute for this model on your plan; wait a little and send your message again, or pick another model in the menu below."}}"#,
-        );
+        for line in [
+            r#"{"type":"message_start","message":{"role":"user","content":"Write the release notes."}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"429 {\"error\":{\"message\":\"You have sent too many requests in the last minute for this model on your plan; wait a little and send your message again, or pick another model in the menu below.\"}}"}}"#,
+        ] {
+            tab.t.apply_event(&parse_line(line.as_bytes()).expect("a line").expect("an event"));
+        }
         tab
     };
     for (name, width, size) in [("error-card", 1100.0, 90), ("error-card-narrow-150", 640.0, 150)] {
@@ -1377,6 +2150,61 @@ fn preview_error_card() {
             app.ws.active = 0;
         });
     }
+}
+
+/// What a conversation says besides its messages, in one run left open.
+#[test]
+#[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
+fn preview_talk() {
+    let _gpu = gpu();
+    let log: String = (1..=40).map(|n| format!("test parser::case_{n} ... ok\\n")).collect();
+    let mut tab = Tab::offline("C:/work/blog");
+    for line in [
+        r#"{"type":"message_start","message":{"role":"user","content":"Run the tests."}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"bash"}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"id":"c1","name":"bash","arguments":{"command":"cargo test"}}}}"#,
+        &format!(
+            r#"{{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","isError":true,"result":{{"content":[{{"type":"text","text":"{log}test parser::quotes ... FAILED"}}]}}}}"#
+        ),
+    ] {
+        tab.t.apply_event(&parse_line(line.as_bytes()).expect("a line").expect("an event"));
+    }
+    let mut h = harness(egui::vec2(1100.0, 900.0), true, |_| {}, |app| app.ws.tabs = vec![tab]);
+    h.get_all_by_label_contains("1 failed").last().unwrap().click();
+    h.run_steps(10);
+    save(&mut h, "talk");
+    let mut quit = failed_tab();
+    quit.t.apply(pier::pi::process::Incoming::Exited);
+    shoot("talk-key", egui::vec2(640.0, 700.0), true, |app| {
+        app.settings.text_size = 150;
+        app.ws.tabs = vec![failed_tab()];
+    });
+    shoot("talk-quit", egui::vec2(1100.0, 700.0), true, |app| app.ws.tabs = vec![quit]);
+}
+
+/// The questions over the window: `target/ui-preview/ask-*.png`.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_ask() {
+    let _gpu = gpu();
+    let written = || {
+        let mut tab = failed_tab();
+        tab.input = "not sent".into();
+        tab
+    };
+    let size = egui::vec2(900.0, 500.0);
+    shoot("ask-delete", size, true, |app| {
+        app.ws.tabs = vec![written()];
+        app.history.deleting = Some(("C:/not/there.jsonl".into(), "Rename the button".into()));
+    });
+    shoot("ask-quit", size, false, |app| {
+        app.ws.tabs = vec![written(), written()];
+        app.quit_ask = true;
+    });
+    let mut close = harness(size, true, |_| {}, |app| app.ws.tabs = vec![written()]);
+    close.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
+    close.run_steps(3);
+    save(&mut close, "ask-close");
 }
 
 /// Escape over "Stop …?" keeps the conversation: it must not stop Pi, as it does with nothing in the way.
@@ -1436,10 +2264,56 @@ fn an_approvals_key_is_for_the_active_conversation() {
     );
     std::thread::sleep(pier::session::transcript::ARM_DELAY); // the keys wait for the card to have been seen
     window.run_steps(2);
-    let cards = |window: &Harness<'_>| window.query_all_by_label_contains("Always allow").map(|n| n.rect().left()).collect::<Vec<_>>();
+    let cards = |window: &Harness<'_>| window.query_all_by_label_contains("Always").map(|n| n.rect().left()).collect::<Vec<_>>();
     let both = cards(&window);
     assert_eq!(both.len(), 2);
     window.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Y);
     window.run_steps(3);
     assert_eq!(cards(&window), [both[0].min(both[1])], "the left one still waits");
+}
+
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn links_in_an_answer() {
+    let _gpu = gpu();
+    let said = "The server runs: [open the app](http://localhost:5173/) or http://localhost:5173/admin.\n\nHow it works: [the guide](https://vite.dev/guide/).";
+    let mut h = harness(egui::vec2(1000.0, 700.0), true, |_| {}, |app| app.ws.tabs = vec![super::behaviour::answered(said)]);
+    let line = |h: &Harness<'_>, start: &str| h.get_by_label_contains(start).rect().left_center();
+    let local = line(&h, "The server runs") + egui::vec2(140.0, 0.0);
+    h.hover_at(local);
+    h.run_steps(40);
+    save(&mut h, "link-local");
+    let web = line(&h, "How it works") + egui::vec2(110.0, 0.0);
+    h.hover_at(web);
+    h.run_steps(40);
+    save(&mut h, "link-web");
+    super::behaviour::click_with(&mut h, web, egui::PointerButton::Secondary);
+    h.run_steps(20);
+    save(&mut h, "link-menu");
+}
+
+/// The browser's bar beside a conversation, at two widths, and its tips.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn browser_bar() {
+    let _gpu = gpu();
+    for (width, name) in [(1000.0, "browser-bar-narrow"), (1500.0, "browser-bar")] {
+        let mut h = harness(
+            egui::vec2(width, 500.0),
+            true,
+            |_| {},
+            |app| {
+                app.ws.tabs = vec![super::behaviour::answered("The server runs.")];
+                app.sidebar_hidden = true;
+                let page = app.browsers.open("localhost:5173");
+                app.show_browser(page);
+            },
+        );
+        h.get_by_label("Open in your browser").hover();
+        h.run_steps(40);
+        save(&mut h, name);
+        h.get_by_label("Add this page to the message").click();
+        h.run_steps(10);
+        save(&mut h, &format!("{name}-added"));
+    }
 }

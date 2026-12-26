@@ -8,53 +8,72 @@ Written in Rust with egui, Pier stays light: about 215 MB of RAM at idle with it
 (measured with `tools/measure-ram.ps1`).
 
 Renderers: wgpu on DirectX 12 first. If it cannot start, on old graphics, Pier falls back to
-egui's own OpenGL renderer (OpenGL 2.0 and up). That one uses about 90 MB; choose OpenGL under Settings > Advanced (or set `PIER_RENDERER=glow`) to always use
-it. It is not the default because it froze a whole PC on window resize with an Intel Arc GPU.
+egui's own OpenGL renderer (OpenGL 2.0 and up). That one uses about 90 MB; choose OpenGL under Settings > System >
+Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default because it froze a whole PC on window resize with an Intel Arc GPU.
 
 ## What Pier does
 
 - **Tabs**: one `pi --mode rpc` process per tab. Background tabs keep running.
-- **Steer or queue for after** while a run is going; **Edit queue…** takes the waiting messages back from Pi to
-  change, reorder or drop them, then sends them back (text only: images in a waiting message are lost).
-- **Project folder**: Pier starts without a folder; you open one, or a recent one.
-- **Approvals**: every tool call that is not read-only shows the whole command, a warning when the target is outside
-  the working folder, and is denied automatically after 60 s. The card stays pinned above the editor however the
-  conversation is scrolled; Alt+Y allows, Alt+A always allows, Alt+N denies.
-- **Keys**: Ctrl+T new conversation, Ctrl+W close the tab (only when idle), Ctrl+Tab / Ctrl+Shift+Tab next / previous
-  tab, Ctrl+1…8 a tab and Ctrl+9 the last, Ctrl+, settings, Ctrl+K search, Escape stops the run.
-- **Permission modes** per tab, from the mode menu in the top bar: **Supervised** (default), **Accept edits** (`write`
+- **Write while a run is going**: Enter gives Pi the message at its next step, **Queue** (Alt+Enter) when it is done. The
+  waiting ones show above the box; their pencil takes them back from Pi to change, reorder or drop them, then sends them
+  back (text only: images in a waiting message are lost).
+- **Project folder**: Pier starts without a folder; you open one, or a recent one. In a git repository a new conversation
+  can start in a **new worktree**: a copy of a branch's last commit in `%LOCALAPPDATA%\pier\worktrees`, on a branch
+  `pier/…` of its own. The Git view merges it back, or discards it: it says what is lost and asks first.
+- **Approvals**: every tool call that is not read-only shows the whole command and a warning when it reaches outside the
+  project. It waits for your answer (or is denied after 30 seconds, one or two minutes: in Settings). The card stays
+  above the message box however the conversation is scrolled; Alt+Y allows, Alt+A always allows, Alt+N denies.
+- **Keys**: Ctrl+T new conversation, Ctrl+Shift+T the last one closed again, Ctrl+W close the open file, the
+  Changes page or the tab (only when idle), Ctrl+Tab / Ctrl+Shift+Tab next / previous tab, Ctrl+1…8 a tab and Ctrl+9 the
+  last, Ctrl+, settings, / search in the settings, Ctrl+K search, Ctrl+F find in the conversation or the open file,
+  Ctrl+S save the open file, Ctrl+O choose the folder of a new conversation, Ctrl+L the browser's address, Page up / Page
+  down move the conversation, Alt+Up / Alt+Down go to your previous / next message, Escape stops the run.
+- **Permission modes** per tab, from the menu under the message box: **Supervised** (default), **Accept edits** (`write`
   and `edit` inside the folder pass without asking; outside it and commands still ask), **Plan** (read-only: anything
   that writes or runs is refused without asking). Each automatic decision shows in the transcript and the journal.
-  Every new tab, and every fork, starts Supervised.
-- **Allowlist** of shell commands that run without asking (except in Plan): a single simple command (no `;`, `&`,
-  `|`, redirection, `$`, backtick, parentheses or newline) that starts with an entry word by word, with no path
-  outside the folder, and no argument pointing into `.git`, `.pi` or the like. "Always allow" adds the command's
-  program and subcommand, only for known pairs (`git status`, `cargo test`, `npm test`…) or a lister alone (`ls`):
-  never an operand (`cp src`) nor a door to anything (`git config`, `npm run`); add those by hand if you want them. **Risky** commands (recursive
-  delete, downloaded code, git history rewrite, elevation…) get a red badge and are never allowlisted.
-- **Diff**: a `write` or `edit` shows a colored preview of the added and removed lines before you approve it; after an
-  `edit`, Pi's exact patch stays available in the transcript. Files changed by `bash` get no diff.
-- **Checkpoints**: before each message, the folder's files are saved (git must be installed); "Restore files…" puts
-  them back as they were, and the restore itself can be undone. Pi's conversation is not rewound.
-- **Fork** from an earlier message: the tab moves to a new session holding the conversation up to just before it,
-  and the message comes back to the editor; optionally the files are restored too. The original stays in Resume.
-- **Resume** a saved Pi session, with its history, from a window listing every session of the folder: search the
-  titles, or the messages too; **archive** a session to hide it (Pier's list only: Pi's file is not touched).
-  **Name** a session.
-- **Presets**: model, thinking level, tools, folder and instructions, launched in one click.
-- **Model and thinking level** switchable inside a tab, **context gauge** and session cost.
+  A fork starts in Supervised; so does a new conversation, unless you choose another mode on its page.
+- **Allowed commands** run without asking, except in Plan. **Risky** ones (recursive delete, downloaded code, git history
+  rewrite, elevation…) get a red badge and always ask.
+- **Diff**: a `write` or `edit` shows a colored preview of the added and removed lines before you approve it; the
+  change stays available in the transcript (a very long written file excepted). Files changed by `bash` get no diff.
+- **Restore points**: before each message, the folder's files are saved (git must be installed). "Undo from here" under
+  a run ("Undo" under the last), "Restore files…" beside a message and the Restore tab on the right put them back as
+  they were, and that can be undone too. Pi's conversation is not rewound.
+- **Fork** from a message: a new conversation goes on from just before it, in the same tab, with the message back in the
+  box; the files can go back too. The first conversation stays in the list.
+- **Saved conversations** are in the left column, under their project, and in Ctrl+K, which searches their titles and
+  messages. Rename one, **archive** it to hide it (Pi's file is not touched), or delete it (to the Recycle Bin).
+- **Panes**: up to four conversations side by side; drag a tab to an edge.
+- **Browser** pane: a private browser beside the conversation, which Pi can use too.
+- **Files** tab: open, edit and save the project's files.
+- **Git** tab: branches, history, commit, pull and push.
+- **Changes** page: every diff of a conversation; click a line to write Pi a note about it.
+- **Agents**: Pi can hand work to a scout, a planner, a worker or a reviewer; what they write or run asks too.
+- **Roles**: a model for each agent, and backup models for when one runs out.
+- **Add-ons**: find, install and turn off skills, MCP servers and packages.
+- **Themes**: light and dark, colours, fonts and background.
+- **Updates**: Pier says when Pier, Pi or a package has a newer version; you start each one.
+- **Presets**: model, thinking level, tools, folder and instructions under one name, picked over the models on the New
+  conversation page.
+- **Model and thinking level** switchable inside a tab, **context gauge** and the cost of the conversation.
 - **`/` palette** of Pi's commands, prompt templates and skills.
 - **`@` mentions** of the project's files (ignored files left out): as in Pi, only the path goes into the message.
-- **Images**: paste a screenshot (Ctrl+V), drop an image file on the window, or Attach image… (PNG, JPEG, GIF,
-  WebP, 10 MB at most). Sending is refused when the model does not read images.
+- **Files and images**: paste a screenshot (Ctrl+V), drop files on the window, or pick them with + under the message box.
+  Images (PNG, JPEG, GIF, WebP) are sent, 10 MB at most, and only to a model that reads them; of another file or a
+  folder, only the path goes into the message.
 - **Journal**: one JSONL file per tab: tab opened, runs, every approval requested and decided.
-- The taskbar flashes when a background tab waits for an approval; Windows does not sleep while a run is going.
+- The taskbar flashes when Pi waits for an answer or has finished and you are not looking, with a Windows notification
+  when Pier is not in front. Windows does not sleep while Pi works; it may while Pi only
+  waits for you.
 
 ## Requirements
 
 - Windows 10 or 11 (Pier uses Windows Job Objects and the power API).
 - Pi installed with its managed installer: `%USERPROFILE%\.pi\agent\bin\pi-launcher.js` and, if present,
-  `%LOCALAPPDATA%\pi-node\current\node.exe` (otherwise `node` from the PATH). Tested with Pi 1.5.2.
+  `%LOCALAPPDATA%\pi-node\current\node.exe` (otherwise `node` from the PATH). The extension self-check
+  passes with Pi 1.11.0.
+- git, for restore points, worktrees and the Git view.
+- WebView2 (part of Windows 11), for the browser pane.
 - A recent stable Rust (edition 2024).
 
 ## Run
@@ -71,24 +90,35 @@ cargo run --release -- --model openrouter/deepseek/deepseek-v4.1-flash
 
 ## Pier's files
 
-All in `%APPDATA%\pier\`:
+In `%APPDATA%\pier\`:
 
 | File | Purpose |
 |---|---|
-| `presets.json` | Presets (created with an example by Presets › Edit presets…). An unknown key, an invalid thinking level or a missing folder is reported in the menu. |
+| `settings.json` | The settings. |
+| `projects.json` | The projects of the left column: order, names, icons and colours. |
+| `roles.json` | The models of each role, and the names of your accounts. The keys stay in Pi's own files. |
+| `updates.json` | The newer versions found at the last check. |
+| `presets.json` | Presets (created with an example by Presets › Write one…, in the New conversation page's model menu). An unknown key, an invalid thinking level or a missing folder is reported in the menu. |
 | `recent.json` | Recent project folders (10 at most). |
 | `allowlist.json` | Commands that run without asking (`{"commands": [...]}`), read by the extension at each call. Until it exists, a read-only default list applies (`ls`, `pwd`, `git status`, `git diff`, `git log`…). A broken file allows nothing. |
-| `archived.json` | Sessions hidden from Resume. Deleting it brings them all back. |
+| `archived.json` | Conversations hidden from the left column. Deleting it brings them all back. |
+| `left.json` | Messages written and not sent, put back when Pier or their conversation opens again (one sent or erased is taken out), and the conversations that were open. |
 | `journal\*.jsonl` | One journal per tab. Launch arguments are never written there. |
-| `checkpoints\<fingerprint>.git` | One shadow git repository per project folder, holding its checkpoints. The project's own git is never touched; its `.gitignore` files and its `.git/info/exclude` are honored. A repository unused for the days set in Settings is deleted at start. |
-| `pier-approvals-<fingerprint>.ts` | The approval extension, embedded in the executable; the name follows its content, so two Pier versions never share one. |
+| `checkpoints\<fingerprint>.git` | One shadow git repository per project folder, holding its restore points. The project's own git is never touched; its `.gitignore` files and its `.git/info/exclude` are honored. A repository unused for the days set in Settings is deleted at start; in one still in use, the older restore points go too, up to four weeks later. |
+| `pier-approvals-<fingerprint>.ts`, `pier-agents-…`, `pier-models-…` | Pier's three Pi extensions, embedded in the executable; the name follows the content, so two Pier versions never share one. |
 
-Conversations stay Pi's own, in Pi's session folders.
+The logs are in `%LOCALAPPDATA%\Pier\logs`. Conversations stay Pi's own, in Pi's session folders.
 
 ## Safety
 
-- Pi always loads Pier's extension (`-e`), even with `--no-extensions`. Until it reports in, Pier refuses to send
-  anything ("Not supervised").
+- An allowed command is a single simple one (no `;`, `&`, `|`, redirection, `$`, backtick, parentheses or newline) that
+  starts with an entry of the list word by word, with no path outside the project and no argument pointing into `.git`,
+  `.pi` or the like. "Always allow" adds the command's program and subcommand, only for known pairs (`git status`,
+  `cargo test`, `npm test`…) or a lister alone (`ls`): never an operand (`cp src`) nor a door to anything (`git config`,
+  `npm run`); add those by hand if you want them. Several joined by `&&` pass when each one is allowed by itself, unless
+  one can change what the next does (`cd`, `export`, `printf`, `mv`…).
+- Pi always loads Pier's approval extension (`-e`), even with `--no-extensions`. Until it reports in, Pier sends nothing
+  ("Starting Pi…" under the message box).
 - The mode is switched by Pier with `/pier-mode`, an extension command that runs on a prompt only: the model cannot
   change it. Pier shows the mode the extension reports, not the one it asked for.
 - The extension fails closed: an error, a timeout or a closed window means denied. After your approval the tool input
@@ -98,8 +128,10 @@ Conversations stay Pi's own, in Pi's session folders.
 - Every git that Pi starts ignores a bare repository found in the folder and runs no fsmonitor hook
   (`safe.bareRepository=explicit`, `core.fsmonitor=false`, set through `GIT_CONFIG_*`); in Accept edits, writing
   `HEAD`, `config`, `packed-refs` at the folder's top asks.
-- The "outside the working folder" warning is reliable for `write` and `edit`, and **a hint only** for `bash` and
+- The "outside the project" warning is reliable for `write` and `edit`, and **a hint only** for `bash` and
   `powershell` (read from the command text). It is not a sandbox.
+- A project's own agents (`.pi/agents`) ask before they run, unless you trusted the project or set Pi to trust every
+  project.
 - Closing a tab or quitting Pier stops the tab's whole process tree (Windows Job Object).
 
 ## Tests
@@ -124,17 +156,24 @@ everything but the live tests on each push (`.github/workflows/ci.yml`).
 ```
 src/
   lib.rs              the core, no egui
-  pi/                 talking to Pi: process (Job Object, threads), protocol (serde types), sessions (on disk)
-  session/            the model: transcript (stream, history, approvals), state, journal, diff
-  workspace/          the open tabs: tab/ (one Pi session, its checkpoints), browser.rs (Resume list), mod.rs
-  checkpoint.rs       saving and restoring the folder's files (shadow git repository), file list for @
+  pi/                 talking to Pi: process (Job Object, threads), protocol (serde types), sessions (on disk), config
+                      and models (Pi's own files)
+  session/            the model: transcript (stream, history, approvals), agents, state, journal, diff
+  workspace/          the open tabs: tab/ (one Pi session, its restore points), browser.rs (saved conversations), mod.rs
+  checkpoint.rs       restore points: saving and restoring the folder's files (shadow git repository), file list for @
   complete.rs         / and @ completion in the editor
-  attach.rs           attached images
-  archive.rs          sessions hidden from Resume
+  attach.rs           files and images added to a message
+  archive.rs          conversations hidden from the left column
+  left.rs             messages not sent and open conversations, kept over a restart
   allowlist.rs        the allowlist file (the extension decides)
-  presets.rs, recent.rs, files.rs, awake.rs, text.rs
+  settings.rs, projects.rs, roles.rs, presets.rs, recent.rs   what the user chose, each in its file
+  addons.rs           skills, MCP servers and packages: installed, and to find
+  git.rs, forge.rs    the project's repository; the accounts on GitHub, GitLab and Forgejo
+  updates.rs          newer versions of Pier, Pi and the packages
+  diag.rs             the logs
+  files.rs, command.rs, awake.rs, text.rs
   main.rs, app/       the egui interface: it draws and asks, with no session logic
-extension/            the Pi approval extension and its self-check
+extension/            Pier's three Pi extensions (approvals, agents, models) and their self-check
 tests/live.rs         tests against the real Pi
 tools/                RAM measurement
 ```
@@ -143,11 +182,11 @@ Rule: all logic goes into the core, with a test; `app/` only draws.
 
 ## Known limits
 
-- Answer text is not rendered as Markdown yet (interface pass to come).
-- Extension dialogs other than "confirm" (select, input, editor) are denied.
-- Resume only reads Pi's default session folder.
-- Checkpoints cover the project folder only, not ignored files nor nested git repositories, and only messages sent
-  in this tab (not a resumed history). A checkpoint over 20,000 files or 500 MB of new content is refused.
+- Extensions that draw a terminal screen of their own cannot ask their questions; lists and text fields work, except
+  inside an agent.
+- Pier only lists conversations in Pi's default session folder.
+- Restore points cover the project folder only, not ignored files nor nested git repositories, and only messages sent
+  from Pier. One over 20,000 files or 500 MB of new content is refused.
 
 ## License
 

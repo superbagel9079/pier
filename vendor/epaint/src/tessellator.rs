@@ -2974,13 +2974,16 @@ fn tessellate_band_stroke_kind() {
     );
 }
 
-/// Pier: `rect` moved to start on a physical pixel and sized a whole number of them. Halfway between two pixels, it goes
-/// up rather than down: an icon of 14 points is 21 pixels at 150 %, and sat a pixel under the middle of its text.
+/// Pier: `rect` moved to start on a physical pixel and sized a whole number of them, about its own middle down the
+/// screen: rounding its size about its top would move the middle off the text's beside it. Rounded as egui's `Image`
+/// rounds before it comes here, and as a text's line is: the two turn at the same height.
 fn snap_picture(rect: Rect, pixels_per_point: f32) -> Rect {
-    let at = rect.min.to_vec2() * pixels_per_point - Vec2::new(0.0, 0.05);
-    let min = at.round() / pixels_per_point;
     let size = (rect.size() * pixels_per_point).round().max(Vec2::splat(1.0)) / pixels_per_point;
-    Rect::from_min_size(min.to_pos2(), size)
+    let min = pos2(
+        (rect.min.x * pixels_per_point).round() / pixels_per_point,
+        ((rect.center().y - size.y / 2.0) * pixels_per_point).round() / pixels_per_point,
+    );
+    Rect::from_min_size(min, size)
 }
 
 /// Pier: the rectangle a 4-vertex mesh covers when it is upright (each corner on the bounds' corners).

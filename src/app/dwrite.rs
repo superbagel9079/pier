@@ -229,6 +229,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "an icon level with its text at every text size and screen scale: cargo test --bin pier icons_are_level -- --ignored --nocapture"]
+    fn icons_are_level_with_their_text_at_every_size() {
+        let gaps = super::probe::level();
+        let mut scales: Vec<f32> = gaps.iter().map(|g| g.2).collect();
+        scales.sort_by(f32::total_cmp);
+        scales.dedup();
+        for s in &scales {
+            print!("{s:.3} px a point:");
+            for way in ["row", "button", "painted"] {
+                let of: Vec<f32> = gaps.iter().filter(|g| g.2 == *s && g.0 == way).map(|g| g.3).collect();
+                let (lo, hi) = of.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+                print!("  {way} {lo:+.2}..{hi:+.2} (mean {:+.2})", of.iter().sum::<f32>() / of.len() as f32);
+            }
+            println!();
+        }
+        let worst = gaps.iter().max_by(|a, b| a.3.abs().total_cmp(&b.3.abs())).unwrap();
+        println!("worst: {worst:?}");
+        let mut far: Vec<_> = gaps.iter().filter(|g| g.3.abs() > 0.7).collect();
+        far.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("{} of {} over 0.7: {far:.2?}", far.len(), gaps.len());
+        assert!(worst.3.abs() <= 1.0, "an icon more than a pixel off: {worst:?}");
+    }
+
+    #[test]
+    #[ignore = "a project's letter in the middle of its mark at every size: cargo test --bin pier letters_are_centred -- --ignored --nocapture"]
+    fn letters_are_centred_in_their_mark_at_every_size() {
+        let marks = super::probe::marks();
+        // On whole pixels, a letter can be half a pixel off; the rest is the light of its edges, blended.
+        let mut off: Vec<_> = marks.iter().filter(|m| m.3.abs().max(m.4.abs()) > 0.75).collect();
+        off.sort_by(|a, b| b.3.abs().max(b.4.abs()).total_cmp(&a.3.abs().max(a.4.abs())));
+        println!("{} of {} off: {:.2?}", off.len(), marks.len(), &off[..off.len().min(20)]);
+        assert!(off.is_empty(), "a letter off the middle of its mark");
+    }
+
+    #[test]
     fn windows_draws_a_letter_of_segoe_ui() {
         let Some(windir) = std::env::var_os("WINDIR") else { return };
         let font = PathBuf::from(windir).join("Fonts/segoeui.ttf");

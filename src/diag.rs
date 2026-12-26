@@ -75,8 +75,6 @@ static NO_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub fn memory_only() {
     NO_FILES.store(true, Ordering::Relaxed);
 }
-/// Bumped at each line kept: the page redraws when it moves.
-static COUNT: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 static LINES: Mutex<VecDeque<Line>> = Mutex::new(VecDeque::new());
 /// Today's file, and the day it is for.
@@ -103,11 +101,6 @@ pub fn wanted(kind: Kind) -> bool {
     }
 }
 
-/// How many lines were kept since Pier started (the page redraws when it changes).
-pub fn count() -> u64 {
-    COUNT.load(Ordering::Relaxed)
-}
-
 /// Writes a line down, blanked of secrets and cut if long, if the level keeps its kind.
 pub fn log(source: Source, kind: Kind, text: impl AsRef<str>) {
     if !wanted(kind) {
@@ -126,7 +119,6 @@ pub fn log(source: Source, kind: Kind, text: impl AsRef<str>) {
         lines.pop_front();
     }
     lines.push_back(line);
-    COUNT.fetch_add(1, Ordering::Relaxed);
     if kind == Kind::Error {
         ERRORS.fetch_add(1, Ordering::Relaxed);
     }
@@ -187,7 +179,7 @@ pub fn prune(days: u64) -> u64 {
 }
 
 fn write_to_file(day: &str, line: &Line) {
-    if NO_FILES.load(Ordering::Relaxed) {
+    if cfg!(test) || NO_FILES.load(Ordering::Relaxed) {
         return;
     }
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,8 +279,10 @@ pub fn redact(text: &str) -> String {
                 out.push_str(&word);
                 let lower = word.to_ascii_lowercase();
                 // A secret's name: blank the value that follows its separator.
-                if SECRET_NAMES.iter().any(|n| lower.ends_with(n) || lower == "bearer") {
-                    i = blank_value(&chars, i, &mut out, lower == "bearer");
+                // An option's value follows a space alone: `--token abc`.
+                let spaced = lower == "bearer" || word.starts_with("--");
+                if lower == "bearer" || names_secret(&word) {
+                    i = blank_value(&chars, i, &mut out, spaced);
                 }
             }
         } else {
@@ -299,12 +293,42 @@ pub fn redact(text: &str) -> String {
     out
 }
 
+/// Whether `name` (a variable, a field, an option) is a secret's.
+pub fn names_secret(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SECRET_NAMES.iter().any(|n| lower.ends_with(n))
+}
+
 fn is_token(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '.')
 }
 
 fn looks_like_key(word: &str) -> bool {
-    const PREFIXES: [&str; 7] = ["sk-", "sk_", "ghp_", "gho_", "github_pat_", "xoxb-", "AIza"];
+    const PREFIXES: [&str; 23] = [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "AIza",
+        "AKIA",
+        "gsk_",
+        "nvapi-",
+        "xai-",
+        "csk-",
+        "fw_",
+        "hf_",
+        "npm_",
+        "pplx-",
+        "tvly-",
+    ];
     PREFIXES.iter().any(|p| word.starts_with(p)) && word.len() >= 16
 }
 
@@ -384,7 +408,7 @@ pub fn pi_event(raw: &[u8]) {
         "auto_retry_start" => {
             error(Source::Pi, format!("retrying, attempt {}: {}", v["attempt"], v["errorMessage"].as_str().unwrap_or("")))
         }
-        "compaction_start" => info(Source::Pi, "compacting the context"),
+        "compaction_start" => info(Source::Pi, "making a summary of the conversation"),
         "extension_error" => error(Source::Pi, format!("extension error: {}", v["error"].as_str().unwrap_or(&v.to_string()))),
         "response" if v["success"].as_bool() == Some(false) => {
             error(Source::Pi, format!("{} refused: {}", v["command"].as_str().unwrap_or("command"), v["error"].as_str().unwrap_or("")))
@@ -452,6 +476,9 @@ mod tests {
     fn secrets_are_blanked() {
         let r = redact(r#"{"apiKey": "abc123def", "model": "x"}"#);
         assert!(!r.contains("abc123def") && r.contains("\"model\": \"x\""), "{r}");
+        assert_eq!(redact("npx -y server --api-key abc123 --verbose"), "npx -y server --api-key [hidden] --verbose");
+        assert_eq!(redact("https://mcp.example.com/mcp?apiKey=abc123&x=1"), "https://mcp.example.com/mcp?apiKey=[hidden]&x=1");
+        assert!(!redact("got gsk_1234567890abcdefghij").contains("567890"));
         let r = redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig");
         assert!(!r.contains("eyJ"), "{r}");
         let r = redact("using sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV and ghp_1234567890abcdefghij");

@@ -1,5 +1,5 @@
 //! The open tabs and what they share, without any UI: launching Pi in a folder, closing, recent folders, the
-//! Resume list, and which state changes need the user. The egui layer only draws this and asks the user.
+//! saved sessions, and which state changes need the user. The egui layer only draws this and asks the user.
 
 mod browser;
 mod tab;
@@ -9,8 +9,9 @@ pub use tab::{Launch, NAME_MAX, Tab};
 
 use crate::archive::Archive;
 use crate::checkpoint::{self, Repo, Worker};
+use crate::left::{Left, Open};
 use crate::recent;
-use crate::session::state::Attention;
+use crate::session::state::{Attention, State};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -24,14 +25,28 @@ pub struct Workspace {
     /// Project folders opened before, newest first.
     pub recent: Vec<PathBuf>,
     recent_file: PathBuf,
-    /// Session files of closed tabs whose Pi is still shutting down: still "open" for Resume.
+    /// Session files of closed tabs whose Pi is still shutting down: still "open", not to be resumed yet.
     closing: Arc<Mutex<Vec<PathBuf>>>,
-    /// What the Resume window shows.
+    /// The conversations closed since Pier opened, the last one last: their folder, their file and its canonical path.
+    closed: Vec<(PathBuf, PathBuf, PathBuf)>,
+    /// Every project's saved conversations, for the palette.
     pub browser: Browser,
-    /// Sessions hidden from Resume.
+    /// Sessions hidden from the sidebar.
     pub archive: Archive,
+    /// The messages written and not sent.
+    pub left: Left,
+    /// The conversations open when Pier last stopped, until one is opened: offered on the New conversation page.
+    pub last_time: Vec<Open>,
+    /// A conversation was opened in this window: what is open is now its to say.
+    opened: bool,
     /// The checkpoint worker of each folder, by shadow repository, while a tab uses it.
     workers: HashMap<PathBuf, Weak<Worker>>,
+}
+
+/// One of the two folders is the other, or in it.
+fn overlap(a: &Path, b: &Path) -> bool {
+    let within = |a: &Path, b: &Path| a.ancestors().any(|d| recent::same(d, b));
+    within(a, b) || within(b, a)
 }
 
 /// The checkpoint worker of `folder`, shared with the tabs already on it, or a new one.
@@ -48,11 +63,14 @@ fn worker_for(workers: &mut HashMap<PathBuf, Weak<Worker>>, folder: &Path, wake:
 }
 
 impl Workspace {
-    /// Starts with no tab: the user picks the project folder first. Pier's other lists (archived sessions) live
-    /// next to `recent_file`.
+    /// Starts with no tab: the user picks the project folder first. Pier's other lists (archived sessions, messages not
+    /// sent) live next to `recent_file`.
     pub fn new(pi_args: Vec<String>, recent_file: PathBuf) -> Self {
         let recent = recent::load(&recent_file);
         let archive = Archive::load(recent_file.with_file_name("archived.json"));
+        let left = Left::load(recent_file.with_file_name("left.json"));
+        let last_time =
+            left.open().iter().filter(|(folder, file)| folder.is_dir() && file.exists() && !archive.contains(file)).cloned().collect();
         Self {
             pi_args,
             tabs: vec![],
@@ -60,21 +78,41 @@ impl Workspace {
             recent,
             recent_file,
             closing: Arc::default(),
+            closed: Vec::new(),
             browser: Browser::default(),
             archive,
+            left,
+            last_time,
+            opened: false,
             workers: HashMap::new(),
         }
     }
 
-    /// Lists every session saved for the active folder, in the background; `wake` repaints when done.
-    pub fn load_sessions(&mut self, wake: impl Fn() + Send + 'static) {
-        if let Some(folder) = self.active_folder() {
-            self.browser.load(folder, wake);
+    /// The projects: the open tabs' folders, then the recent ones, each once.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for folder in self.tabs.iter().map(|t| &t.folder).chain(&self.recent) {
+            if !folders.iter().any(|f| recent::same(f, folder)) {
+                folders.push(folder.clone());
+            }
         }
+        folders
     }
 
-    /// Hides a session from Resume, or brings it back; Pi's file is not touched.
+    /// Lists the sessions saved for every project (the active one first, the open tabs', the recent ones), in the
+    /// background; `wake` repaints as they come.
+    pub fn load_sessions(&mut self, wake: impl Fn() + Send + 'static) {
+        let mut folders = self.folders();
+        if let Some(tab) = self.tabs.get(self.active) {
+            folders.sort_by_key(|f| !recent::same(f, &tab.folder)); // stable: the others keep their order
+        }
+        self.browser.load(folders, wake);
+    }
+
+    /// Hides a session from the sidebar, or brings it back; Pi's file is not touched. Hidden or deleted, it is no longer
+    /// offered from last time.
     pub fn set_archived(&mut self, session: &Path, archived: bool) {
+        self.last_time.retain(|(_, file)| !recent::same(file, session) || (!archived && file.exists()));
         self.browser.error = self.archive.set(session, archived).err().map(|e| format!("Archive list not saved: {e}"));
     }
 
@@ -95,7 +133,28 @@ impl Workspace {
         self.push(tab);
     }
 
-    fn push(&mut self, tab: Tab) {
+    /// Starts Pi again for tab `i`, whose Pi has quit: the same conversation, in the same place.
+    pub fn reopen(&mut self, i: usize, wake: impl Fn() + Send + Clone + 'static) {
+        let mut old = self.tabs.remove(i);
+        let folder = old.folder.clone();
+        // A conversation Pi had not written yet starts anew.
+        let file = old.t.session_file.take().filter(|f| f.exists());
+        old.let_go();
+        let workers = &mut self.workers;
+        let worker_wake = wake.clone();
+        let launch = file.as_deref().map_or(Launch::New, Launch::Resume);
+        let mut tab = Tab::new(&self.pi_args, &folder, launch, wake, |f| worker_for(workers, f, worker_wake));
+        tab.take_over(&mut old);
+        self.tabs.insert(i, tab);
+    }
+
+    fn push(&mut self, mut tab: Tab) {
+        let file = tab.t.session_file.as_ref().and_then(|f| std::fs::canonicalize(f).ok());
+        if let Some(text) = file.and_then(|f| self.left.message_now(&f)) {
+            tab.input = text;
+        }
+        self.last_time.clear();
+        self.opened = true;
         if let Ok(list) = recent::remember(&self.recent_file, &tab.folder, &self.recent) {
             self.recent = list; // a write failure only costs the shortcut next time
         }
@@ -113,18 +172,21 @@ impl Workspace {
     }
 
     /// Closing stops the tab's Pi. Pi keeps the conversation in its own session dir (unless `--no-session`).
+    /// The thread it gives ends once Pi has stopped.
     // shortcut: no confirmation when closing a running tab, add one if runs get lost by mistake.
-    pub fn close(&mut self, i: usize) {
+    pub fn close(&mut self, i: usize) -> std::thread::JoinHandle<()> {
         let was_active = i == self.active;
+        self.keep_message(i);
         let tab = self.tabs.remove(i);
         let tab_folder = tab.folder.clone();
         let file = tab.t.session_file.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
         if let Some(f) = &file {
             lock(&self.closing).push(f.clone());
+            self.closed.extend(tab.t.session_file.clone().map(|raw| (tab_folder.clone(), raw, f.clone())));
         }
         let closing = Arc::clone(&self.closing);
         // Process::drop waits up to 3 s for Pi to exit; keep that off the caller's (UI) thread.
-        std::thread::spawn(move || {
+        let stopping = std::thread::spawn(move || {
             drop(tab);
             if let Some(f) = file {
                 let mut list = lock(&closing);
@@ -136,26 +198,76 @@ impl Workspace {
         if was_active {
             // The one shown closed: the nearest conversation of the same project (on its right, else its left), so
             // the sidebar and the right column stay where they were; else its neighbour in the strip.
-            let same = |j: &usize| self.tabs[*j].folder == tab_folder;
+            let same = |j: &usize| crate::recent::same(&self.tabs[*j].folder, &tab_folder);
             self.active =
                 (i..self.tabs.len()).find(same).or_else(|| (0..i).rev().find(same)).unwrap_or(i.min(self.tabs.len().saturating_sub(1)));
         } else if i < self.active {
             self.active -= 1;
         }
+        stopping
+    }
+
+    /// Whether the last conversation closed is still held by its Pi: `take_closed` in a moment. Those whose folder or file
+    /// is gone, or open again, are passed over.
+    pub fn last_still_closing(&mut self) -> bool {
+        let tabs = &self.tabs;
+        let lost = |(folder, _, canonical): &mut (PathBuf, PathBuf, PathBuf)| {
+            !folder.is_dir() || !canonical.exists() || tabs.iter().any(|t| t.canonical_file() == Some(canonical))
+        };
+        while self.closed.pop_if(lost).is_some() {}
+        self.closed.last().is_some_and(|(.., canonical)| lock(&self.closing).contains(canonical))
+    }
+
+    /// The last conversation closed that can be opened again now: its folder and its file.
+    pub fn take_closed(&mut self) -> Option<(PathBuf, PathBuf)> {
+        if self.last_still_closing() {
+            return None;
+        }
+        self.closed.pop().map(|(folder, file, _)| (folder, file))
     }
 
     pub fn update(&mut self, now: Instant) {
         for tab in &mut self.tabs {
+            let before = tab.canonical_file().cloned();
             tab.update(now);
+            // A fork takes the message box along: the original keeps nothing of it.
+            if let Some(original) = before.filter(|b| tab.canonical_file() != Some(b)) {
+                self.left.set_message(&original, "");
+            }
         }
-        // Tabs on one folder share its checkpoint worker: a restore in one waits for the others to be idle.
-        let busy: Vec<(Option<*const Worker>, bool)> =
-            self.tabs.iter().map(|t| (t.checkpoints.as_ref().map(|c| Arc::as_ptr(&c.worker)), t.busy())).collect();
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
-            let mine = busy[i].0;
-            tab.folder_busy_elsewhere = mine.is_some() && busy.iter().enumerate().any(|(j, (w, b))| j != i && *w == mine && *b);
+        (0..self.tabs.len()).for_each(|i| self.keep_message(i));
+        self.keep_open();
+        // A restore waits for Pi to be idle in every conversation on its folder (one checkpoint worker, however the folder
+        // is written), and on a folder inside or around it: it would take back what Pi writes there.
+        let worker = |t: &Tab| t.checkpoints.as_ref().map(|c| Arc::as_ptr(&c.worker));
+        let busy: Vec<_> = self.tabs.iter().filter(|t| t.busy()).map(|t| (t.id, worker(t), t.folder.clone())).collect();
+        for tab in &mut self.tabs {
+            let mine = worker(tab);
+            let shared = |other: &Option<*const Worker>, folder: &Path| (mine.is_some() && *other == mine) || overlap(folder, &tab.folder);
+            tab.folder_busy_elsewhere = busy.iter().any(|(id, other, folder)| *id != tab.id && shared(other, folder));
         }
         self.browser.poll();
+    }
+
+    /// Tab `i`'s message as it is written now, kept for when its conversation is opened again.
+    fn keep_message(&mut self, i: usize) {
+        if let Some(file) = self.tabs[i].canonical_file() {
+            self.left.set_message(file, &self.tabs[i].unsent());
+        }
+    }
+
+    /// The conversations open now, for the next time Pier starts: those Pi has a file for, as it names it.
+    fn keep_open(&mut self) {
+        let open = || self.tabs.iter().filter(|t| t.canonical_file().is_some()).filter_map(|t| Some((&t.folder, t.t.session_file()?)));
+        if self.opened && !open().eq(self.left.open().iter().map(|(folder, file)| (folder, file))) {
+            self.left.set_open(open().map(|(folder, file)| (folder.clone(), file.to_path_buf())).collect());
+        }
+    }
+
+    /// Closing `tab` would lose something Pi has not read: the words are kept, once Pi has a file to find them by.
+    pub fn loses(&self, tab: &Tab) -> bool {
+        let kept = tab.canonical_file().is_some() && !self.left.failed();
+        tab.has_additions() || tab.unread_images() || (!kept && !tab.unsent().trim().is_empty())
     }
 
     pub fn flush(&mut self) {
@@ -169,6 +281,16 @@ impl Workspace {
         self.tabs.iter().any(|t| t.t.state.is_running())
     }
 
+    /// Some conversation goes on by itself: one that only waits for the user does not keep the PC awake.
+    pub fn any_at_work(&self) -> bool {
+        self.tabs.iter().any(|t| t.t.works())
+    }
+
+    /// Some request is refused by itself when its time is over.
+    pub fn any_deadline(&self) -> bool {
+        self.tabs.iter().any(|t| t.t.approvals.iter().any(|a| a.deadline.is_some()))
+    }
+
     pub fn any_approval_pending(&self) -> bool {
         self.tabs.iter().any(|t| !t.t.approvals.is_empty())
     }
@@ -179,22 +301,27 @@ impl Workspace {
     }
 
     /// The strongest reason to call the user back since the last check, among tabs they are not looking at
-    /// (`focused`: the window has the focus). Each state change counts once.
-    pub fn attention(&mut self, focused: bool) -> Option<Attention> {
-        self.attention_from(focused).map(|(why, _)| why)
-    }
-
-    /// `attention`, with the tab it comes from.
-    pub fn attention_from(&mut self, focused: bool) -> Option<(Attention, usize)> {
+    /// (`focused`: the window has the focus), and the tab it comes from. Each state change counts once; a request left
+    /// unanswered counts when the user looks away, as Pi waits for as long as it takes.
+    pub fn attention(&mut self, focused: bool) -> Option<(Attention, usize)> {
         let mut strongest: Option<(Attention, usize)> = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if let Some(why) = tab.t.state.attention(tab.seen)
-                && (!focused || i != self.active)
+            let in_sight = focused && i == self.active;
+            let why = tab.t.state.attention(tab.seen).filter(|_| !in_sight);
+            if let Some(why) = why
                 && strongest.is_none_or(|(s, _)| s != Attention::Approval)
             {
                 strongest = Some((why, i));
             }
-            tab.seen = tab.t.state;
+            // A run that ended is unread until its conversation is looked at, or works again.
+            tab.unread = !in_sight && !tab.t.state.is_running() && (tab.unread || why == Some(Attention::RunEnded));
+            // Pi getting ready is not news.
+            if tab.seen != tab.t.state && tab.seen.is_running() {
+                tab.changed = Some(std::time::SystemTime::now());
+            }
+            if !(in_sight && tab.t.state == State::Blocked) {
+                tab.seen = tab.t.state;
+            }
         }
         strongest
     }
@@ -216,6 +343,11 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Drop for Workspace {
     /// Quitting Pier: every tab's Pi shuts down at the same time, so the wait is 3 s at most, not 3 s per tab.
     fn drop(&mut self) {
+        // Said again: another window closed since may have written its own.
+        if self.opened && !self.left.open().is_empty() {
+            self.left.set_open(self.left.open().to_vec());
+        }
+        self.left.finish();
         let stopping: Vec<_> = self.tabs.drain(..).map(|t| std::thread::spawn(move || drop(t))).collect();
         for h in stopping {
             let _ = h.join();
@@ -227,7 +359,6 @@ impl Drop for Workspace {
 mod tests {
     use super::*;
     use crate::pi::sessions;
-    use crate::session::state::State;
 
     fn ws(folders: &[&str], active: usize) -> Workspace {
         let file = std::env::temp_dir().join(format!("pier-ws-recent-{}-{}.json", std::process::id(), folders.len()));
@@ -235,6 +366,42 @@ mod tests {
         w.tabs = folders.iter().map(|f| Tab::offline(f)).collect();
         w.active = active;
         w
+    }
+
+    #[test]
+    fn a_run_that_ended_out_of_sight_is_unread_until_looked_at() {
+        let mut w = ws(&["C:/a", "C:/b"], 0);
+        let to = |w: &mut Workspace, i: usize, state: State, focused: bool| {
+            w.tabs[i].t.state = state;
+            w.attention(focused);
+            (w.tabs[0].unread, w.tabs[1].unread)
+        };
+        to(&mut w, 0, State::Running, true);
+        to(&mut w, 1, State::Running, true);
+        assert_eq!(to(&mut w, 0, State::Completed, true), (false, false), "the user saw it end");
+        assert_eq!(to(&mut w, 1, State::Completed, true), (false, true));
+        assert_eq!(to(&mut w, 1, State::Completed, true), (false, true), "still not read");
+        w.active = 1;
+        assert_eq!(to(&mut w, 1, State::Completed, false), (false, true), "Pier behind another window");
+        assert_eq!(to(&mut w, 1, State::Completed, true), (false, false), "looked at");
+        assert!(w.tabs[1].changed.is_some());
+    }
+
+    #[test]
+    fn a_project_is_listed_once_the_open_ones_first() {
+        let mut w = ws(&["C:/a", "C:/b", "C:/a"], 0);
+        w.recent = vec![r"c:\B\".into(), "C:/c".into()];
+        assert_eq!(w.folders(), ["C:/a", "C:/b", "C:/c"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn a_restore_waits_for_pi_in_a_folder_inside_or_around() {
+        let mut w = ws(&["C:/work", "C:/work/api", "C:/work-old"], 0);
+        for (working, waits) in [(1, [true, false, false]), (0, [false, true, false]), (2, [false, false, false])] {
+            (0..3).for_each(|i| w.tabs[i].t.state = if i == working { State::Running } else { State::Ready });
+            w.update(Instant::now());
+            assert_eq!([0, 1, 2].map(|i| w.tabs[i].folder_busy_elsewhere), waits, "Pi works in {}", w.tabs[working].folder.display());
+        }
     }
 
     fn active_folder(w: &Workspace) -> Option<String> {
@@ -261,18 +428,20 @@ mod tests {
         let mut w = ws(&["a", "b"], 0);
         w.tabs[0].t.state = State::Blocked;
         assert_eq!(w.attention(true), None, "the user is looking at tab a");
+        assert_eq!(w.attention(false), Some((Attention::Approval, 0)), "and leaves without an answer");
+        assert_eq!(w.attention(false), None, "told once");
 
         w.tabs[1].t.state = State::Completed;
         w.tabs[1].seen = State::Running;
         w.tabs[0].t.state = State::Running;
         w.tabs[0].seen = State::Running;
-        assert_eq!(w.attention(true), Some(Attention::RunEnded), "tab b is in the background");
+        assert_eq!(w.attention(true), Some((Attention::RunEnded, 1)), "tab b is in the background");
         assert_eq!(w.attention(true), None, "once per change");
 
         w.tabs[0].t.state = State::Blocked;
         w.tabs[1].t.state = State::Running;
         w.tabs[1].seen = State::Running;
-        assert_eq!(w.attention(false), Some(Attention::Approval), "window unfocused: even the active tab counts");
+        assert_eq!(w.attention(false), Some((Attention::Approval, 0)), "window unfocused: even the active tab counts");
     }
 
     #[test]
@@ -281,6 +450,7 @@ mod tests {
         assert!(!w.any_running());
         w.tabs[1].t.state = State::Blocked;
         assert!(w.any_running(), "waiting on an approval is still a run");
+        assert!(!w.any_at_work(), "but nothing to keep the PC awake for");
         w.tabs[1].t.state = State::Completed;
         assert!(!w.any_running());
     }
@@ -296,8 +466,188 @@ mod tests {
         assert!(w.open_files().contains(&canonical));
         lock(&w.closing).push(canonical.clone()); // what close() does while the Pi is still shutting down
         w.tabs.clear();
-        assert!(w.open_files().contains(&canonical), "Resume must not reopen it yet");
+        assert!(w.open_files().contains(&canonical), "must not be reopened yet");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_message_not_sent_comes_back_with_its_conversation() {
+        let root = std::env::temp_dir().join(format!("pier-ws-left-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let open = |w: &mut Workspace| {
+            let mut tab = Tab::offline(root.to_str().unwrap());
+            tab.t.session_file = Some(file.clone());
+            w.push(tab);
+            w.update(Instant::now());
+        };
+        let mut w = Workspace::new(vec![], root.join("recent.json"));
+        open(&mut w);
+        w.tabs[0].input = "half a mess".into();
+        w.update(Instant::now());
+        w.tabs[0].input = "half a message".into();
+        assert!(!w.loses(&w.tabs[0]));
+        w.close(0);
+        open(&mut w);
+        assert_eq!(w.tabs[0].input, "half a message", "closed and opened again");
+        drop(w);
+        let mut w = Workspace::new(vec![], root.join("recent.json"));
+        open(&mut w);
+        assert_eq!(w.tabs[0].input, "half a message", "Pier started again");
+        w.tabs[0].input.clear(); // sent
+        w.update(Instant::now());
+        drop(w);
+        assert!(Workspace::new(vec![], root.join("recent.json")).left.message(&std::fs::canonicalize(&file).unwrap()).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_message_pi_has_not_read_is_kept_when_its_conversation_closes() {
+        use crate::session::transcript::QueueItem;
+        let root = std::env::temp_dir().join(format!("pier-ws-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let tab = || {
+            let mut tab = Tab::offline(root.to_str().unwrap());
+            tab.t.session_file = Some(file.clone());
+            tab
+        };
+        let mut w = Workspace::new(vec![], root.join("recent.json"));
+        w.push(tab());
+        w.tabs[0].t.queue_draft = Some(vec![QueueItem { text: "taken back".into(), after: false }]);
+        w.tabs[0].t.queued = vec![QueueItem { text: "then the docs".into(), after: true }];
+        w.tabs[0].t.prompt_sent("pier-1".into(), Some(("and the tests".into(), vec![])));
+        w.tabs[0].input = "half a mess".into();
+        w.update(Instant::now());
+        assert!(!w.loses(&w.tabs[0]), "nothing to ask before closing it");
+        drop(w);
+        let mut w = Workspace::new(vec![], root.join("recent.json"));
+        w.push(tab());
+        assert_eq!(w.tabs[0].input, "taken back\nthen the docs\nand the tests\nhalf a mess");
+        drop(w);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn two_windows_agree_on_what_was_left() {
+        let root = std::env::temp_dir().join(format!("pier-ws-two-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let files: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| root.join(format!("{n}.jsonl"))).collect();
+        files.iter().for_each(|f| std::fs::write(f, "").unwrap());
+        let window = || Workspace::new(vec![], root.join("recent.json"));
+        let open = |w: &mut Workspace, file: &Path| {
+            let mut tab = Tab::offline(root.to_str().unwrap());
+            tab.t.session_file = Some(file.to_path_buf());
+            w.push(tab);
+            w.update(Instant::now());
+        };
+        let (mut one, mut two) = (window(), window());
+        open(&mut one, &files[0]);
+        one.tabs[0].input = "written in one".into();
+        one.close(0);
+        one.left.finish();
+        open(&mut two, &files[0]);
+        assert_eq!(two.tabs[0].input, "written in one", "the other window finds it");
+        two.tabs[0].input.clear(); // sent there
+        two.close(0);
+        two.left.finish();
+        open(&mut one, &files[0]);
+        assert_eq!(one.tabs[0].input, "", "not offered again once sent");
+
+        open(&mut one, &files[1]);
+        one.left.finish();
+        open(&mut two, &files[2]);
+        drop(two);
+        drop(one);
+        assert_eq!(window().last_time.len(), 2, "those of the window closed last");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_fork_leaves_no_message_with_the_original() {
+        let root = std::env::temp_dir().join(format!("pier-ws-fork-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let original = root.join("a.jsonl");
+        std::fs::write(&original, "").unwrap();
+        let mut w = Workspace::new(vec![], root.join("recent.json"));
+        w.tabs = vec![Tab::offline(root.to_str().unwrap())];
+        w.tabs[0].t.session_file = Some(original.clone());
+        let now = Instant::now();
+        w.update(now);
+        // Pi gives the message back first, and says which file the fork has a moment later.
+        w.tabs[0].input = "asked again".into();
+        w.update(now);
+        w.tabs[0].t.session_file = Some(root.join("fork.jsonl"));
+        w.update(now + std::time::Duration::from_secs(2));
+        assert!(w.left.message(&std::fs::canonicalize(&original).unwrap()).is_none());
+        assert_eq!(w.tabs[0].input, "asked again");
+        drop(w);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_conversations_open_when_pier_stopped_are_offered_until_one_is_opened() {
+        let root = std::env::temp_dir().join(format!("pier-ws-open-again-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let files: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| root.join(format!("{n}.jsonl"))).collect();
+        let open = |w: &mut Workspace, file: &Path| {
+            std::fs::write(file, "").unwrap();
+            let mut tab = Tab::offline(root.to_str().unwrap());
+            tab.t.session_file = Some(file.to_path_buf());
+            w.push(tab);
+            w.update(Instant::now());
+        };
+        let start = || Workspace::new(vec![], root.join("recent.json"));
+        let mut w = start();
+        files.iter().for_each(|f| open(&mut w, f));
+        drop(w);
+        let mut idle = start();
+        assert_eq!(idle.last_time, files.iter().map(|f| (root.clone(), f.clone())).collect::<Vec<_>>());
+        idle.update(Instant::now());
+        drop(idle);
+        std::fs::remove_file(&files[1]).unwrap();
+        let mut w = start();
+        assert_eq!(w.last_time.len(), 2, "kept by a window that opened nothing; the one deleted is not offered");
+        w.set_archived(&files[0], true);
+        assert_eq!(w.last_time.len(), 1, "nor one archived since");
+        w.set_archived(&files[0], false);
+        open(&mut w, &files[2]);
+        assert!(w.last_time.is_empty());
+        drop(w);
+        assert_eq!(start().last_time, [(root.clone(), files[2].clone())]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_last_conversation_closed_can_be_taken_back() {
+        let file = |name: &str| std::env::temp_dir().join(format!("pier-ws-closed-{name}-{}.jsonl", std::process::id()));
+        let copy = std::env::temp_dir().join(format!("pier-ws-closed-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&copy).unwrap();
+        let here = std::env::temp_dir();
+        let names = ["a", "b", "c", "d"];
+        let mut w = ws(&[here.to_str().unwrap(), here.to_str().unwrap(), here.to_str().unwrap(), copy.to_str().unwrap()], 0);
+        for (tab, name) in w.tabs.iter_mut().zip(names) {
+            std::fs::write(file(name), "").unwrap();
+            tab.t.session_file = Some(file(name));
+        }
+        // All let go: one still held by its Pi is not given back.
+        for closing in names.map(|_| w.close(0)) {
+            closing.join().unwrap();
+        }
+        std::fs::remove_file(file("c")).unwrap();
+        std::fs::remove_dir(&copy).unwrap();
+        let b = std::fs::canonicalize(file("b")).unwrap();
+        lock(&w.closing).push(b);
+        assert_eq!(w.take_closed(), None, "its Pi has not let go of it yet");
+        lock(&w.closing).clear();
+        assert_eq!(w.take_closed(), Some((here.clone(), file("b"))), "d's folder was discarded, c's file is gone");
+        assert_eq!(w.take_closed(), Some((here, file("a"))));
+        assert_eq!(w.take_closed(), None);
+        std::fs::remove_file(file("a")).unwrap();
+        std::fs::remove_file(file("b")).unwrap();
+        std::fs::remove_file(file("d")).unwrap();
     }
 
     #[test]
@@ -309,11 +659,19 @@ mod tests {
         assert_eq!(w.recent, std::slice::from_ref(&root));
         assert_eq!(w.active, 0);
 
-        // Resume lists the folder's sessions in the background; archiving hides one, next to recent.json.
-        let sessions_dir = sessions::dir_for(&root);
-        std::fs::create_dir_all(&sessions_dir).unwrap();
-        let file = sessions_dir.join(format!("pier-ws-{}.jsonl", std::process::id()));
-        std::fs::write(&file, r#"{"type":"message","message":{"role":"user","content":"find the zebra"}}"#).unwrap();
+        // The sessions of every project are listed in the background; archiving hides one, next to recent.json.
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        w.recent.push(other.clone());
+        let saved = |folder: &Path, text: &str| {
+            let dir = sessions::dir_for(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("pier-ws-{}.jsonl", std::process::id()));
+            std::fs::write(&file, format!(r#"{{"type":"message","message":{{"role":"user","content":"{text}"}}}}"#)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30)); // one after the other, by date
+            file
+        };
+        let (file, elsewhere) = (saved(&root, "find the zebra"), saved(&other, "a zebra too"));
         let settle = |w: &mut Workspace| {
             for _ in 0..100 {
                 w.update(Instant::now());
@@ -325,15 +683,20 @@ mod tests {
         };
         w.load_sessions(|| {});
         settle(&mut w);
-        assert_eq!(w.browser.sessions.len(), 1);
-        assert_eq!(w.browser.sessions[0].session.title, "find the zebra");
+        let listed: Vec<_> = w.browser.sessions.iter().map(|l| (l.session.title.as_str(), l.folder.as_path())).collect();
+        assert_eq!(listed, [("a zebra too", other.as_path()), ("find the zebra", root.as_path())], "each with its project");
         w.browser.search("ZEBRA", || {});
         settle(&mut w);
-        assert!(w.browser.found.as_ref().is_some_and(|(_, f)| f.contains_key(&file)));
+        assert!(w.browser.found.as_ref().is_some_and(|(_, f)| f.contains_key(&file) && f.contains_key(&elsewhere)));
+        w.browser.search("find", || {});
+        w.browser.stop_search();
+        settle(&mut w);
+        assert!(w.browser.found.is_none(), "the words changed: a part of the answer is not the answer");
         w.set_archived(&file, true);
         assert!(Archive::load(root.join("archived.json")).contains(&file), "saved next to recent.json");
         drop(w);
-        std::fs::remove_dir_all(&sessions_dir).unwrap();
+        std::fs::remove_dir_all(sessions::dir_for(&root)).unwrap();
+        std::fs::remove_dir_all(sessions::dir_for(&other)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

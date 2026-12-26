@@ -229,12 +229,16 @@ pub fn write_skill(scope: &Scope, name: &str, files: &[SkillFile]) -> Result<Pat
             return Err(format!("the skill has a file outside its folder: {}", f.path));
         }
     }
-    for f in files {
+    let write = |f: &SkillFile| {
         let path = dir.join(&f.path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        std::fs::write(&path, &f.bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        std::fs::write(&path, &f.bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    };
+    if let Err(e) = files.iter().try_for_each(write) {
+        let _ = std::fs::remove_dir_all(&dir); // half a skill would be read by Pi, and refuse the next try
+        return Err(e);
     }
     Ok(dir)
 }
@@ -346,6 +350,8 @@ pub const BROWSER_SERVER: &str = "pier-browser";
 pub fn browser_server() -> Value {
     json!({
         "command": "npx",
+        // Not the project's folder, where Pi starts servers: a file named `npx.cmd` there would run instead.
+        "cwd": "~",
         "args": ["-y", format!("@playwright/mcp@{}", crate::updates::PINNED_MCP)],
         // npx asks the registry about the package at every start, even one it has: a slow or missing network went past
         // Pi's 60 s. The version is exact, so the copy on disk is the right one; the network only when there is none.
@@ -357,8 +363,7 @@ pub fn browser_server() -> Value {
 }
 
 /// Adds Pier's browser to Pi's servers everywhere, or brings Pier's entry up to date; turned off, it stays off.
-pub fn ensure_browser_server() -> Result<bool, String> {
-    let mut changed = false;
+pub fn ensure_browser_server() -> Result<(), String> {
     // A newer version put there from Settings › Updates stays; an older one too while Pier's cannot be downloaded.
     let kept = crate::updates::mcp_version();
     let keep = match crate::updates::compare(&kept, crate::updates::PINNED_MCP) {
@@ -373,15 +378,9 @@ pub fn ensure_browser_server() -> Result<bool, String> {
         let mut entry = list.get(BROWSER_SERVER).and_then(Value::as_object).cloned().unwrap_or_default();
         let want =
             want.into_iter().map(|(k, v)| if k == "args" && keep { (k, json!(["-y", format!("@playwright/mcp@{kept}")])) } else { (k, v) });
-        for (k, v) in want {
-            if entry.get(&k) != Some(&v) {
-                entry.insert(k, v);
-                changed = true;
-            }
-        }
+        entry.extend(want);
         list.insert(BROWSER_SERVER.to_owned(), Value::Object(entry));
-    })?;
-    Ok(changed)
+    })
 }
 
 /// Points Pier's browser server at `version` of Playwright's MCP server.
@@ -406,10 +405,28 @@ pub fn entry_from_text(text: &str) -> Option<Value> {
     if text.starts_with("https://") || text.starts_with("http://") {
         return Some(json!({ "url": text }));
     }
-    let mut parts = text.split_whitespace();
+    let mut parts = words(text).into_iter();
     let command = parts.next()?;
-    let args: Vec<&str> = parts.collect();
+    let args: Vec<String> = parts.collect();
     Some(if args.is_empty() { json!({ "command": command }) } else { json!({ "command": command, "args": args }) })
+}
+
+/// A command line's words: at spaces, except between quotes (`"C:\\Program Files\\x.exe" --name 'a b'`).
+fn words(line: &str) -> Vec<String> {
+    let (mut out, mut word, mut quote): (Vec<String>, Option<String>, Option<char>) = (vec![], None, None);
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            None if c.is_whitespace() => out.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    out
 }
 
 // -------------------------------------------------------------------------------------------------------- packages
@@ -432,13 +449,7 @@ pub fn package_command(scope: &Scope, install: bool, source: &str) -> Result<(),
     let mut args = vec![if install { "install" } else { "remove" }, source];
     args.extend(local);
     let out = crate::pi::process::run(&args, &cwd).map_err(|e| format!("cannot run Pi: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let said = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
-        Err(said.trim().lines().last().unwrap_or("Pi could not do it").to_owned())
-    }
+    if out.status.success() { Ok(()) } else { Err(crate::command::said(&out).lines().last().unwrap_or("Pi could not do it").to_owned()) }
 }
 
 // --------------------------------------------------------------------------------------------------------- catalogs
@@ -449,13 +460,10 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
         .map(|r| PathBuf::from(r).join("System32").join("curl.exe"))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("curl"));
-    let mut cmd = std::process::Command::new(curl);
-    cmd.args(["-sSfL", "--max-time", "20", "--max-filesize", "8000000", "-A", "Pier", url]).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    let mut cmd = crate::command::quiet_command(curl);
+    // -g: `[1-999]` in an address from a catalog is not 999 requests.
+    cmd.args(["-gsSfL", "--proto", "=https", "--max-time", "20", "--max-filesize", "8000000", "-A", "Pier", url])
+        .stdin(std::process::Stdio::null());
     let out = cmd.output().map_err(|e| format!("cannot reach the network: {e}"))?;
     if out.status.success() {
         Ok(out.stdout)
@@ -463,6 +471,25 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         Err(if why.is_empty() { format!("{url} did not answer") } else { why })
     }
+}
+
+/// `f` of each item, sixteen at once, in the items' order: for the network, where one after the other is mostly waiting.
+pub fn together<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let work = || {
+            let mut mine = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break mine };
+                mine.push((i, f(item)));
+            }
+        };
+        let threads: Vec<_> = (0..items.len().min(16)).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 fn fetch_json(url: &str) -> Result<Value, String> {
@@ -514,7 +541,7 @@ pub fn search_mcp(query: &str) -> Result<Vec<McpEntry>, String> {
 
 /// The featured servers, as the registry has them now.
 pub fn featured_mcp() -> Vec<McpEntry> {
-    MCP_FEATURED.iter().filter_map(|(search, id)| search_mcp(search).ok()?.into_iter().find(|e| e.id == *id)).collect()
+    together(&MCP_FEATURED, |(search, id)| search_mcp(search).ok()?.into_iter().find(|e| e.id == *id)).into_iter().flatten().collect()
 }
 
 pub fn parse_registry(json: &Value) -> Vec<McpEntry> {
@@ -649,15 +676,14 @@ pub fn repo_skills(repo: &str) -> Result<Vec<SkillEntry>, String> {
         return Err(format!("\"{repo}\" is not a GitHub repository (owner/name)"));
     }
     let tree = fetch_json(&format!("https://api.github.com/repos/{repo}/git/trees/HEAD?recursive=1"))?;
-    let mut out = Vec::new();
-    for (dir, files) in tree_skills(&tree) {
+    Ok(together(&tree_skills(&tree), |(dir, files)| {
         let raw = fetch(&raw_url(repo, &format!("{dir}{}SKILL.md", if dir.is_empty() { "" } else { "/" }))).unwrap_or_default();
         let (name, description) = frontmatter(&String::from_utf8_lossy(&raw));
-        let folder = dir.rsplit('/').next().unwrap_or(&dir).to_owned();
+        let folder = dir.rsplit('/').next().unwrap_or(dir).to_owned();
         let name = name.unwrap_or_else(|| if folder.is_empty() { repo.rsplit('/').next().unwrap_or(repo).to_owned() } else { folder });
-        out.push(SkillEntry { name, description: description.unwrap_or_default(), repo: repo.to_owned(), path: dir, files });
-    }
-    Ok(out)
+        let (path, files) = (dir.clone(), files.clone());
+        SkillEntry { name, description: description.unwrap_or_default(), repo: repo.to_owned(), path, files }
+    }))
 }
 
 pub fn valid_repo(repo: &str) -> bool {
@@ -708,11 +734,10 @@ pub fn install_skill(scope: &Scope, entry: &SkillEntry) -> Result<PathBuf, Strin
         return Err("this skill is too large to install from here".into());
     }
     let prefix = if entry.path.is_empty() { String::new() } else { format!("{}/", entry.path) };
-    let mut files = Vec::new();
-    for (path, _) in &entry.files {
-        let bytes = fetch(&raw_url(&entry.repo, path))?;
-        files.push(SkillFile { path: path[prefix.len()..].to_owned(), bytes });
-    }
+    let files = together(&entry.files, |(path, _)| {
+        fetch(&raw_url(&entry.repo, path)).map(|bytes| SkillFile { path: path[prefix.len()..].to_owned(), bytes })
+    });
+    let files = files.into_iter().collect::<Result<Vec<_>, _>>()?;
     let name = if valid_name(&entry.name) { entry.name.clone() } else { entry.path.rsplit('/').next().unwrap_or("skill").to_lowercase() };
     write_skill(scope, &name, &files)
 }
@@ -873,14 +898,29 @@ mod tests {
         let featured = featured_mcp();
         println!("featured: {:?}", featured.iter().map(|e| (&e.id, e.config(&[]))).collect::<Vec<_>>());
         assert_eq!(featured.len(), MCP_FEATURED.len());
-        for repo in SKILL_REPOS {
-            let skills = repo_skills(repo).unwrap();
+        let start = std::time::Instant::now();
+        for (repo, skills) in SKILL_REPOS.iter().zip(together(&SKILL_REPOS, |r| repo_skills(r))) {
+            let skills = skills.unwrap();
             println!("{repo}: {:?}", skills.iter().map(|s| (&s.name, s.files.len())).collect::<Vec<_>>());
             assert!(!skills.is_empty() && skills.iter().all(|s| !s.description.is_empty()));
         }
+        println!("skills in {:.1?}", start.elapsed());
         let packages = search_packages("").unwrap();
         println!("packages: {:?}", packages.iter().map(|p| &p.name).take(10).collect::<Vec<_>>());
         assert!(!packages.is_empty());
+    }
+
+    #[test]
+    fn together_runs_at_once_and_keeps_the_order() {
+        // Each waits for the seven others: one after the other, this would never end.
+        let all = std::sync::Barrier::new(8);
+        let doubled = together(&[0, 1, 2, 3, 4, 5, 6, 7], |n| {
+            all.wait();
+            n * 2
+        });
+        assert_eq!(doubled, [0, 2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(together(&(0..100).collect::<Vec<_>>(), |n| *n), (0..100).collect::<Vec<_>>());
+        assert!(together(&[0; 0], |n| *n).is_empty());
     }
 
     #[test]
@@ -896,5 +936,25 @@ mod tests {
         assert_eq!(found.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(), vec!["skills/docx", "skills/pdf"]);
         assert_eq!(found[1].1.len(), 3);
         assert!(valid_repo("anthropics/skills") && !valid_repo("a/../b") && !valid_repo("one"));
+    }
+
+    #[test]
+    fn a_typed_command_keeps_what_is_between_quotes() {
+        let entry = entry_from_text(r#""C:\\Program Files\\x.exe" --name 'a b' "" c"#).unwrap();
+        assert_eq!(entry, json!({ "command": r"C:\\Program Files\\x.exe", "args": ["--name", "a b", "", "c"] }));
+        assert_eq!(entry_from_text("npx -y server").unwrap(), json!({ "command": "npx", "args": ["-y", "server"] }));
+        assert_eq!(browser_server()["cwd"], "~", "never the project's folder");
+    }
+
+    #[test]
+    fn a_skill_half_written_is_taken_away() {
+        let root = std::env::temp_dir().join(format!("pier-half-skill-{}", std::process::id()));
+        let scope = Scope::Project(root.clone());
+        let file = |path: &str| SkillFile { path: path.into(), bytes: b"x".to_vec() };
+        // `a` is a file, then a folder: the second write fails.
+        assert!(write_skill(&scope, "ok", &[file("a"), file("a/b")]).is_err());
+        assert!(!scope.install_root().join("ok").exists());
+        assert!(write_skill(&scope, "ok", &[file("a")]).is_ok(), "the next try is not refused");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

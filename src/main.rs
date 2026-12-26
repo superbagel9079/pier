@@ -27,8 +27,7 @@ fn main() -> eframe::Result {
         let viewport = eframe::egui::ViewportBuilder::default()
             .with_decorations(false)
             .with_transparent(see_through)
-            // Below this, a conversation's composer and a page's bar no longer fit.
-            .with_min_inner_size([640.0, 420.0]);
+            .with_min_inner_size(app::MIN_SIZE);
         let mut options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
         pier::diag::info(pier::diag::Source::Pier, format!("window: {renderer:?}, see-through {see_through}"));
         // One frame queued, not two: what the hand does shows a frame sooner (Pier's frames are light). Through
@@ -71,12 +70,16 @@ fn main() -> eframe::Result {
     // OpenGL uses less RAM but froze a whole PC on resize (Intel Arc driver): fallback, the setting, or PIER_RENDERER=glow.
     let glow = settings.renderer == pier::settings::Renderer::OpenGl;
     if glow || std::env::var("PIER_RENDERER").is_ok_and(|r| r.eq_ignore_ascii_case("glow")) {
-        return run(Renderer::Glow);
+        let closed = run(Renderer::Glow);
+        pier::updates::at_exit();
+        return closed;
     }
     // wgpu is built with DirectX 12 only; GPUs without it fall back to egui's OpenGL 2.0 renderer.
-    run(Renderer::Wgpu).or_else(|e| {
+    let closed = run(Renderer::Wgpu).or_else(|e| {
         eprintln!("wgpu renderer failed ({e}); falling back to OpenGL");
         pier::diag::error(pier::diag::Source::Pier, format!("DirectX 12 did not start ({e}): OpenGL instead"));
         run(Renderer::Glow)
-    })
+    });
+    pier::updates::at_exit();
+    closed
 }

@@ -1,4 +1,5 @@
-//! Tool approvals: the queue of confirm dialogs from Pier's extension, answered by the user, by expiry, or dropped.
+//! Tool approvals: the queue of confirm dialogs from Pier's extension, answered by the user, by expiry, or dropped. The
+//! questions of other extensions wait in it too.
 
 use super::{Kind, Transcript};
 use crate::pi::protocol::Command;
@@ -55,11 +56,22 @@ pub struct Connect {
     pub reason: String,
 }
 
-/// A tool call waiting for the user's decision.
+/// What an extension's question takes for an answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    /// One of these.
+    Choice(Vec<String>),
+    /// Words: `hint` in the empty field, `start` already written, on several `lines` or one.
+    Words { hint: String, start: String, lines: bool },
+}
+
+/// A tool call waiting for the user's decision, or an extension's question (`ask`) for an answer.
 #[derive(Debug, Clone)]
 pub struct Approval {
     pub id: String,
     pub title: String,
+    /// `Some`: a question, answered by `answer_with`; it is never allowed.
+    pub ask: Option<Ask>,
     /// The tool, when Pier's extension asks (`None` for another extension's confirm dialog).
     pub tool: Option<String>,
     /// What the user reads to decide: the command, the path next to a diff, or all the arguments.
@@ -77,8 +89,6 @@ pub struct Approval {
     pub front_since: Instant,
     /// Unified diff preview of a write or edit, computed by the extension before anything changes.
     pub diff: Option<String>,
-    /// Lines added and removed in `diff`, counted once.
-    pub diff_counts: (usize, usize),
     /// Why a shell command looks dangerous, one reason per pattern found (a hint, not a guarantee).
     pub risks: Vec<String>,
     /// What "always allow" would add to the allowlist; `None` when this command can never be allowlisted.
@@ -90,8 +100,19 @@ pub struct Approval {
 }
 
 fn outside_warning(targets: &[String], guessed: bool) -> String {
-    let how = if guessed { " (possibly, from the command text)" } else { "" };
-    format!("Outside the working folder{how}: {}", targets.join(", "))
+    let what = if guessed { "May touch files outside the project" } else { "Outside the project" };
+    format!("{what}: {}", targets.join(", "))
+}
+
+/// A tool call in a line: a command as it is, a file's tool with its path, another tool by its name (its arguments are
+/// on its step). `detail`: the command, the path, or all the arguments as JSON.
+pub(super) fn call_in_words(tool: &str, detail: &str) -> String {
+    let first = detail.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    match tool {
+        "bash" | "powershell" if !first.is_empty() => first.to_owned(),
+        "write" | "edit" => format!("{tool} {}", super::tool_summary(&format!("{tool} {detail}")).1),
+        _ => tool.to_owned(),
+    }
 }
 
 impl Transcript {
@@ -111,14 +132,13 @@ impl Transcript {
         };
         // Bounded like an edit's patch: the extension already cuts at 3000 lines, another sender may not.
         let diff = diff.map(|d| diff::cap_lines(d, super::PATCH_MAX_LINES));
-        let diff_counts = diff.as_deref().map(diff::counts).unwrap_or_default();
         // The journal keeps what was asked and how big the change is, not the diff (it can hold a file's old content).
         self.journal.push(Record::ApprovalRequested {
             id: id.to_owned(),
             title: title.to_owned(),
             detail: message.clone(),
             outside: outside.clone(),
-            changes: diff.as_ref().map(|_| format!("+{} -{}", diff_counts.0, diff_counts.1)),
+            changes: diff.as_deref().map(diff::counts).map(|(added, removed)| format!("+{added} -{removed}")),
             risks: risks.clone(),
             timeout_ms: timeout,
         });
@@ -127,6 +147,7 @@ impl Transcript {
         self.approvals.push_back(Approval {
             id: id.to_owned(),
             title: title.to_owned(),
+            ask: None,
             tool,
             message,
             outside,
@@ -136,7 +157,6 @@ impl Transcript {
             deadline,
             front_since,
             diff,
-            diff_counts,
             risks,
             allow_as,
             connect,
@@ -149,15 +169,30 @@ impl Transcript {
         }
     }
 
+    /// An extension's question, in the same queue.
+    pub(super) fn request_answer(&mut self, id: &str, title: &str, ask: Ask, timeout: Option<u64>, at: Instant) {
+        self.request_approval(id, title, "", timeout, at);
+        if let Some(a) = self.approvals.back_mut() {
+            a.ask = Some(ask);
+        }
+    }
+
+    /// Answers question `id`, only if it is the one shown.
+    pub fn answer_with(&mut self, id: &str, value: String) {
+        if self.approvals.front().is_some_and(|a| a.id == id && a.ask.is_some()) {
+            self.resolve(Command::answer_dialog(id, value), false, "Answered", "answered");
+        }
+    }
+
     /// Answers approval `id`, only if it is the one shown (the front of the queue). Returns whether it was answered.
     pub fn answer(&mut self, id: &str, approved: bool) -> bool {
-        if self.approvals.front().is_none_or(|a| a.id != id) {
-            return false;
-        }
-        if approved {
-            self.resolve(true, "allowed", "allowed");
+        let Some(a) = self.approvals.front().filter(|a| a.id == id) else { return false };
+        if a.ask.is_some() {
+            self.resolve(Command::cancel_dialog(id), false, "Skipped", "refused");
+        } else if approved {
+            self.resolve(Command::confirm(id, true), true, "Allowed", "allowed");
         } else {
-            self.resolve(false, "denied", "refused");
+            self.resolve(Command::confirm(id, false), false, "Denied", "refused");
         }
         true
     }
@@ -169,30 +204,89 @@ impl Transcript {
 
     /// Refuses the oldest approval once its deadline has passed (Pi refuses it on its side too).
     pub fn expire(&mut self, now: Instant) {
-        if self.approvals.front().and_then(|a| a.deadline).is_some_and(|d| now >= d) {
-            self.resolve(false, "denied (timed out)", "expired");
+        let Some(a) = self.approvals.front().filter(|a| a.deadline.is_some_and(|d| now >= d)) else { return };
+        let (command, verdict) = match a.ask {
+            Some(_) => (Command::cancel_dialog(&a.id), "No answer in time"),
+            None => (Command::confirm(&a.id, false), "Denied, no answer in time"),
+        };
+        self.resolve(command, false, verdict, "expired");
+    }
+
+    /// The entries since the last message, the newest first.
+    fn this_run(&self) -> impl Iterator<Item = &super::Entry> {
+        self.entries.iter().rev().take_while(|e| e.kind != Kind::User)
+    }
+
+    /// Whether Pi goes on without the user: at work, or some of its agents or tools are while an agent waits for an
+    /// answer. (Pi itself asks for all its calls first, then runs them together: nothing runs while it waits.)
+    pub fn works(&self) -> bool {
+        let busy = |e: &super::Entry| match &e.agents {
+            Some(call) => call.running(),
+            None => usize::from(e.kind == Kind::Tool && e.ok.is_none()),
+        };
+        let agents_ask = || self.approvals.iter().all(|a| a.agent.is_some());
+        self.state == State::Running
+            || self.state == State::Blocked && agents_ask() && self.this_run().map(busy).sum::<usize>() > self.approvals.len()
+    }
+
+    /// Takes away what an agent asked before it ended (stopped, crashed): nobody waits for the answer, and it would hide
+    /// the requests behind it.
+    pub(super) fn drop_ended_agents(&mut self) {
+        let going = |name: &str| {
+            self.this_run().filter_map(|e| e.agents.as_ref()).flat_map(|c| &c.agents).any(|a| a.status.is_going() && a.name == name)
+        };
+        let ended: Vec<bool> = self.approvals.iter().map(|a| a.agent.as_deref().is_some_and(|name| !going(name))).collect();
+        if !ended.contains(&true) {
+            return;
+        }
+        let front = self.approvals.front().map(|a| a.id.clone());
+        let mut ended = ended.into_iter();
+        let (gone, kept) = std::mem::take(&mut self.approvals).into_iter().partition(|_| ended.next() == Some(true));
+        self.approvals = gone;
+        self.drop_approvals(true);
+        self.approvals = kept;
+        if self.approvals.front().map(|a| &a.id) != front.as_ref() {
+            self.next_request();
         }
     }
 
-    fn resolve(&mut self, approved: bool, verdict: &str, decision: &'static str) {
+    fn resolve(&mut self, command: Command, approved: bool, verdict: &str, decision: &'static str) {
         let Some(a) = self.approvals.pop_front() else { return };
-        self.outbox.push(Command::confirm(&a.id, approved));
+        self.outbox.push(command);
         self.journal.push(Record::ApprovalDecided { id: a.id.clone(), decision });
         // Allowed: a tag on its step, folded with it; only refusals stay in sight as a line.
         let tagged = approved && a.tool.as_deref().is_some_and(|tool| self.tag_allowed(tool, "allowed by you"));
         if !tagged {
-            let notice = match &a.tool {
-                Some(tool) => format!("{tool}: {verdict}"),
-                None => format!("{} → {verdict}", a.title), // another extension's dialog: its own title
+            // Another extension's dialog: the first line of its title.
+            let what = match a.tool.as_deref() {
+                Some(tool) => call_in_words(tool, &a.message),
+                None => a.title.trim().lines().next().unwrap_or_default().to_owned(),
             };
-            self.push(Kind::Notice, notice);
+            self.push(Kind::Notice, super::cap(format!("{verdict}: {what}")));
         }
-        if let Some(next) = self.approvals.front_mut() {
-            next.front_since = Instant::now();
+        self.next_request();
+    }
+
+    /// The front of the queue has gone: the next one shows, or Pi goes on.
+    fn next_request(&mut self) {
+        match self.approvals.front_mut() {
+            Some(next) => next.front_since = Instant::now(),
+            None if self.state == State::Blocked => self.state = self.blocked_from.take().unwrap_or(State::Running),
+            None => {}
         }
-        if self.approvals.is_empty() && self.state == State::Blocked {
-            self.state = self.blocked_from.take().unwrap_or(State::Running);
+    }
+
+    /// Cancels what a command asked outside a run: it has ended. What waits in a run stays.
+    pub(super) fn drop_outside_run(&mut self) {
+        if self.state == State::Blocked && self.blocked_from.is_some_and(|s| !s.is_running()) {
+            self.drop_all_asked();
         }
+    }
+
+    /// Cancels all that waits for the user, who stops Pi: a dialog would hold Pi until it is answered.
+    pub(crate) fn drop_all_asked(&mut self) {
+        self.drop_approvals(true);
+        self.next_request();
     }
 
     /// `answer_pi`: tell Pi too, in case some dialog still waits (not when Pi is gone).

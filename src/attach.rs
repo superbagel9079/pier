@@ -63,6 +63,17 @@ impl Attached {
         Self { name, folder }
     }
 
+    /// By its whole path, for a message whose project is not settled yet (see `within`).
+    pub fn whole(path: &Path, folder: bool) -> Self {
+        let name = path.to_string_lossy().into_owned();
+        Self { name: if folder { name + "/" } else { name }, folder }
+    }
+
+    /// The same file, named from `project` when it is in it.
+    pub fn within(&self, project: &Path) -> Self {
+        Self::new(Path::new(&self.name), project, self.folder)
+    }
+
     /// `@path`, quoted when it has a space.
     pub fn mention(&self) -> String {
         if self.name.contains(char::is_whitespace) { format!("@\"{}\"", self.name) } else { format!("@{}", self.name) }
@@ -71,6 +82,45 @@ impl Attached {
     /// Its last part, for its chip: `main.rs`, `docs`.
     pub fn short(&self) -> &str {
         self.name.trim_end_matches('/').rsplit(['/', '\\']).next().unwrap_or(&self.name)
+    }
+}
+
+/// Images being made ready (read, encoded) on threads of their own, and where they arrive.
+pub struct Preparing {
+    left: usize,
+    tx: std::sync::mpsc::Sender<Result<Image, String>>,
+    rx: std::sync::mpsc::Receiver<Result<Image, String>>,
+}
+
+impl Default for Preparing {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self { left: 0, tx, rx }
+    }
+}
+
+impl Preparing {
+    pub fn add(&mut self, prepare: impl FnOnce() -> Result<Image, String> + Send + 'static) {
+        self.left += 1;
+        let ready = self.tx.clone();
+        std::thread::spawn(move || {
+            // Always an answer, even if preparing panics: the count would stay up, refusing every send and repainting.
+            let prepared =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare)).unwrap_or_else(|_| Err("cannot read the image".into()));
+            let _ = ready.send(prepared);
+        });
+    }
+
+    /// The next one made ready since last time.
+    pub fn ready(&mut self) -> Option<Result<Image, String>> {
+        let image = self.rx.try_recv().ok()?;
+        self.left -= 1;
+        Some(image)
+    }
+
+    /// How many are still being made ready.
+    pub fn left(&self) -> usize {
+        self.left
     }
 }
 
@@ -85,6 +135,12 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// A picture Pi can be sent (by its extension).
+pub fn is_picture(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str())
+}
+
 fn too_big(name: &str, bytes: usize) -> String {
     format!("{name}: {} MB, more than {} MB", bytes / (1024 * 1024), MAX_BYTES / (1024 * 1024))
 }
@@ -96,7 +152,7 @@ impl Image {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        let name = crate::text::file_name(path);
         let size = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
         if size > MAX_BYTES as u64 {
             return Err(too_big(&name, size as usize));
@@ -124,10 +180,31 @@ impl Image {
 /// end Pier.
 const SIDE_MAX: u32 = 8192;
 
+/// An SVG drawn from what it holds alone (never a file or a server it names), and no wider or taller than the graphics
+/// card takes once drawn at the screen's scale (4 at most).
+fn safe_svg(bytes: &[u8]) -> Option<Vec<u8>> {
+    use resvg::usvg;
+    let mut options = usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = usvg::Tree::from_data(bytes, &options).ok()?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let svg = tree.to_string(&usvg::WriteOptions::default());
+    let fit = (SIDE_MAX as f32 / 4.0 / w.max(h)).min(1.0);
+    let inside = svg.find("<svg")? + 4;
+    let end = inside + svg[inside..].find('>')?;
+    // The tree as written back has its width and height alone on the first tag.
+    let size = format!(r#" width="{}" height="{}" viewBox="0 0 {w} {h}""#, (w * fit).max(1.0), (h * fit).max(1.0));
+    let names = r#" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#;
+    Some(format!("<svg{size}{names}{}", &svg[end..]).into_bytes())
+}
+
 /// A picture file's bytes, made smaller when it is too wide or tall to draw (a whole page's screenshot).
 pub fn drawable(bytes: Vec<u8>) -> Vec<u8> {
     let read = || image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok();
-    let Some((w, h)) = read().and_then(|r| r.into_dimensions().ok()) else { return bytes }; // an SVG: drawn to size
+    let Some((w, h)) = read().and_then(|r| r.into_dimensions().ok()) else {
+        // Nothing drawn, rather than something that ends Pier or calls a server.
+        return safe_svg(&bytes).unwrap_or_default();
+    };
     if w <= SIDE_MAX && h <= SIDE_MAX {
         return bytes;
     }
@@ -225,7 +302,6 @@ mod tests {
         assert_eq!(size(&drawable(png(100, 9000))), (91, SIDE_MAX));
         let small = png(10, 10);
         assert_eq!(drawable(small.clone()), small, "as it is");
-        assert_eq!(drawable(b"<svg/>".to_vec()), b"<svg/>");
     }
 
     #[test]
@@ -285,5 +361,25 @@ mod tests {
         std::fs::write(&fake, "just text").unwrap();
         assert!(Image::from_file(&fake).unwrap_err().contains("not a PNG"), "the content decides, not the extension");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_svg_too_big_or_naming_another_file_is_made_safe() {
+        let svg = |w: u32, h: u32, body: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}">{body}</svg>"#
+            )
+        };
+        let shape = r#"<rect width="10" height="10" fill="red"/>"#;
+        let safe = String::from_utf8(drawable(svg(40_000, 20, shape).into())).unwrap();
+        let tree = resvg::usvg::Tree::from_str(&safe, &Default::default()).unwrap();
+        assert_eq!((tree.size().width(), tree.size().height().round()), (2048.0, 1.0), "drawn on a 4x screen it fits: {safe}");
+        let picture = std::env::temp_dir().join(format!("pier-svg-{}.png", std::process::id()));
+        image::RgbaImage::new(4, 4).save(&picture).unwrap();
+        let named = svg(50, 50, &format!(r#"{shape}<image width="9" height="9" xlink:href="{}"/>"#, picture.display()));
+        let safe = String::from_utf8(drawable(named.into())).unwrap();
+        assert!(safe.contains("path") && !safe.contains("<image"), "{safe}");
+        assert!(drawable(b"not a picture".to_vec()).is_empty());
+        std::fs::remove_file(&picture).unwrap();
     }
 }

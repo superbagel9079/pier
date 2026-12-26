@@ -27,12 +27,23 @@ const MIN_W: f32 = 340.0;
 const MIN_H: f32 = 220.0;
 
 impl Node {
-    /// Each pane at least MIN_W across and MIN_H down in `room` (halves where even that does not fit).
+    /// The least room for every pane in it: MIN_W across and MIN_H down each.
+    fn least(&self) -> Vec2 {
+        match self {
+            Node::Leaf(_) => vec2(MIN_W, MIN_H),
+            Node::Split { across, a, b, .. } => {
+                let (a, b) = (a.least(), b.least());
+                if *across { vec2(a.x + b.x, a.y.max(b.y)) } else { vec2(a.x.max(b.x), a.y + b.y) }
+            }
+        }
+    }
+
+    /// Each pane at least MIN_W across and MIN_H down in `room` (shared alike where even that does not fit).
     fn fit(&mut self, room: Vec2) {
         if let Node::Split { across, ratio, a, b } = self {
-            let span = if *across { room.x } else { room.y };
-            let least = ((if *across { MIN_W } else { MIN_H }) / span.max(1.0)).min(0.5);
-            *ratio = ratio.clamp(least, 1.0 - least);
+            let (la, lb) = (a.least(), b.least());
+            let (span, la, lb) = if *across { (room.x, la.x, lb.x) } else { (room.y, la.y, lb.y) };
+            *ratio = if la + lb > span { la / (la + lb) } else { ratio.min(1.0 - lb / span).max(la / span) };
             let (ra, rb) = if *across {
                 (vec2(room.x * *ratio, room.y), vec2(room.x * (1.0 - *ratio), room.y))
             } else {
@@ -45,16 +56,8 @@ impl Node {
 
     /// Whether `room` is too small for this layout's panes side by side or above one another.
     fn cramped(&self, room: Vec2) -> bool {
-        match self {
-            Node::Leaf(_) => false,
-            Node::Split { across, a, b, .. } => {
-                let (span, least) = if *across { (room.x, MIN_W * 0.8) } else { (room.y, MIN_H * 0.8) };
-                span < 2.0 * least || {
-                    let half = if *across { vec2(room.x / 2.0, room.y) } else { vec2(room.x, room.y / 2.0) };
-                    a.cramped(half) || b.cramped(half)
-                }
-            }
-        }
+        let least = self.least() * 0.8;
+        matches!(self, Node::Split { .. }) && (room.x < least.x || room.y < least.y)
     }
 }
 
@@ -309,7 +312,7 @@ pub struct Ghost {
 }
 
 /// How long a let-go ghost takes to settle and fade.
-const SETTLE: f32 = 0.18;
+const SETTLE: f32 = motion::MOVE;
 
 impl Ghost {
     /// Taken from `from` at `pointer`, drawn `size` big and held at the same place in proportion.
@@ -343,7 +346,7 @@ impl Ghost {
                 if p >= 1.0 || motion::reduced() {
                     return None;
                 }
-                (to, 1.0 - motion::ease_out(p))
+                (to, 1.0 - motion::eased(p))
             }
             None => (pointer.map_or(self.pos, |p| p - self.grab), 1.0),
         };
@@ -463,6 +466,11 @@ fn on_screen(room: Rect, share: Rect) -> Rect {
     Rect::from_min_max(pos2(x(share.min.x), y(share.min.y)), pos2(right, bottom))
 }
 
+/// The id of the line, dragged to resize, of the cut at `path`.
+fn cut_id(path: &[bool]) -> egui::Id {
+    egui::Id::NULL.with(("pane cut", path.to_vec()))
+}
+
 /// A pane's share as it moves to `to` over `secs`.
 fn glided(ctx: &egui::Context, id: u64, to: Rect, secs: f32) -> Rect {
     let g = |k: &str, v: f32| motion::glide(ctx, egui::Id::NULL.with(("pane share", id, k)), v, secs);
@@ -543,13 +551,19 @@ impl PierApp {
     pub(super) fn open_in_pane(&mut self, id: u64, zone: Zone) {
         let base = self.layout();
         self.panes = Some(base.dropped(id, self.pane_focus_id(), zone));
-        (self.file_shown, self.new_page) = (None, None); // the panes show, not what covered them
+        self.uncover();
+        self.show_lone(id);
+    }
+
+    /// The pane to show when there is room for one only: the one asked for last.
+    pub(super) fn show_lone(&mut self, id: u64) {
+        self.lone = Some((id, self.pane_focus_id()));
     }
 
     /// A browser tab shown: beside the active conversation, on its right (in the last pane when four show already).
     pub(super) fn show_browser(&mut self, id: u64) {
-        self.file_shown = None;
-        self.new_page = None;
+        self.uncover();
+        self.show_lone(id);
         if self.ws.tabs.is_empty() || self.in_pane(id) {
             return;
         }
@@ -564,9 +578,19 @@ impl PierApp {
         }
     }
 
+    /// Pi asked for the browser: its tab is there, and what the user is on stays. The pane opens in `show_panes`.
+    pub(super) fn browser_for_pi(&mut self) {
+        if self.ws.tabs.is_empty() {
+            return;
+        }
+        let page = self.browsers.open_for_pi();
+        self.browser_due = self.ws.tabs.iter().find(|t| super::browser::driving(t)).map(|t| (t.id, page));
+    }
+
     /// A new browser tab, beside the active conversation, its address field ready to type in.
-    pub(super) fn new_browser(&mut self, ctx: &egui::Context, url: &str) {
-        let id = self.browsers.open(ctx, url);
+    pub(super) fn new_browser(&mut self, ctx: &egui::Context) {
+        let id = self.browsers.open("");
+        ctx.memory_mut(|m| m.request_focus(super::browser::address_id(id)));
         self.show_browser(id);
     }
 
@@ -591,7 +615,7 @@ impl PierApp {
         let files = self.files.iter().map(|f| Shown {
             id: file_id(&f.path),
             title: f.name(),
-            icon: if super::files_view::is_markdown(&f.path) { icons::FILE_TEXT } else { icons::FILE_CODE },
+            icon: super::files_view::file_icon(&f.path),
             dot: None,
         });
         let pages = self.browsers.pages.iter().map(|p| Shown { id: p.id, title: p.title(), icon: icons::GLOBE, dot: None });
@@ -604,6 +628,14 @@ impl PierApp {
 
     fn file_index(&self, id: u64) -> Option<usize> {
         self.files.iter().position(|f| file_id(&f.path) == id)
+    }
+
+    /// Makes the conversation `id` the active one, in its pane; a file or a page leaves things as they are.
+    fn focus_tab(&mut self, id: u64) {
+        if let Some(i) = self.ws.tabs.iter().position(|t| t.id == id) {
+            self.ws.active = i;
+            self.pane_focus = id;
+        }
     }
 
     fn pane_focus_id(&self) -> u64 {
@@ -657,13 +689,21 @@ impl PierApp {
             let n = self.ws.tabs.len();
             ids.extend((1..n).map(|k| self.ws.tabs[(self.ws.active + k) % n].id).filter(|id| !ids.contains(id)).collect::<Vec<_>>());
             self.panes = Some(preset.build(&ids));
-            (self.file_shown, self.new_page) = (None, None);
+            self.uncover();
         }
     }
 
     /// The conversations in their panes, and what is being moved between them.
     pub(super) fn show_panes(&mut self, ui: &mut egui::Ui) {
         self.sync_panes();
+        let active = self.pane_focus_id();
+        if let Some((_, page)) = self.browser_due.take_if(|(conversation, _)| *conversation == active)
+            && self.browsers.index(page).is_some()
+            && !self.in_pane(page)
+        {
+            // Four panes stay as they are: the page then waits in its tab.
+            self.panes = Some(self.layout().dropped(page, active, Zone::Right));
+        }
         let ctx = ui.ctx().clone();
         let room = ui.available_rect_before_wrap();
         let base = self.layout();
@@ -689,10 +729,7 @@ impl PierApp {
                 let mut landed = Vec::new();
                 after.shares(UNIT, &mut landed);
                 let to = landed.iter().find(|(x, _)| *x == id).map(|(_, s)| on_screen(room, *s));
-                if let Some(i) = self.ws.tabs.iter().position(|t| t.id == id) {
-                    self.ws.active = i;
-                    self.pane_focus = id;
-                }
+                self.focus_tab(id);
                 self.panes = Some(after);
                 if let (Some(lift), Some(to)) = (self.lift.as_mut(), to) {
                     let at = to.center() - lift.ghost.size / 2.0;
@@ -702,31 +739,50 @@ impl PierApp {
             }
         }
         let mut shown = plan.clone().unwrap_or_else(|| self.layout());
-        // Too little room for the panes side by side: the active one alone, the others wait in their tabs.
-        if plan.is_none() && shown.cramped(room.size()) {
+        // Too little room for the panes side by side: one alone (the last asked for, else the active one), its head
+        // still there to choose another; the others wait in their tabs too.
+        let heads = shown.leaves().len() > 1;
+        let cramped = plan.is_none() && shown.cramped(room.size());
+        if cramped {
             let leaves = shown.leaves();
             let active = self.pane_focus_id();
-            shown = Node::Leaf(if leaves.contains(&active) { active } else { leaves[0] });
+            // An approval shows on its conversation only: it comes back in front while one waits.
+            let waits = self.ws.active_tab().is_some_and(|t| !t.t.approvals().is_empty());
+            let asked = self.lone.filter(|(id, when)| !waits && *when == active && leaves.contains(id)).map(|(id, _)| id);
+            shown = Node::Leaf(asked.unwrap_or(if leaves.contains(&active) { active } else { leaves[0] }));
         }
         shown.fit(room.size());
         let many = shown.leaves().len() > 1;
         let mut cuts = Vec::new();
         shown.cuts(UNIT, &mut Vec::new(), &mut cuts);
-        let cut_id = |path: &[bool]| egui::Id::NULL.with(("pane cut", path.to_vec()));
         let resizing = cuts.iter().any(|(path, ..)| ctx.is_being_dragged(cut_id(path)));
         let secs = if resizing { 0.0 } else { MOVE };
         let mut placed = Vec::new();
         shown.shares(UNIT, &mut placed);
         let seen: Vec<u64> = ctx.data_mut(|d| d.get_temp(egui::Id::NULL.with("panes seen")).unwrap_or_default());
+        // Another conversation in the only pane: its text fades in, the composer stays put.
+        if let ([was], [(now, _)]) = (seen.as_slice(), placed.as_slice())
+            && was != now
+        {
+            motion::place(&ctx, super::transcript_view::fade_id(*now), 0.0);
+        }
         let t = style::theme(ui);
         let active = self.pane_focus_id();
         let hovered = pointer
             .and_then(|p| placed.iter().find(|(_, s)| on_screen(room, *s).contains(p)))
             .map(|(id, _)| *id)
-            .filter(|&id| self.is_conversation(id));
+            .filter(|&id| self.is_conversation(id) || self.file_index(id).is_some());
         let choices = self.choices(ui.visuals());
         super::search::keys_to(&ctx, if many { hovered.or(Some(active)) } else { None });
+        let talks = self.layout().leaves().into_iter().filter(|&id| self.is_conversation(id)).count();
         let (mut focus, mut close, mut choose, mut lift) = (None, None, None, None);
+        // The keyboard went on to another conversation's editor (Tab): what the keys do is that one's. Seen at the frame
+        // after: egui moves the focus while it draws.
+        let typing = ctx.memory(|m| m.focused()).and_then(|f| placed.iter().map(|p| p.0).find(|&id| super::composer::editor_id(id) == f));
+        let typing_id = egui::Id::NULL.with("pane typed in");
+        if ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<u64>>(typing_id), typing)) != typing {
+            focus = typing;
+        }
         let rects: Vec<Rect> = placed
             .iter()
             .map(|(id, share)| {
@@ -768,12 +824,12 @@ impl PierApp {
             }
             let Some(me) = choices.iter().find(|c| c.id == *id) else { continue };
             let talk = self.ws.tabs.iter().position(|t| t.id == *id);
-            if let Some(i) = talk
+            if talk.is_some()
                 && ui.input(|inp| inp.pointer.primary_pressed())
                 // On the pane itself, not on a menu or a question over it.
                 && pointer.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == ui.layer_id()))
             {
-                focus = Some(i);
+                focus = Some(*id);
             }
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(("pane", *id)), |ui| {
                 ui.shrink_clip_rect(rect);
@@ -781,8 +837,10 @@ impl PierApp {
                 if held == Some(*id) {
                     ui.set_opacity(0.35);
                 }
-                if many {
-                    match pane_head(ui, me, *id == active, &choices) {
+                if heads {
+                    // Closing the only conversation would bring it back at once: a conversation stays in sight.
+                    let closable = talk.is_none() || talks > 1;
+                    match pane_head(ui, me, *id == active, closable, &choices) {
                         Head::Close => close = Some(*id),
                         Head::Choose(to) => choose = Some((*id, to)),
                         Head::Lift(from, at) => lift = Some((*id, from, at)),
@@ -798,8 +856,8 @@ impl PierApp {
                         .ws
                         .tabs
                         .get(self.ws.active)
-                        .filter(|t| t.folder == folder)
-                        .or_else(|| self.ws.tabs.iter().find(|t| t.folder == folder));
+                        .filter(|t| pier::recent::same(&t.folder, &folder))
+                        .or_else(|| self.ws.tabs.iter().find(|t| pier::recent::same(&t.folder, &folder)));
                     let diffs = tab.map(|t| super::files_view::pi_diffs(t.t.entries(), &t.folder, &self.files[j].path)).unwrap_or_default();
                     // Escape does not close it here: Escape is the other panes' too; its × does.
                     super::files_view::show(&mut self.files[j], ui, &diffs, false);
@@ -807,57 +865,48 @@ impl PierApp {
                     // Pi drives every page of the browser: the band shows on each.
                     let driver = self.ws.tabs.iter().position(super::browser::driving);
                     let title = driver.map(|i| self.ws.tabs[i].title());
-                    if super::browser::show(&mut self.browsers.pages[k], ui, title.as_deref(), !moving)
-                        && let Some(i) = driver
-                    {
-                        self.ws.tabs[i].stop();
+                    match super::browser::show(&mut self.browsers.pages[k], ui, title.as_deref(), !moving) {
+                        super::browser::Asked::Stop => {
+                            if let Some(i) = driver {
+                                self.ws.tabs[i].stop();
+                            }
+                        }
+                        super::browser::Asked::Tell(words) => {
+                            let tab = &mut self.ws.tabs[self.ws.active];
+                            if !tab.input.is_empty() && !tab.input.ends_with('\n') {
+                                tab.input.push('\n');
+                            }
+                            let editor = super::composer::editor_id(tab.id);
+                            super::composer::type_in(tab, ui, editor, &words);
+                            self.lone = None; // the message box in sight
+                        }
+                        super::browser::Asked::Nothing => {}
                     }
                 }
             });
         }
         ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("panes seen"), placed.iter().map(|(id, _)| *id).collect::<Vec<u64>>()));
-        // The lines between panes move with the pointer.
         if held.is_none() {
-            for (path, node, across, ratio) in &cuts {
-                let node = on_screen(room, *node);
-                let handle = if *across {
-                    let x = node.left() + node.width() * ratio;
-                    Rect::from_x_y_ranges(x - 4.0..=x + 3.0, node.y_range())
-                } else {
-                    let y = node.top() + node.height() * ratio;
-                    Rect::from_x_y_ranges(node.x_range(), y - 4.0..=y + 3.0)
-                };
-                let r = ui.interact(handle, cut_id(path), egui::Sense::drag());
-                let icon = if *across { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical };
-                if r.hovered() || r.dragged() {
-                    ui.ctx().set_cursor_icon(icon);
-                }
-                if r.dragged()
-                    && let Some(p) = r.interact_pointer_pos()
-                {
-                    let to = if *across { (p.x - node.left()) / node.width() } else { (p.y - node.top()) / node.height() };
-                    if let Some(panes) = self.panes.as_mut() {
-                        // Each side keeps room for a conversation's composer: 340 px across, 220 down, at least.
-                        let span = if *across { node.width() } else { node.height() };
-                        let least = (if *across { 340.0 } else { 220.0 } / span.max(1.0)).clamp(0.2, 0.5);
-                        panes.set_ratio(path, to.clamp(least, 1.0 - least));
-                    }
-                }
-            }
+            self.resize_cuts(ui, room, &cuts);
         }
-        if let Some(i) = focus {
-            self.ws.active = i;
-            self.pane_focus = self.ws.tabs[i].id;
+        if let Some(id) = focus {
+            self.focus_tab(id);
         }
-        if let Some((id, to)) = choose {
+        if let Some((_, to)) = choose
+            && cramped
+            && self.in_pane(to)
+        {
+            self.focus_tab(to);
+            self.show_lone(to);
+        } else if let Some((id, to)) = choose {
             if let Some(panes) = self.panes.as_mut() {
                 if panes.contains(to) { panes.swap(id, to) } else { panes.replace(id, to) }
             }
-            if let Some(i) = self.ws.tabs.iter().position(|t| t.id == to) {
-                self.ws.active = i;
-                self.pane_focus = to;
-            }
+            self.focus_tab(to);
             self.sync_panes();
+            if cramped {
+                self.show_lone(to);
+            }
         }
         if let Some(id) = close {
             self.close_pane(id);
@@ -867,6 +916,35 @@ impl PierApp {
         {
             let size = (from.size() * 0.5).clamp(vec2(220.0, 130.0), vec2(380.0, 260.0));
             self.lift = Some(Lift { tab: id, title: me.title.clone(), ghost: Ghost::lift(from, at, size) });
+        }
+    }
+
+    /// The lines between panes move with the pointer.
+    fn resize_cuts(&mut self, ui: &egui::Ui, room: Rect, cuts: &[(Vec<bool>, Rect, bool, f32)]) {
+        for (path, node, across, ratio) in cuts {
+            let node = on_screen(room, *node);
+            let handle = if *across {
+                let x = node.left() + node.width() * ratio;
+                Rect::from_x_y_ranges(x - 4.0..=x + 3.0, node.y_range())
+            } else {
+                let y = node.top() + node.height() * ratio;
+                Rect::from_x_y_ranges(node.x_range(), y - 4.0..=y + 3.0)
+            };
+            let r = ui.interact(handle, cut_id(path), egui::Sense::DRAG);
+            let icon = if *across { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical };
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(icon);
+            }
+            if r.dragged()
+                && let Some(p) = r.interact_pointer_pos()
+                && let Some(panes) = self.panes.as_mut()
+            {
+                let to = if *across { (p.x - node.left()) / node.width() } else { (p.y - node.top()) / node.height() };
+                // Each side keeps room for a conversation's composer.
+                let (span, least) = if *across { (node.width(), MIN_W) } else { (node.height(), MIN_H) };
+                let least = (least / span.max(1.0)).clamp(0.2, 0.5);
+                panes.set_ratio(path, to.clamp(least, 1.0 - least));
+            }
         }
     }
 
@@ -899,17 +977,20 @@ enum Head {
 
 /// A pane's head: the state's dot, the title (a click lists the conversations to show here instead), and ×. Taken by
 /// the pointer, it carries the pane away.
-fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> Head {
+fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, closable: bool, choices: &[Shown]) -> Head {
     let t = style::theme(ui);
     let pane = ui.max_rect();
     let (rect, head) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD), egui::Sense::click_and_drag());
     let close_rect = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), vec2(22.0, 22.0));
-    let close = ui.interact(close_rect, ui.make_persistent_id("pane close"), egui::Sense::click());
+    let sense = if closable { egui::Sense::click() } else { egui::Sense::hover() };
+    let close = ui.interact(close_rect, ui.make_persistent_id("pane close"), sense);
+    head.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, show something else here", me.title)));
+    close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, closable, format!("Close the pane of {}", me.title)));
     let lit = style::hover_fade(ui, &head, head.hovered() && !close.hovered());
     if lit > 0.0 {
         ui.painter().rect_filled(rect.shrink2(vec2(4.0, 2.0)), style::radius(ui), t.wash(0.04 * lit));
     }
-    // A conversation's state as a dot (the accent's when active); a file's icon.
+    // A conversation's state as a dot; a file's icon.
     let left = rect.left() + 28.0;
     let room = close_rect.left() - 26.0 - left;
     let font = egui::TextStyle::Small.resolve(ui.style());
@@ -921,19 +1002,23 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     let spot = pos2(rect.left() + 18.0, middle);
     match me.dot {
         Some(color) => {
-            ui.painter().circle_filled(spot, 3.0, if active { t.accent } else { color });
+            ui.painter().circle_filled(spot, 3.0, color);
         }
         None => style::paint_icon(ui, me.icon, Rect::from_center_size(spot, vec2(14.0, 14.0)), 13.0, t.dim),
     }
     let chevron = Rect::from_center_size(pos2(left + width + 10.0, middle), vec2(12.0, 12.0));
     style::paint_icon(ui, icons::CHEVRON_DOWN, chevron, 12.0, t.dim);
-    if close.hovered() {
-        ui.painter().rect_filled(close_rect, style::radius(ui), t.wash(0.10));
+    style::focus_ring(ui, &head, rect.shrink2(vec2(4.0, 2.0)));
+    if closable {
+        if close.hovered() {
+            ui.painter().rect_filled(close_rect, style::radius(ui), t.wash(0.10));
+        }
+        style::paint_icon(ui, icons::X, close_rect, 14.0, if close.hovered() { t.fg } else { t.dim });
+        style::focus_ring(ui, &close, close_rect);
     }
-    style::paint_icon(ui, icons::X, close_rect, 14.0, if close.hovered() { t.fg } else { t.dim });
     // The × lies on the head, which is under the pointer there too: the × alone says what a click does.
-    let on_close = close.hovered();
-    let close = close.on_hover_cursor(egui::CursorIcon::PointingHand).tip("Close this pane").clicked();
+    let on_close = closable && close.hovered();
+    let close = closable && close.on_hover_cursor(egui::CursorIcon::PointingHand).tip("Close this pane").clicked();
     if head.hovered() && !head.dragged() && !on_close {
         // A hand over the title, which looks like the menu it opens; the empty rest is where the pane is taken from.
         let on_title = head.hover_pos().is_some_and(|p| p.x <= chevron.right() + 6.0);
@@ -955,12 +1040,14 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, choices: &[Shown]) -> 
     menu::under(ui, head, |ui| {
         ui.set_min_width(220.0);
         menu::heading(ui, "Show here");
-        for other in choices {
-            if menu::Item::new(&other.title).icon(other.icon).chosen(other.id == me.id).show(ui).clicked() {
-                chosen = Some(other.id);
-                ui.close();
+        style::scrolled(ui, egui::ScrollArea::vertical().max_height(360.0), [false, true], |ui| {
+            for other in choices {
+                if menu::Item::new(&other.title).icon(other.icon).chosen(other.id == me.id).show(ui).clicked() {
+                    chosen = Some(other.id);
+                    ui.close();
+                }
             }
-        }
+        });
     });
     if close {
         Head::Close
@@ -994,18 +1081,28 @@ mod tests {
     }
 
     #[test]
+    fn panes_fit_a_room_of_exactly_their_least_size() {
+        // The least shares then add up to a hair over the whole, in f32: `clamp` would panic.
+        for (across, room) in [(true, vec2(1020.0, 900.0)), (false, vec2(900.0, 660.0))] {
+            for left in [true, false] {
+                let two = Node::split(across, 0.5, leaf(1), leaf(2));
+                let mut node = if left { Node::split(across, 0.5, two, leaf(3)) } else { Node::split(across, 0.5, leaf(3), two) };
+                node.fit(room);
+                assert!(!node.cramped(room));
+            }
+        }
+    }
+
+    #[test]
     fn a_panes_title_and_cross_show_a_hand_the_rest_a_grab() {
         let mut harness = egui_kittest::Harness::builder().with_size(vec2(300.0, 100.0)).build_ui(|ui| {
-            // Pier's fonts are there from the second frame on.
-            if ui.ctx().cumulative_frame_nr() == 0 {
-                ui.ctx().set_fonts(style::fonts(&pier::settings::Settings::default()));
-                ui.ctx().request_repaint();
+            if !style::fonts_ready(ui) {
                 return;
             }
             let me = Shown { id: 1, title: "test".into(), icon: icons::GLOBE, dot: None };
             let (rect, _) = ui.allocate_exact_size(vec2(200.0, HEAD), egui::Sense::hover());
             ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("head"), rect));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| pane_head(ui, &me, true, &[]));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| pane_head(ui, &me, true, true, &[]));
         });
         harness.run();
         let rect: Rect = harness.ctx.data(|d| d.get_temp(egui::Id::NULL.with("head"))).unwrap();

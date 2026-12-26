@@ -22,6 +22,63 @@ pub fn editor_id(tab_id: u64) -> egui::Id {
     egui::Id::NULL.with(("composer_editor", tab_id))
 }
 
+/// Whether the key that sends was pressed in `editor`: Enter, or Ctrl+Enter (setting). Taken with exactly those keys
+/// (`consume_key` would take Shift+Enter too), before the editor would insert the line break.
+pub(super) fn send_key(ui: &egui::Ui, editor: egui::Id, ctrl_enter: bool) -> bool {
+    take_key(ui, editor, if ctrl_enter { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE }, egui::Key::Enter)
+}
+
+/// `wanted` pressed in `editor` with exactly the keys `held`, and taken.
+fn take_key(ui: &egui::Ui, editor: egui::Id, held: egui::Modifiers, wanted: egui::Key) -> bool {
+    let it = |e: &egui::Event| {
+        matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+            if *key == wanted && modifiers.matches_exact(held))
+    };
+    ui.memory(|m| m.has_focus(editor))
+        && ui.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|e| !it(e));
+            i.events.len() < before
+        })
+}
+
+/// The keys of the `/` or `@` list, taken before the editor sees them: the arrows light a row, Tab and Enter take it.
+/// Returns the lit row, and the one taken. `typed`: the row written in full already, lit first; Enter there sends.
+fn list_keys(ui: &egui::Ui, editor: egui::Id, input: &str, rows: usize, typed: Option<usize>) -> (usize, Option<usize>) {
+    use egui::{Key, Modifiers};
+    if rows == 0 {
+        return (0, None);
+    }
+    let id = editor.with("list row");
+    let (seen, row): (String, usize) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let mut row = if seen == input { row.min(rows - 1) } else { typed.unwrap_or(0) };
+    let cursor = egui::TextEdit::load_state(ui.ctx(), editor).and_then(|s| s.cursor.char_range());
+    let at_end = cursor.is_none_or(|c| c.is_empty() && c.primary.index.0 >= input.chars().count());
+    let key = |key| take_key(ui, editor, Modifiers::NONE, key);
+    if at_end && key(Key::ArrowDown) {
+        row = (row + 1).min(rows - 1);
+    }
+    // From the first row, up is the message's: it may have several lines.
+    if at_end && row > 0 && key(Key::ArrowUp) {
+        row -= 1;
+    }
+    ui.data_mut(|d| d.insert_temp(id, (input.to_owned(), row)));
+    let taken = key(Key::Tab) || (at_end && typed != Some(row) && key(Key::Enter));
+    (row, taken.then_some(row))
+}
+
+/// Escape with the `/` or `@` list of `tab` open closes it, until the text changes. Says whether it did.
+pub(super) fn escape_list(ctx: &egui::Context, tab: &Tab) -> bool {
+    let editor = editor_id(tab.id);
+    let open = ctx.data(|d| d.get_temp(editor.with("list open"))).unwrap_or(false);
+    if !open || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return false;
+    }
+    ctx.data_mut(|d| d.insert_temp(editor.with("list closed for"), tab.input.clone()));
+    ctx.memory_mut(|m| m.request_focus(editor)); // egui takes the keyboard from a field at Escape
+    true
+}
+
 /// `ctrl_enter`: Ctrl+Enter sends and Enter makes a new line (setting). `active`: what is pasted or dropped is for it.
 pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
     if active {
@@ -31,42 +88,44 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
 
     // One palette at a time: commands while the editor starts with `/`, files while it ends with `@partial`.
     let commands = complete::commands(tab.t.commands(), &tab.input);
-    let (header, lines): (String, Vec<(String, Option<String>, Pick)>) = if !commands.is_empty() {
+    let closed = ui.data(|d| d.get_temp::<String>(editor_id.with("list closed for"))).is_some_and(|text| text == tab.input);
+    let (header, lines): (String, Vec<(String, Option<String>, Pick)>) = if closed {
+        (String::new(), vec![])
+    } else if !commands.is_empty() {
         let total = commands.len();
         let lines: Vec<_> = commands
             .iter()
             .take(SHOWN_MAX)
             .map(|c| (format!("/{}", c.name), c.description.clone(), Pick::Command(c.name.clone())))
             .collect();
-        let header = if total > lines.len() {
-            format!("Pi commands: {} of {total}, type to filter (Tab takes the first)", lines.len())
-        } else {
-            "Pi commands (Tab takes the first)".to_owned()
-        };
+        let header =
+            if total > lines.len() { format!("Pi commands: {} of {total}, type to filter", lines.len()) } else { "Pi commands".to_owned() };
         (header, lines)
     } else if let Some((files, total)) = tab.file_suggestions(SHOWN_MAX) {
         let header = match total {
             0 => "No matching file (ignored files are not listed)".to_owned(),
-            t if t > files.len() => format!("Files: {} of {t}, type to filter (Tab takes the first)", files.len()),
-            _ => "Files (Tab takes the first)".to_owned(),
+            t if t > files.len() => format!("Files: {} of {t}, type to filter", files.len()),
+            _ => "Files".to_owned(),
         };
         (header, files.into_iter().map(|f| (f.clone(), None, Pick::File(f))).collect())
     } else {
         (String::new(), vec![])
     };
 
-    let mut pick: Option<Pick> = None;
-    // Tab completes the first suggestion; taken before the editor would use the key to move focus.
-    if let Some((_, _, first)) = lines.first()
-        && ui.memory(|m| m.has_focus(editor_id))
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
-    {
-        pick = Some(first.clone());
-    }
+    ui.data_mut(|d| d.insert_temp(editor_id.with("list open"), !header.is_empty()));
+
+    let typed = lines.iter().position(|(_, _, p)| match p {
+        Pick::Command(name) => tab.input.strip_prefix('/') == Some(name),
+        Pick::File(path) => complete::mention_query(&tab.input) == Some(path),
+    });
+    let (lit, taken) = list_keys(ui, editor_id, &tab.input, lines.len(), typed);
+    let mut pick: Option<Pick> = taken.map(|n| lines[n].2.clone());
 
     // Enter sends and Shift+Enter starts a new line, or Ctrl+Enter sends (setting): taken before the editor would insert the line break.
-    let send_keys = if ctrl_enter { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
-    let enter = ui.memory(|m| m.has_focus(editor_id)) && ui.input_mut(|i| i.consume_key(send_keys, egui::Key::Enter));
+    let enter = send_key(ui, editor_id, ctrl_enter);
+    let running = tab.run_going();
+    // Alt+Enter while Pi works: the message waits until it is done.
+    let later = running && take_key(ui, editor_id, egui::Modifiers::ALT, egui::Key::Enter);
     let (send_key, new_line) = if ctrl_enter { ("Ctrl+Enter", "Enter") } else { ("Enter", "Shift+Enter") };
 
     egui::Panel::bottom(("input", tab.id))
@@ -80,92 +139,96 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
                 let now = ui.input(|i| i.time);
                 let start = ui.data_mut(|d| *d.get_temp_mut_or(since, now));
                 if now - start > 1.5 {
-                    ui.weak("Saving the folder's files (checkpoint) before sending…");
+                    ui.weak("Saving a restore point before sending…");
                 } else {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
                 }
             } else {
                 ui.data_mut(|d| d.remove::<f64>(since));
             }
-            let card = style::theme(ui).card;
-            style::in_column(ui, |ui| run_line(tab, ui));
+            let line = egui::Id::NULL.with(("run line", tab.id));
+            // The space above the card is there with the lines or without them.
+            let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+            // Blocked, the request just above says it.
+            let working = tab.t.state() == State::Running;
+            super::motion::section(ui, line, working, false, |ui| style::in_column(ui, |ui| run_line(tab, ui)));
+            super::queue_view::show(tab, ui);
+            ui.spacing_mut().item_spacing.y = gap;
+            ui.add_space(gap);
             style::in_column(ui, |ui| {
-                style::card(ui).inner_margin(egui::Margin { left: 12, right: 8, top: 9, bottom: 6 }).show(ui, |ui| {
-                    attachments(tab, ui);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut tab.input)
-                            .id(editor_id)
-                            .frame(egui::Frame::NONE)
-                            .background_color(card)
-                            .desired_rows(1)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(format!("Message Pi. / for commands, @ for files, {new_line} for a new line")),
-                    );
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        attach_menu(tab, ui);
-                        ui.scope(|ui| {
-                            style::quiet(ui);
-                            ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
-                            if let Some(mode) = tab.mode().map(str::to_owned) {
-                                // A narrow pane keeps what fits beside the send button: thinking goes first, then the model.
-                                let room = ui.available_width();
-                                if room >= 250.0 {
-                                    super::status_bar::mode_menu(tab, ui, &mode);
-                                }
-                                if room >= 380.0 {
-                                    super::status_bar::model_menu(tab, ui);
-                                }
-                                if room >= 560.0 {
-                                    super::status_bar::thinking_menu(tab, ui);
-                                }
-                            } else if tab.t.state() != State::Crashed {
-                                // Pi starting: nothing is sent before Pier's approval extension reports in.
-                                let t = style::theme(ui);
-                                ui.add_space(8.0);
-                                style::spinning(ui, 12.0, t.dim);
-                                ui.label(RichText::new("Starting Pi…").color(t.dim))
-                                    .tip("Messages wait until Pier's approval extension is up, so nothing runs unsupervised.");
-                            }
-                        });
+                style::card(ui).inner_margin(CARD).show(ui, |ui| {
+                    let preparing = tab.preparing_images() > 0;
+                    pending_row(ui, &mut tab.images, &mut tab.attached, preparing);
+                    let summarising = tab.t.summarising();
+                    let hint = if running && !summarising { "Pi reads it at its next step" } else { "Message Pi" };
+                    editor(ui, &mut tab.input, editor_id, hint, 1);
+                    // Fail closed: no prompt reaches Pi before Pier's approval extension has reported in.
+                    let alive = tab.t.state() != State::Crashed && tab.t.supervised() && !summarising;
+                    let empty = tab.input.trim().is_empty() && tab.images.is_empty() && tab.attached.is_empty();
+                    let sent = egui::Id::NULL.with(("sent", tab.id));
+                    let mut send = enter;
+                    let mut after = later;
+                    let mut insert = None;
+                    controls(ui, |ui| {
+                        let mode = tab.mode().map(str::to_owned);
+                        let (model, level) = super::status_bar::model_words(tab);
+                        let words = [mode.as_deref().unwrap_or_default(), &model, level.as_deref().unwrap_or_default()];
+                        let shape = shape(ui, words, running && !empty);
+                        insert = attach_menu(tab, ui, new_line);
+                        if let Some(mode) = &mode {
+                            super::status_bar::mode_menu(tab, ui, mode, shape);
+                        } else if tab.t.state() != State::Crashed {
+                            // Pi starting: nothing is sent before Pier's approval extension reports in.
+                            let t = style::theme(ui);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_space(6.0);
+                            style::spinning(ui, 12.0, t.dim);
+                            ui.label(RichText::new("Starting Pi…").small().color(t.dim))
+                                .tip("You can write now, and send when Pi is ready.");
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            // Fail closed: no prompt reaches Pi before Pier's approval extension has reported in.
-                            let alive = tab.t.state() != State::Crashed && tab.t.supervised();
-                            let running = tab.t.state().is_running();
-                            let hint = if running {
-                                format!("Steer: Pi reads it after the current tool calls ({send_key})")
-                            } else {
-                                format!("Send ({send_key})")
-                            };
                             // While Pi works and nothing is typed, the send button stops the run.
-                            let empty = tab.input.trim().is_empty() && tab.images.is_empty() && tab.attached.is_empty();
-                            let send = if running && empty {
-                                if stop_button(ui) {
+                            if running && empty {
+                                // The second click of a double click on Send is not for the Stop that took its place.
+                                let since = ui.data(|d| d.get_temp::<f64>(sent)).unwrap_or(f64::NEG_INFINITY);
+                                if slot(ui, Slot::Stop, "Stop (Escape)") && ui.input(|i| i.time) - since > 0.4 {
                                     tab.stop();
                                 }
-                                false
+                            } else if running {
+                                let hint = match summarising {
+                                    true => "Send once the summary is made".to_owned(),
+                                    false => format!("Send: Pi reads it at its next step ({send_key})"),
+                                };
+                                send |= slot(ui, if alive { Slot::Send } else { Slot::Idle }, &hint);
                             } else {
-                                send_button(ui, alive, &hint)
-                            };
-                            super::status_bar::context_ring(tab, ui);
-                            let after = running
-                                && !empty
-                                && ui
-                                    .add_enabled(
-                                        alive,
-                                        egui::Button::new(RichText::new("Queue for after").small()).frame_when_inactive(false),
-                                    )
-                                    .tip("Pi reads it once it is done with everything else")
-                                    .clicked();
-                            if (send || enter) && alive && !(running && empty) {
-                                tab.submit();
-                            } else if after && alive {
-                                tab.queue_after();
+                                send |= slot(ui, if alive && !empty { Slot::Send } else { Slot::Idle }, &format!("Send ({send_key})"));
+                            }
+                            ui.add_space(4.0);
+                            if shape.ring {
+                                super::status_bar::context_ring(tab, ui);
+                            }
+                            if mode.is_some() {
+                                super::status_bar::model_menu(tab, ui, shape);
+                            }
+                            if running && !empty && !summarising {
+                                let queue = egui::Button::new(RichText::new("Queue").small()).frame_when_inactive(false);
+                                let queue = ui.add_enabled(alive, queue.min_size(egui::vec2(0.0, style::CONTROL_H)));
+                                after |= queue.tip("Pi reads it once it is done with everything else (Alt+Enter)").clicked();
                             }
                         });
                     });
+                    if let Some(text) = insert {
+                        type_in(tab, ui, editor_id, text);
+                    }
+                    if (send || after) && alive && !empty {
+                        let now = ui.input(|i| i.time);
+                        ui.data_mut(|d| d.insert_temp(sent, now));
+                        // Given to Pi while it works, it waits above the box: what is being read stays in sight.
+                        if !running {
+                            super::transcript_view::go(ui.ctx(), tab.id, super::transcript_view::Go::End);
+                        }
+                        if after { tab.queue_after() } else { tab.submit() }
+                    }
                 })
             });
         });
@@ -180,12 +243,19 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(RichText::new(&header).small().weak());
                         ui.add_space(4.0);
-                        for (label, description, p) in &lines {
+                        for (n, (label, description, p)) in lines.iter().enumerate() {
                             let text = match description {
                                 Some(d) => egui::Button::new(RichText::new(label)).right_text(RichText::new(d).small().weak()),
                                 None => egui::Button::new(RichText::new(label)),
                             };
-                            if ui.add(text.frame_when_inactive(false).truncate().min_size(egui::vec2(ui.available_width(), 28.0))).clicked()
+                            if ui
+                                .add(
+                                    text.selected(n == lit)
+                                        .frame_when_inactive(n == lit)
+                                        .truncate()
+                                        .min_size(egui::vec2(ui.available_width(), 28.0)),
+                                )
+                                .clicked()
                             {
                                 pick = Some(p.clone());
                             }
@@ -201,36 +271,135 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
             Pick::Command(name) => tab.input = format!("/{name} "),
             Pick::File(path) => tab.mention(&path),
         }
-        // Back to the editor, cursor at the end, ready to go on typing.
-        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
-            let end = egui::text::CCursor::new(tab.input.chars().count());
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ui.ctx(), editor_id);
-        }
-        ui.memory_mut(|m| m.request_focus(editor_id));
+        type_in(tab, ui, editor_id, "");
     }
+}
+
+/// `text` added at the end of the message, and back to the editor, cursor after it, ready to go on typing.
+pub(super) fn type_in(tab: &mut Tab, ui: &egui::Ui, editor_id: egui::Id, text: &str) {
+    if !text.is_empty() && !tab.input.is_empty() && !tab.input.ends_with(char::is_whitespace) {
+        tab.input.push(' ');
+    }
+    tab.input.push_str(text);
+    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+        let end = egui::text::CCursor::new(tab.input.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ui.ctx(), editor_id);
+    }
+    ui.memory_mut(|m| m.request_focus(editor_id));
+}
+
+/// Inside the message card, here and on the New conversation page: the text on the left edge, the controls as far
+/// from the bottom as from the right.
+pub(super) const CARD: egui::Margin = egui::Margin { left: 12, right: 7, top: 11, bottom: 7 };
+
+/// The message's field: as tall as its text up to a third of the window, then it scrolls.
+pub(super) fn editor(ui: &mut egui::Ui, text: &mut String, id: egui::Id, hint: &str, rows: usize) -> egui::Response {
+    let most = (ui.ctx().content_rect().height() / 3.0).clamp(60.0, 240.0);
+    let card = style::theme(ui).card;
+    let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, true]).max_height(most).min_scrolled_height(most);
+    let field = egui::TextEdit::multiline(text)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .background_color(card)
+        .desired_rows(rows)
+        .desired_width(f32::INFINITY)
+        .hint_text(hint);
+    style::scrolled(ui, area, [false, true], |ui| ui.add(field)).inner
+}
+
+/// The row of controls under the text: quiet, all one height, the + lined up with the text (its square reaches past the
+/// text's edge, without widening the card).
+pub(super) fn controls(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), style::CONTROL_H));
+    let reach = egui::Rect::from_min_max(row.min - egui::vec2(8.0, 0.0), row.max);
+    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(reach).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    style::quiet(&mut line);
+    line.spacing_mut().item_spacing.x = 2.0;
+    add(&mut line);
+    ui.advance_cursor_after_rect(row);
+}
+
+/// What the controls keep in the room they have: as it narrows go the context ring, the carets, the thinking level,
+/// then the mode's word (a shield stays). The model's name never goes.
+#[derive(Clone, Copy)]
+pub(super) struct Shape {
+    pub(super) ring: bool,
+    carets: bool,
+    level: bool,
+    words: bool,
+    /// The most the model's words may take.
+    model: f32,
+}
+
+/// A caret and the space before it, in a button.
+const CARET: f32 = 14.0;
+
+/// The fullest shape that fits `ui`'s width. `words`: the mode, the model, the thinking level. `queue`: Queue shows.
+pub(super) fn shape(ui: &egui::Ui, words: [&str; 3], queue: bool) -> Shape {
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), small.clone(), egui::Color32::WHITE).size().x;
+    let level = if words[2].is_empty() { 0.0 } else { wide(&format!(" · {}", words[2])) };
+    let queue = if queue { wide("Queue") + 18.0 } else { 0.0 };
+    fitting(ui.available_width(), wide(words[0]), wide(words[1]), level, queue)
+}
+
+fn fitting(room: f32, mode: f32, model: f32, level: f32, queue: f32) -> Shape {
+    let shape = |n: u8| {
+        let mut s = Shape { ring: n < 1, carets: n < 2, level: n < 3, words: n < 4, model: 0.0 };
+        let caret = if s.carets { CARET } else { 0.0 };
+        // The + and the send button, their gaps, and each button's padding.
+        let others = 28.0 + 28.0 + 14.0 + queue + if s.ring { 24.0 } else { 0.0 };
+        let mode = if s.words { mode + 16.0 + caret } else { 28.0 };
+        s.model = (room - others - mode - 16.0 - caret).max(0.0);
+        s
+    };
+    (0..4).map(shape).find(|s| model + if s.level { level } else { 0.0 } <= s.model).unwrap_or(shape(4))
+}
+
+/// The permission mode's button: its name, or a shield where the name has no room.
+pub(super) fn mode_button(ui: &mut egui::Ui, mode: &str, shape: Shape) -> egui::Response {
+    // Another mode than the first is in full ink: what it lets through differs.
+    let usual = mode == pier::session::transcript::MODES[0].1;
+    if !shape.words {
+        return style::icon_button(ui, icons::SHIELD, mode, !usual);
+    }
+    let text = RichText::new(mode).small();
+    let text = if usual { text } else { text.color(style::theme(ui).fg) };
+    control(ui, text.into(), shape.carets).tip("What Pi may do without asking, in this conversation")
+}
+
+/// The model's button: its name, then the thinking level, dim. The name is cut where even it has no room.
+pub(super) fn model_button(ui: &mut egui::Ui, model: &str, level: Option<&str>, shape: Shape) -> egui::Response {
+    let t = style::theme(ui);
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(model, 0.0, egui::TextFormat::simple(small.clone(), t.fg));
+    if let Some(level) = level.filter(|_| shape.level) {
+        job.append(&format!(" · {level}"), 0.0, egui::TextFormat::simple(small, t.dim));
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width(shape.model);
+    let tip = level.map_or_else(|| model.to_owned(), |l| format!("{model}, thinking: {l}"));
+    let words = ui.fonts_mut(|f| f.layout_job(job));
+    control(ui, words.into(), shape.carets).tip(tip)
+}
+
+fn control(ui: &mut egui::Ui, text: egui::WidgetText, caret: bool) -> egui::Response {
+    ui.spacing_mut().icon_spacing = CARET - 10.0;
+    let button = if caret { egui::Button::new(style::picked(text, ui)) } else { egui::Button::new(text) };
+    ui.add(button.min_size(egui::vec2(0.0, style::CONTROL_H)))
 }
 
 /// Above the card while Pi works: what it is doing now, how many steps so far, for how long; always in sight however
 /// far the conversation is scrolled. The send button turns into Stop meanwhile (Escape too).
 fn run_line(tab: &Tab, ui: &mut egui::Ui) {
-    if !tab.t.state().is_running() {
-        return;
-    }
     let entries = tab.t.entries();
     let secs = tab.t.run_started().map_or(0, |t| t.elapsed().as_secs());
     let t = style::theme(ui);
     egui::Frame::new().outer_margin(egui::Margin { left: 12, right: 0, top: 0, bottom: 6 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if tab.t.state() == State::Blocked {
-                // Waiting for you, as everywhere (the tab, the rail): a still yellow dot. A spinner would repaint the
-                // window at the screen's rate for as long as the approval waits.
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, t.yellow);
-            } else {
-                style::spinning(ui, 12.0, t.accent);
-            }
+            style::spinning(ui, 12.0, t.accent);
             let what = super::transcript_view::current_step(entries).unwrap_or_else(|| "Thinking".to_owned());
             let mut job = egui::text::LayoutJob::default();
             let font = egui::TextStyle::Small.resolve(ui.style());
@@ -248,8 +417,8 @@ fn run_line(tab: &Tab, ui: &mut egui::Ui) {
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
 }
 
-/// Images pasted (Ctrl+V of a screenshot) or files dropped on the window go to the active tab's next message.
-fn take_images(tab: &mut Tab, ui: &egui::Ui) {
+/// What was pasted (a screenshot) or dropped on the window this frame: pictures to prepare, and files or folders.
+pub(super) fn pasted_and_dropped(ui: &egui::Ui) -> (Vec<impl FnOnce() -> Result<Image, String> + Send + 'static>, Vec<std::path::PathBuf>) {
     let (pasted, dropped) = ui.input(|i| {
         let pasted: Vec<_> = i
             .events
@@ -261,59 +430,32 @@ fn take_images(tab: &mut Tab, ui: &egui::Ui) {
             .collect();
         (pasted, i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>())
     });
-    for img in pasted {
-        tab.attach_later(move || {
+    let prepare = |img: std::sync::Arc<egui::ColorImage>| {
+        move || {
             // egui keeps premultiplied colors; PNG wants them straight.
             let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
             Image::from_rgba(img.size[0] as u32, img.size[1] as u32, &rgba)
-        });
+        }
+    };
+    (pasted.into_iter().map(prepare).collect(), dropped)
+}
+
+/// Images pasted (Ctrl+V of a screenshot) or files dropped on the window go to the active tab's next message.
+fn take_images(tab: &mut Tab, ui: &egui::Ui) {
+    let (pasted, dropped) = pasted_and_dropped(ui);
+    for prepare in pasted {
+        tab.attach_later(prepare);
     }
-    for path in dropped {
-        tab.attach_later(move || Image::from_file(&path));
-    }
+    tab.add_paths(dropped);
     if tab.preparing_images() > 0 {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50)); // to show it once ready
     }
 }
 
-/// Images pasted or dropped while the New conversation page shows, ready at once for its first message; why one
-/// could not be read.
-pub(super) fn take_images_now(ui: &egui::Ui, images: &mut Vec<Image>, others: &mut Vec<std::path::PathBuf>) -> Option<String> {
-    let (pasted, dropped) = ui.input(|i| {
-        let pasted: Vec<_> = i
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                egui::Event::PasteImage(img) => Some(img.clone()),
-                _ => None,
-            })
-            .collect();
-        (pasted, i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>())
-    });
-    let mut problem = None;
-    let made = pasted
-        .into_iter()
-        .map(|img| {
-            let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-            Image::from_rgba(img.size[0] as u32, img.size[1] as u32, &rgba)
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .chain(dropped.iter().filter(|p| is_picture(p)).map(|path| Image::from_file(path)));
-    others.extend(dropped.iter().filter(|p| !is_picture(p)).cloned());
-    for image in made {
-        match image {
-            Ok(image) => images.push(image),
-            Err(e) => problem = Some(e),
-        }
-    }
-    problem
-}
-
-/// What waits to go with a first message: its pictures (opened full size on a click) and the files and folders named
-/// to Pi, each removable.
-pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: &mut Vec<pier::attach::Attached>) {
-    if images.is_empty() && attached.is_empty() {
+/// What waits to go with the message, above its editor: the pictures (opened full size on a click), the files and folders
+/// named to Pi, each removable, and a place held for the pictures still `preparing`.
+pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: &mut Vec<pier::attach::Attached>, preparing: bool) {
+    if images.is_empty() && attached.is_empty() && !preparing {
         return;
     }
     let t = style::theme(ui);
@@ -321,8 +463,7 @@ pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         for (i, img) in images.iter().enumerate() {
-            let kb = img.bytes.div_ceil(1024);
-            let size = if kb >= 1024 { format!("{:.1} MB", kb as f32 / 1024.0) } else { format!("{kb} KB") };
+            let size = pier::text::size(img.bytes as u64);
             let gone = match img.thumb.as_ref().and_then(|th| thumb_texture(ui, img, th)) {
                 Some(texture) => {
                     let caption = format!("{} · {size}", img.name);
@@ -348,6 +489,11 @@ pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: 
         if let Some(i) = remove_file {
             attached.remove(i);
         }
+        if preparing {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB_SIDE, THUMB_SIDE), egui::Sense::hover());
+            ui.painter().rect_filled(rect, style::radius(ui).min(8), t.wash(0.06));
+            style::spinner(ui, rect, 16.0, t.dim);
+        }
     });
     if let Some(i) = remove {
         images.remove(i);
@@ -356,52 +502,47 @@ pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: 
 }
 
 /// The + menu: files or images (pictures go with the message, other files and folders show as chips and are named
-/// to Pi as `@path` when it is sent).
-fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui) {
-    let (files, folder) = plus_menu(ui, Some(&tab.folder));
-    for path in files {
-        if is_picture(&path) {
-            tab.attach_later(move || Image::from_file(&path));
-        } else {
-            tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, false));
+/// to Pi as `@path` when it is sent), and what the editor understands: what to type there, if picked.
+fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui, new_line: &str) -> Option<&'static str> {
+    let mut insert = None;
+    let blank = tab.input.trim().is_empty();
+    let (files, folder) = plus_menu(ui, Some(&tab.folder), new_line, |ui| {
+        menu::separator(ui);
+        if menu::Item::new("Name a file").icon(icons::FILE).keys(&["@"]).show(ui).clicked() {
+            insert = Some("@");
         }
-    }
-    if let Some(path) = folder {
-        tab.attached.push(pier::attach::Attached::new(&path, &tab.folder, true));
-    }
+        // A command is the whole message.
+        if blank && menu::Item::new("Commands").icon(icons::TERMINAL).keys(&["/"]).show(ui).clicked() {
+            insert = Some("/");
+        }
+        if insert.is_some() {
+            ui.close();
+        }
+    });
+    tab.add_paths(files.into_iter().chain(folder).collect());
+    insert
 }
 
-/// A picture Pi can be sent (by its extension).
-pub(super) fn is_picture(path: &std::path::Path) -> bool {
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str())
-}
-
-/// The + and its menu (files or images, a folder), its dialogs opened in `dir`: the files and the folder picked.
-pub(super) fn plus_menu(ui: &mut egui::Ui, dir: Option<&std::path::Path>) -> (Vec<std::path::PathBuf>, Option<std::path::PathBuf>) {
-    let t = style::theme(ui);
-    // A square the send button's size, its tint only under the pointer: the + is the only thing in it.
+/// The + and its menu (files or images, a folder, then `more`), its dialogs opened in `dir`: the files and the folder
+/// picked. `new_line`: the keys that start a line in this editor.
+pub(super) fn plus_menu(
+    ui: &mut egui::Ui,
+    dir: Option<&std::path::Path>,
+    new_line: &str,
+    more: impl FnOnce(&mut egui::Ui),
+) -> (Vec<std::path::PathBuf>, Option<std::path::PathBuf>) {
     let (rect, plus) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-    let plus = plus.on_hover_cursor(egui::CursorIcon::PointingHand);
-    plus.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add to the message"));
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&plus));
-    let lit = style::hover_fade(ui, &plus, plus.hovered() || open);
-    if lit > 0.0 {
-        ui.painter().rect_filled(rect, style::radius(ui), t.wash(0.08 * lit));
-    }
-    style::paint_icon(ui, icons::PLUS, rect, 16.0, style::mix(t.dim, t.fg, lit));
-    let plus = if open { plus } else { plus.tip("Add files, images or a folder") };
+    let plus = style::icon_button_in(ui, rect, plus, icons::PLUS, "Add to the message", open);
     let (_, picked) = menu::under(ui, plus, |ui| {
-        let files = menu::Item::new("Files or images…")
-            .icon(icons::PAPERCLIP)
-            .detail("Pictures go with the message; other files are named for Pi to read")
-            .show(ui)
-            .clicked();
-        let folder = menu::Item::new("Folder…").icon(icons::FOLDER).detail("Named for Pi to look through").show(ui).clicked();
-        menu::note(ui, "You can also paste a screenshot (Ctrl+V) or drop files here.");
+        let files = menu::Item::new("Files or images…").icon(icons::PAPERCLIP).note("paste or drop").show(ui).clicked();
+        let folder = menu::Item::new("Folder…").icon(icons::FOLDER).show(ui).clicked();
         if files || folder {
             ui.close();
         }
+        more(ui);
+        menu::separator(ui);
+        menu::note(ui, &format!("{new_line} for a new line"));
         (files, folder)
     });
     let (files, folder) = picked.unwrap_or_default();
@@ -418,92 +559,36 @@ pub(super) fn plus_menu(ui: &mut egui::Ui, dir: Option<&std::path::Path>) -> (Ve
     (files, folder)
 }
 
-/// The square send button: the place's main button (the accent's 38% tint) with an arrow.
-pub fn send_button(ui: &mut egui::Ui, enabled: bool, hint: &str) -> bool {
+/// What the square at the end of the controls does now.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Slot {
+    /// Nothing to send, or nowhere: it only shows its place.
+    Idle,
+    Send,
+    Stop,
+}
+
+/// The square at the end of the controls, always there: an arrow, dim with nothing to send, on the main colour when a
+/// click sends; a neutral square while Pi works, to stop it. True when clicked.
+pub(super) fn slot(ui: &mut egui::Ui, now: Slot, hint: &str) -> bool {
     let t = style::theme(ui);
-    // Disabled, it takes no click and does not light up (its help still shows).
-    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let sense = if now == Slot::Idle { egui::Sense::hover() } else { egui::Sense::click() };
     let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), sense);
-    let fill = if enabled { lit_fill(ui, &r) } else { t.tint(t.accent, 0.12) };
-    ui.painter().rect_filled(rect, style::radius(ui), fill);
-    style::paint_icon(ui, icons::ARROW_UP, rect, 16.0, if enabled { t.fg } else { t.dim });
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
-    enabled && r.tip(hint).clicked()
-}
-
-/// The send and stop buttons' fill: the main button's, towards the accent under the pointer (faded), darker held.
-fn lit_fill(ui: &egui::Ui, r: &egui::Response) -> egui::Color32 {
-    let t = style::theme(ui);
-    let lit = style::hover_fade(ui, r, r.hovered());
-    let held = if r.is_pointer_button_down_on() { 0.15 } else { 0.0 };
-    style::mix(style::mix(t.primary, t.tint(t.accent, 0.50), lit), t.bg, held)
-}
-
-/// The send button while Pi works with nothing typed: a square, to stop the run (Escape does it too).
-fn stop_button(ui: &mut egui::Ui) -> bool {
-    let t = style::theme(ui);
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-    let fill = lit_fill(ui, &r);
-    ui.painter().rect_filled(rect, style::radius(ui), fill);
-    let square = egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0));
-    ui.painter().rect_filled(square, 2, t.fg);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop"));
-    r.on_hover_cursor(egui::CursorIcon::PointingHand).tip("Stop (Escape)").clicked()
-}
-
-/// What waits to go with the message, above the editor: images as thumbnails (larger under the pointer), files and
-/// folders as chips with their kind's icon; each with an × to take it back.
-fn attachments(tab: &mut Tab, ui: &mut egui::Ui) {
-    if tab.images.is_empty() && tab.attached.is_empty() && tab.preparing_images() == 0 {
-        return;
-    }
-    let t = style::theme(ui);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-        let mut remove_image = None;
-        for (i, img) in tab.images.iter().enumerate() {
-            let kb = img.bytes.div_ceil(1024);
-            let size = if kb >= 1024 { format!("{:.1} MB", kb as f32 / 1024.0) } else { format!("{kb} KB") };
-            let gone = match img.thumb.as_ref().and_then(|th| thumb_texture(ui, img, th)) {
-                Some(texture) => {
-                    let caption = format!("{} · {size}", img.name);
-                    let (gone, opened) = thumbnail(ui, &texture, THUMB_SIDE, &caption, true);
-                    if opened {
-                        super::viewer::open(ui.ctx(), &img.content.data, caption);
-                    }
-                    gone
-                }
-                None => chip(ui, icons::FILE, t.dim, &format!("{}  {size}", img.name), "Remove this image", true),
-            };
-            if gone {
-                remove_image = Some(i);
-            }
-        }
-        if let Some(i) = remove_image {
-            tab.images.remove(i);
-        }
-        let mut remove_file = None;
-        for (i, a) in tab.attached.iter().enumerate() {
-            let path = std::path::Path::new(&a.name);
-            let (icon, color) = if a.folder {
-                (icons::FOLDER, t.dim)
-            } else {
-                (super::files_view::file_icon(path), super::files_view::kind_color(path, &t))
-            };
-            if chip(ui, icon, color, a.short(), &format!("{}: Pi gets it as {} (click to remove)", a.name, a.mention()), true) {
-                remove_file = Some(i);
-            }
-        }
-        if let Some(i) = remove_file {
-            tab.attached.remove(i);
-        }
-        if tab.preparing_images() > 0 {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB_SIDE, THUMB_SIDE), egui::Sense::hover());
-            ui.painter().rect_filled(rect, style::radius(ui).min(8), t.wash(0.06));
-            style::spinner(ui, rect, 16.0, t.dim);
-        }
-    });
-    ui.add_space(4.0);
+    let toggle = |name: &str, on| super::motion::toggle(ui.ctx(), r.id.with(name), on, super::motion::QUICK);
+    let (send, stop) = (toggle("send", now == Slot::Send), toggle("stop", now == Slot::Stop));
+    let lit = style::hover_fade(ui, &r, now != Slot::Idle && r.hovered());
+    let held = super::motion::pressed(ui.ctx(), r.id.with("pier_pressed"), r.is_pointer_button_down_on());
+    let corners = menu::inner_radius(style::radius(ui), CARD.bottom as u8);
+    let main = style::mix(style::mix(t.primary, t.accent, 0.22 * lit), t.bg, 0.18 * held);
+    ui.painter().rect_filled(rect, corners, main.gamma_multiply(send));
+    ui.painter().rect_filled(rect, corners, t.wash(0.12 + 0.06 * lit + 0.05 * held).gamma_multiply(stop));
+    style::paint_icon(ui, icons::ARROW_UP, rect, 16.0, style::mix(t.dim, t.primary_fg, send).gamma_multiply(1.0 - stop));
+    let square = egui::Rect::from_center_size(rect.center(), egui::vec2(9.0, 9.0));
+    ui.painter().rect_filled(square, corners.min(2), t.fg.gamma_multiply(stop));
+    style::focus_ring(ui, &r, rect);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, now != Slot::Idle, hint));
+    let r = if now == Slot::Idle { r } else { r.on_hover_cursor(egui::CursorIcon::PointingHand) };
+    r.tip(hint).clicked()
 }
 
 /// A thumbnail's side in the composer, in points.
@@ -559,7 +644,7 @@ pub(super) fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, side: 
     // round, as the Corners setting draws every box.
     let x = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-11.0, 11.0), egui::vec2(18.0, 18.0));
     let xr = ui.interact(x, r.id.with("remove"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let shown = ui.ctx().animate_bool_with_time(r.id.with("x"), hovered || xr.hovered(), 0.12);
+    let shown = super::motion::hover(ui.ctx(), r.id.with("x"), hovered || xr.hovered());
     if shown > 0.0 {
         let fill = if xr.hovered() { t.tint(t.red, 0.5) } else { t.card };
         ui.painter().rect_filled(x, style::radius(ui).min(9), fill.gamma_multiply(shown));
@@ -595,4 +680,26 @@ pub(super) fn chip(ui: &mut egui::Ui, icon: icons::Icon, color: egui::Color32, t
         chip = chip.right_text(style::image(icons::X, 12.0).tint(t.dim));
     }
     ui.add(chip).tip(hint).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_narrower_box_gives_up_the_least_useful_first() {
+        let at = |room| {
+            let s = fitting(room, 60.0, 80.0, 60.0, 0.0);
+            [s.ring, s.carets, s.level, s.words]
+        };
+        assert_eq!(at(1000.0), [true; 4]);
+        let mut left = 4;
+        for room in (0..400).rev() {
+            let kept = at(room as f32).iter().filter(|k| **k).count();
+            assert!(kept <= left, "nothing comes back as it narrows");
+            left = kept;
+        }
+        assert_eq!(at(0.0), [false; 4]);
+        assert_eq!(at(245.0), [false, false, false, true], "the mode's word is the last to go");
+    }
 }

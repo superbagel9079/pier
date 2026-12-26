@@ -2,7 +2,7 @@
 //! model, thinking).
 
 use super::style::Tip;
-use super::{PierApp, icons, menu, style};
+use super::{PierApp, icons, menu, motion, style};
 use eframe::egui::{self, Color32, RichText};
 use pier::session::state::State;
 use pier::session::transcript::MODES;
@@ -22,12 +22,12 @@ const MODEL_LIST_MAX: usize = 200;
 pub fn state_style(state: State, v: &egui::Visuals) -> (&'static str, Color32) {
     match state {
         State::Ready => ("Ready", v.weak_text_color()),
-        State::Running => ("Running", v.selection.bg_fill),
+        State::Running => ("Running", v.text_cursor.stroke.color),
         State::Blocked => ("Waiting for you", v.warn_fg_color),
         State::Completed => ("Done", ok_green(v)),
         State::Stopped => ("Stopped", v.weak_text_color()),
         State::Failed => ("Failed", v.error_fg_color),
-        State::Crashed => ("Pi exited", v.error_fg_color),
+        State::Crashed => ("Pi has quit", v.error_fg_color),
     }
 }
 
@@ -40,12 +40,15 @@ impl PierApp {
         let new_page = self.new_page.is_some() || (self.ws.tabs.is_empty() && self.file_shown.is_none());
         // The title starts where the first tab's icon does (the strip's margin plus the tab's own), not at its tint.
         let margin = egui::Margin { left: 8, right: 12, top: 0, bottom: 0 };
+        // How far the right column comes over the window's buttons, whole or sliding: they need no room here then.
+        let beside = ui.max_rect().right() - ui.available_rect_before_wrap().right();
         let head = egui::Panel::top("head").exact_size(44.0).frame(style::clear(margin)).show(ui, |ui| {
+            // The window resized, or a column sliding: the tabs follow at once instead of gliding after it.
+            let (width_id, width) = (egui::Id::NULL.with("head width"), ui.max_rect().width());
+            let resized = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(width_id, width), width)) != width;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if !info_shown {
-                    ui.add_space(super::window::CONTROLS_WIDTH);
-                }
+                ui.add_space((super::window::CONTROLS_WIDTH - beside).max(0.0));
                 // The panes: one conversation, or several beside and above one another.
                 if !new_page && self.ws.tabs.len() > 1 {
                     self.layout_menu(ui);
@@ -60,7 +63,8 @@ impl PierApp {
                 if let Some(tab) = if new_page { None } else { self.ws.active_tab() } {
                     // A dot and a word in the state's colour, no pill: it tells without shouting.
                     let state = tab.t.state();
-                    if matches!(state, State::Blocked | State::Failed | State::Crashed) {
+                    // Not "Waiting for you": the request is there, and the tab has its yellow dot.
+                    if matches!(state, State::Failed | State::Crashed) {
                         let (label, color) = state_style(state, ui.visuals());
                         ui.add_space(8.0);
                         ui.label(RichText::new(label).small().color(color));
@@ -76,7 +80,7 @@ impl PierApp {
                 // The open conversations, files and pages, in what is left: the head says no title of its own.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.shrink_clip_rect(ui.max_rect());
-                    self.tab_row(ui, new_page);
+                    self.tab_row(ui, new_page, resized);
                 });
             });
         });
@@ -84,7 +88,7 @@ impl PierApp {
     }
 
     /// The open conversations as chips; + opens the New conversation page.
-    fn tab_row(&mut self, ui: &mut egui::Ui, new_page: bool) {
+    fn tab_row(&mut self, ui: &mut egui::Ui, new_page: bool, resized: bool) {
         let (mut select, mut close, mut cancel, mut add, mut rename) = (None, None, false, false, None);
         // From a tab's menu: opened in a pane on a side of the active one, or its pane closed.
         let mut pane_to: Option<(u64, Option<super::panes::Zone>)> = None;
@@ -120,7 +124,7 @@ impl PierApp {
                             let title = tab.title();
                             let state = tab.t.state();
                             let width = if active { active_title } else { max_title };
-                            let look = Look { mark: Some(&tab.folder), state: Some(state), edited: false };
+                            let look = Look { mark: Some(&tab.folder), state: Some(state), edited: false, resized };
                             let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, width, active, true, look);
                             // The whole title (the tab may cut it), its folder, and what Pi is doing there.
                             let mut tip = format!("{title}\n{}", super::folder_name(&tab.folder));
@@ -174,10 +178,10 @@ impl PierApp {
                         // The open files, each its own tab: the dot of unsaved edits where its × is.
                         for (j, file) in self.files.iter().enumerate() {
                             let active = self.file_shown == Some(j) && !new_page;
-                            let icon = if super::files_view::is_markdown(&file.path) { icons::FILE_TEXT } else { icons::FILE_CODE };
+                            let icon = super::files_view::file_icon(&file.path);
                             let id = super::panes::file_id(&file.path);
                             let width = if active { active_title } else { max_title };
-                            let look = Look { mark: None, state: None, edited: file.dirty() };
+                            let look = Look { edited: file.dirty(), resized, ..Look::default() };
                             let (r, closed) = tab_item(ui, id, icon, &file.name(), width, active, true, look);
                             // Taken by the pointer, a file goes beside a conversation, in a pane.
                             if r.drag_started()
@@ -202,7 +206,8 @@ Drag it beside a conversation to see both",
                             let title = page.title();
                             let active = self.in_pane(page.id) && !new_page && self.file_shown.is_none();
                             let width = if active { active_title } else { max_title };
-                            let (r, closed) = tab_item(ui, page.id, icons::GLOBE, &title, width, active, true, Look::default());
+                            let (r, closed) =
+                                tab_item(ui, page.id, icons::GLOBE, &title, width, active, true, Look { resized, ..Look::default() });
                             if r.drag_started()
                                 && let Some(at) = r.interact_pointer_pos()
                             {
@@ -233,7 +238,7 @@ Drag it beside a conversation to see both",
                                 active_title,
                                 true,
                                 !self.ws.tabs.is_empty(),
-                                Look::default(),
+                                Look { resized, ..Look::default() },
                             );
                             cancel = closed;
                         }
@@ -253,10 +258,18 @@ Drag it beside a conversation to see both",
                                 style::icon_button(ui, icon, hint, false).clicked()
                             }
                         };
+                        // They slide along with the tabs before them.
+                        let (from, x) = (style::paint_mark(ui), ui.cursor().left() - ui.min_rect().left());
+                        let slide = egui::Id::NULL.with("tab buttons at");
+                        if resized {
+                            motion::land(ui.ctx(), slide);
+                        }
+                        let off = motion::glide(ui.ctx(), slide, x, SLIDE) - x;
                         add = button(ui, icons::PLUS, "New conversation (Ctrl+T)");
                         if !self.ws.tabs.is_empty() {
                             new_browser = button(ui, icons::GLOBE, "New browser tab, beside the conversation");
                         }
+                        motion::shift(ui, from, egui::vec2(off, 0.0));
                         if (add || new_browser)
                             && let Some(p) = pointer
                         {
@@ -270,9 +283,10 @@ Drag it beside a conversation to see both",
         }
         if let Some(j) = select_file {
             // Shown in a pane already: the panes stay; else it takes the conversation's place.
-            if self.in_pane(super::panes::file_id(&self.files[j].path)) {
-                self.file_shown = None;
-                self.new_page = None;
+            let id = super::panes::file_id(&self.files[j].path);
+            if self.in_pane(id) {
+                self.uncover();
+                self.show_lone(id);
             } else {
                 self.show_file(j);
             }
@@ -284,7 +298,7 @@ Drag it beside a conversation to see both",
             self.close_browser(id);
         }
         if new_browser {
-            self.new_browser(ui.ctx(), "");
+            self.new_browser(ui.ctx());
         }
         if let Some(j) = close_file {
             self.close_file(j, true);
@@ -304,10 +318,10 @@ Drag it beside a conversation to see both",
             self.close_tab(ui.ctx(), i);
         }
         if cancel {
-            self.new_page = None;
+            self.leave_new_page();
         }
         if add {
-            self.new_page = Some(super::new_page::NewPage { folder: self.ws.active_folder(), ..Default::default() });
+            self.open_new_page(None);
         }
     }
 }
@@ -316,6 +330,8 @@ Drag it beside a conversation to see both",
 const TAB_PAD: f32 = 10.0;
 /// A chip's height.
 const TAB_H: f32 = 28.0;
+/// How long a chip takes to its new place when one opens, closes or becomes the active one.
+const SLIDE: f32 = motion::MOVE;
 /// A chip with no title: its icon and ×.
 const CHIP_ALONE: f32 = TAB_PAD + 14.0 + 26.0;
 
@@ -326,6 +342,8 @@ struct Look<'a> {
     mark: Option<&'a std::path::Path>,
     state: Option<State>,
     edited: bool,
+    /// The strip's own width just changed: the chip is where it goes at once.
+    resized: bool,
 }
 
 /// A chip: its icon (or its folder's mark), its title (fading out past `max_title`) and x when it can close; the
@@ -342,18 +360,40 @@ fn tab_item(
     closable: bool,
     look: Look,
 ) -> (egui::Response, bool) {
-    let Look { mark, state, edited } = look;
+    let Look { mark, state, edited, resized } = look;
     let t = style::theme(ui);
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let color = if active { t.fg } else { t.dim };
+    let key = egui::Id::NULL.with(("tab chip", id));
+    let on = motion::toggle(ui.ctx(), key.with("active"), active, motion::QUICK);
+    let color = style::mix(t.dim, t.fg, on);
     // No room for a title: the icon alone (its tip says the title).
-    let galley = (max_title > 0.0).then(|| style::faded(ui, title, font, color, max_title));
+    let mut galley = (max_title > 0.0).then(|| style::faded(ui, title, font.clone(), color, max_title));
     let text = galley.as_ref().map_or(0.0, |g| 8.0 + g.size().x.min(max_title));
-    let width = TAB_PAD + 14.0 + text + if closable { 26.0 } else { 12.0 };
+    let around = TAB_PAD + 14.0 + if closable { 26.0 } else { 12.0 };
+    let width = around + text;
     // Conversations' and files' tabs are taken by the pointer to a pane.
     let sense = if id == u64::MAX { egui::Sense::click() } else { egui::Sense::click_and_drag() };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TAB_H), sense);
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // Its room is where it goes; it glides there from where it was, in the strip's own points (scrolling moves it at
+    // once), and answers the pointer where it is seen. A new one fades in, in place.
+    let (room, _) = ui.allocate_exact_size(egui::vec2(width, TAB_H), egui::Sense::hover());
+    let ctx = ui.ctx().clone();
+    let born = motion::since(&ctx, key);
+    if resized || born == ctx.input(|i| i.time) {
+        motion::land(&ctx, key.with("x"));
+        motion::land(&ctx, key.with("width"));
+    }
+    let start = ui.min_rect().left();
+    let x = start + motion::glide(&ctx, key.with("x"), room.left() - start, SLIDE);
+    let wide = motion::glide(&ctx, key.with("width"), width, SLIDE);
+    if (wide - width).abs() > 0.5 {
+        // On its way, its title fills the room there is, fading out at its end as ever.
+        let room = wide - around - 8.0;
+        galley = (room > 1.0).then(|| style::faded(ui, title, font, color, room));
+    }
+    let rect = egui::Rect::from_min_size(egui::pos2(x, room.top()), egui::vec2(wide, TAB_H));
+    let response = ui.interact(rect, key, sense).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let opacity = ui.opacity();
+    ui.multiply_opacity(motion::entrance(&ctx, born, motion::SHOW));
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, title));
     let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(18.0, 18.0));
     let close = closable.then(|| ui.interact(close_rect, ui.make_persistent_id(("tab_close", id)), egui::Sense::click()));
@@ -361,10 +401,11 @@ fn tab_item(
         style::focus_ring(ui, &response, rect);
         let r = style::radius(ui);
         let lit = style::hover_fade(ui, &response, response.hovered());
-        if active {
-            ui.painter().rect_filled(rect, r, t.tint(t.accent, 0.12));
-        } else if lit > 0.0 {
-            ui.painter().rect_filled(rect, r, t.wash(0.05 * lit));
+        if lit > 0.0 && on < 1.0 {
+            ui.painter().rect_filled(rect, r, t.wash(0.05 * lit * (1.0 - on)));
+        }
+        if on > 0.0 {
+            ui.painter().rect_filled(rect, r, t.tint(t.accent, 0.12).gamma_multiply(on));
         }
         let spot = egui::Rect::from_min_size(rect.left_top() + egui::vec2(TAB_PAD, 0.0), egui::vec2(14.0, TAB_H));
         if state == Some(State::Running) {
@@ -387,12 +428,15 @@ fn tab_item(
             ui.painter().circle(at, 3.5, dot, egui::Stroke::new(1.5, ring));
         }
         if let Some(galley) = galley {
-            ui.painter().galley(egui::pos2(rect.left() + TAB_PAD + 22.0, rect.center().y - galley.size().y / 2.0), galley, color);
+            let at = egui::pos2(rect.left() + TAB_PAD + 22.0, rect.center().y - galley.size().y / 2.0);
+            ui.painter().galley(at, galley, color);
         }
         if let Some(close) = &close {
             if close.hovered() {
                 ui.painter().rect_filled(close_rect, r, t.wash(0.10));
             }
+            close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {title}")));
+            style::focus_ring(ui, close, close_rect);
             // Edited, not saved: a dot in the ×'s place, the × back under the pointer.
             if edited && !close.hovered() {
                 ui.painter().circle_filled(close_rect.center(), 3.5, t.yellow);
@@ -401,6 +445,7 @@ fn tab_item(
             }
         }
     }
+    ui.set_opacity(opacity);
     let tip = match state {
         Some(_) => "Close (stops its Pi). Ctrl+W when it is idle",
         None if edited => "Edited, not saved: close (asks first)",
@@ -422,47 +467,55 @@ pub(super) fn context_color(percent: Option<f64>, v: &egui::Visuals) -> Color32 
 /// What a permission mode (a `MODES` key) lets Pi do, in a line.
 pub(super) fn mode_help(key: &str) -> &'static str {
     match key {
-        "accept-edits" => "Writes inside the folder pass; outside it, and commands, ask.",
+        "accept-edits" => "Edits in the folder pass; anything else asks.",
         "plan" => "Read-only: whatever writes or runs is refused.",
         _ => "Every tool that writes or runs waits for your approval.",
     }
 }
 
-/// The permission mode Pier's extension reports, and the menu to switch it (applied at once, even during a run).
-pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str) {
-    let color = if current == MODES[0].1 { ui.visuals().weak_text_color() } else { ui.visuals().warn_fg_color };
+/// The permission modes as a menu's rows, `current` (a `MODES` key) checked: the key of the one picked.
+pub(super) fn mode_rows(ui: &mut egui::Ui, current: &str) -> Option<&'static str> {
     let mut pick = None;
-    let button = egui::Button::new(style::picked(RichText::new(current).color(color), ui));
-    let (response, _) = menu::show(ui, button, |ui| {
-        for (key, label) in MODES.iter() {
-            if menu::Item::new(label).chosen(*label == current).detail(mode_help(key)).show(ui).clicked() {
-                pick = Some(*key);
-                ui.close();
-            }
+    for (key, label) in MODES {
+        if menu::Item::new(label).chosen(key == current).detail(mode_help(key)).show(ui).clicked() {
+            pick = Some(key);
+            ui.close();
         }
-        menu::note(ui, "Back to Supervised in every new tab and after a fork.");
+    }
+    pick
+}
+
+/// The permission mode Pier's extension reports (its label), and the menu to switch it (applied at once, even during
+/// a run).
+pub(super) fn mode_menu(tab: &mut Tab, ui: &mut egui::Ui, current: &str, shape: super::composer::Shape) {
+    let button = super::composer::mode_button(ui, current, shape);
+    let key = MODES.iter().find(|(_, label)| *label == current).map_or("", |m| m.0);
+    let mut pick = None;
+    menu::under(ui, button, |ui| {
+        pick = mode_rows(ui, key);
+        menu::note(ui, "A fork starts in Supervised. So does a new conversation, unless you choose another mode.");
         menu::separator(ui);
-        let edit = menu::Item::new("Edit allowed commands…").icon(icons::PENCIL).show(ui).tip(
-            "Commands that run without asking (except in Plan): a single command starting with an entry, inside the folder, nothing risky.",
-        );
+        let edit = menu::Item::new("Edit allowed commands…")
+            .icon(icons::PENCIL)
+            .show(ui)
+            .tip("Commands Pi runs without asking, in every project, except in Plan.");
         if edit.clicked() {
             let opened =
                 pier::allowlist::ensure_file(&pier::allowlist::path()).and_then(|p| super::open_in_editor(&p).map_err(|e| e.to_string()));
             if let Err(e) = opened {
-                tab.t.error(format!("Cannot open the allowlist: {e}"));
+                tab.t.error(format!("Cannot open the allowed commands: {e}"));
             }
             ui.close();
         }
     });
-    response.tip("Permission mode of this tab");
     if let Some(key) = pick {
         tab.set_mode(key);
     }
 }
 
 /// How full the model's window is, as a ring beside the send button: it fills as the context grows, amber near the
-/// limit, red at it. Its help gives the numbers and the session's cost.
-pub(super) fn context_ring(tab: &Tab, ui: &mut egui::Ui) {
+/// limit, red at it. Its help gives the numbers and the session's cost; its menu makes room now.
+pub(super) fn context_ring(tab: &mut Tab, ui: &mut egui::Ui) {
     let Some(stats) = tab.t.stats() else { return };
     let Some(c) = &stats.context_usage else { return };
     let t = style::theme(ui);
@@ -473,7 +526,7 @@ pub(super) fn context_ring(tab: &Tab, ui: &mut egui::Ui) {
         Some(p) if p >= CONTEXT_WARN => v.warn_fg_color,
         _ => t.fg.gamma_multiply(0.7),
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 28.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 28.0), egui::Sense::click());
     let center = rect.center();
     let radius = 7.0;
     let painter = ui.painter();
@@ -481,6 +534,7 @@ pub(super) fn context_ring(tab: &Tab, ui: &mut egui::Ui) {
     // From the top, clockwise; at least a sliver once there is anything.
     let share = percent.map_or(0.0, |p| (p / 100.0).clamp(0.0, 1.0) as f32);
     let share = if share > 0.0 { share.max(0.03) } else { 0.0 };
+    let share = super::motion::glide(ui.ctx(), egui::Id::NULL.with(("context ring", tab.id)), share, super::motion::MOVE);
     if share > 0.0 {
         let steps = (share * 48.0).ceil().max(2.0) as usize;
         let start = -std::f32::consts::FRAC_PI_2;
@@ -500,27 +554,55 @@ pub(super) fn context_ring(tab: &Tab, ui: &mut egui::Ui) {
     let tokens = c.tokens.map_or_else(|| "?".to_owned(), |t| format!("{:.1}k", t as f64 / 1000.0));
     let window = format!("{:.0}k", c.context_window as f64 / 1000.0);
     let cost = if stats.cost >= 0.01 { format!("${:.2}", stats.cost) } else { format!("${:.4}", stats.cost) };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("Context {used}")));
-    response
-        .tip(format!("Context: {used}, {tokens} of {window} tokens\nSession cost: {cost}\nPi compacts the session as it nears the limit."));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Context {used}")));
+    style::focus_ring(ui, &response, rect);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).tip(format!(
+        "Context: {used}, {tokens} of {window} tokens\nCost: {cost}\nNear the limit, Pi makes a summary and goes on from it."
+    ));
+    let busy = tab.busy();
+    let (_, asked) = menu::under(ui, response, |ui| {
+        if busy {
+            menu::note(ui, "Once Pi is done, you can make a summary here.");
+            return false;
+        }
+        let asked = menu::Item::new("Make a summary now").show(ui).clicked();
+        menu::note(ui, "More room for Pi, which forgets some details.");
+        if asked {
+            ui.close();
+        }
+        asked
+    });
+    if asked == Some(true) {
+        tab.compact("");
+    }
 }
 
-/// Current model; the menu lists Pi's models (asked when it opens) with a search box, since providers can have hundreds.
-pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
+/// What the model button says: who answers, and how hard it thinks (nothing for a model that does not).
+pub(super) fn model_words(tab: &Tab) -> (String, Option<String>) {
     // Pi says "unknown" when it has no model it may use.
     let chosen = tab.t.model().filter(|m| m.id != "unknown");
-    let current = match (chosen, tab.t.answered_by.as_deref()) {
+    let model = match (chosen, tab.t.answered_by.as_deref()) {
         // Auto: the model it picked last, so you see who answers.
-        (Some(m), Some(by)) if m.provider == "pier" => format!("Auto → {}", super::catalog::model_label(by)),
-        (Some(m), _) if m.provider == "pier" && m.id == "auto" => "Auto".to_owned(),
-        (Some(m), _) => m.name.clone().unwrap_or_else(|| m.id.clone()),
+        (Some(m), Some(by)) if m.provider == "pier" => format!("Auto → {}", super::catalog::label(by)),
+        (Some(m), _) => super::catalog::label(&m.key()),
         (None, _) => "Choose a model".to_owned(),
     };
+    let level = tab.t.thinking().filter(|_| tab.t.thinking_levels().len() > 1).map(super::catalog::level_name);
+    (model, level)
+}
+
+/// Current model and thinking level. The menu lists Pi's models (asked when it opens) with a search box, since
+/// providers can have hundreds; under them, the levels the model accepts.
+pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui, shape: super::composer::Shape) {
+    let chosen = tab.t.model().filter(|m| m.id != "unknown");
     let current_key = chosen.map(|m| m.key());
     // The filter's text is pure UI state: kept in egui's memory, not in the tab.
     let filter_id = ui.make_persistent_id(("model_filter", tab.id));
     let known = tab.t.models_known();
-    let (response, picked) = menu::show(ui, egui::Button::new(style::picked(current, ui)), |ui| {
+    let (model, level) = model_words(tab);
+    let button = super::composer::model_button(ui, &model, level.as_deref(), shape);
+    let mut thinking = None;
+    let (response, picked) = menu::under(ui, button, |ui| {
         ui.set_min_width(340.0);
         if tab.t.models().is_empty() {
             // Not asked yet or on its way; or Pi has none: no provider has a key.
@@ -542,7 +624,7 @@ pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
             return None;
         }
         let mut filter = menu::Filter::show(ui, filter_id, "Search models");
-        // Each model under its provider, by its name; the search also finds provider/id.
+        // Each model under its provider, by its id as everywhere in Pier; the search also finds its name and provider/id.
         let matching: Vec<_> = tab
             .t
             .models()
@@ -550,20 +632,21 @@ pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
             // Pier's agents' own models (pier/worker…) are theirs, not a choice for a conversation.
             .filter(|m| m.provider != "pier" || m.id == "auto")
             .filter_map(|m| {
-                let name = m.name.clone().unwrap_or_else(|| m.id.clone());
-                let found = filter.find(&name).or_else(|| filter.find(&m.key()).map(|_| None))?;
-                Some((m, name, found))
+                let id = if m.provider == "pier" { super::catalog::label(&m.key()) } else { m.id.clone() };
+                let by = |text: &str| filter.find(text).map(|_| None);
+                let found = filter.find(&id).or_else(|| m.name.as_deref().and_then(by)).or_else(|| by(&m.key()))?;
+                Some((m, id, found))
             })
             .take(MODEL_LIST_MAX)
             .collect();
-        let (lit, entered) = filter.rows(ui, matching.len());
+        let (lit, entered) = filter.rows(ui, matching.len(), matching.iter().position(|m| Some(m.0.key()) == current_key));
         let mut pick = entered.map(|n| matching[n].0.clone());
         super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(360.0), [false, true], |ui| {
             if matching.is_empty() {
                 menu::note(ui, "No model matches.");
             }
             let mut provider = "";
-            for (n, (m, name, found)) in matching.iter().enumerate() {
+            for (n, (m, id, found)) in matching.iter().enumerate() {
                 if m.provider != provider {
                     if !provider.is_empty() {
                         ui.add_space(4.0);
@@ -571,31 +654,27 @@ pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
                     provider = &m.provider;
                     menu::heading(ui, &super::catalog::provider_name(provider));
                 }
-                let mut what = Vec::new();
-                if m.reasoning {
-                    what.push("thinks");
-                }
-                if m.input.iter().any(|i| i == "image") {
-                    what.push("images");
-                }
-                let note = what.join(" · ");
                 let key = m.key();
-                let mut item =
-                    menu::Item::new(name).chosen(current_key.as_deref() == Some(key.as_str())).lit(n == lit).found(found.clone());
-                if !note.is_empty() {
-                    item = item.note(&note);
-                }
-                if item.show(ui).tip(key).clicked() {
+                let item = menu::Item::new(id).chosen(current_key.as_deref() == Some(key.as_str())).lit(n == lit).found(found.clone());
+                let r = item.detail(super::catalog::abilities(m.reasoning, m.input.iter().any(|i| i == "image"))).show(ui).tip(key);
+                filter.follow(ui, n, &r);
+                if r.clicked() {
                     pick = Some((*m).clone());
                 }
             }
         });
+        let levels = tab.t.thinking_levels();
+        if levels.len() > 1 {
+            menu::separator(ui);
+            let names: Vec<String> = levels.iter().map(|l| super::catalog::level_name(l)).collect();
+            let on = levels.iter().position(|l| tab.t.thinking() == Some(l));
+            thinking = menu::choices(ui, "Thinking", &names, on).map(|n| levels[n].clone());
+        }
         menu::separator(ui);
-        if menu::Item::new("Providers and keys…").icon(icons::SETTINGS).show(ui).clicked() {
+        if menu::Item::new("Providers and accounts…").icon(icons::SETTINGS).show(ui).clicked() {
             super::settings_page::open_at(ui.ctx(), "models");
             ui.close();
         }
-        menu::Filter::footer(ui);
         if pick.is_some() {
             ui.close();
         }
@@ -607,24 +686,7 @@ pub(super) fn model_menu(tab: &mut Tab, ui: &mut egui::Ui) {
     if let Some(Some(m)) = picked {
         tab.set_model(&m);
     }
-}
-
-/// Thinking level, limited to what the current model accepts; hidden for models without reasoning.
-pub(super) fn thinking_menu(tab: &mut Tab, ui: &mut egui::Ui) {
-    if tab.t.thinking_levels().len() < 2 {
-        return;
-    }
-    let current = tab.t.thinking().map(str::to_owned).unwrap_or_else(|| "?".into());
-    let mut pick = None;
-    menu::show(ui, egui::Button::new(style::picked(format!("thinking: {current}"), ui)), |ui| {
-        for level in tab.t.thinking_levels() {
-            if menu::Item::new(level).chosen(*level == current).show(ui).clicked() {
-                pick = Some(level.clone());
-                ui.close();
-            }
-        }
-    });
-    if let Some(level) = pick {
+    if let Some(level) = thinking {
         tab.set_thinking(&level);
     }
 }

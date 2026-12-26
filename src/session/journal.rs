@@ -74,7 +74,7 @@ pub enum Record {
 }
 
 pub fn dir() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("journal")
+    crate::files::data_dir().join("journal")
 }
 
 fn now_ms() -> u128 {

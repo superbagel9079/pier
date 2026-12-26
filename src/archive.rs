@@ -1,4 +1,4 @@
-//! Archived sessions, hidden from Pier's Resume window and listed in `%APPDATA%\pier\archived.json`.
+//! Archived sessions, hidden from Pier's sidebar and listed in `%APPDATA%\pier\archived.json`.
 //! Pi's session files are never touched, so Pi's own /resume still lists them.
 
 use crate::files::write_atomic;
@@ -31,7 +31,11 @@ impl Archive {
 
     /// Archives or restores `session` and saves. Rereads first: another Pier window may have changed the list.
     pub fn set(&mut self, session: &Path, archived: bool) -> std::io::Result<()> {
-        self.sessions = Self::load(self.file.clone()).sessions;
+        self.sessions = match crate::files::read_json(&self.file) {
+            Ok(list) => list.unwrap_or_default(),
+            Err(e) if e.held => return Err(std::io::Error::other(e.why)), // not a list of one over the whole of it
+            Err(_) => BTreeSet::new(),
+        };
         let changed = if archived { self.sessions.insert(session.to_path_buf()) } else { self.sessions.remove(session) };
         if !changed {
             return Ok(());

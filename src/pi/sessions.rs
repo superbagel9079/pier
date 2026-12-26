@@ -41,11 +41,44 @@ pub fn home() -> PathBuf {
 /// Pi's folder name for a cwd: separators and `:` become `-`, wrapped in `--`.
 // shortcut: default session dir only (ignores `--session-dir` and settings), read Pi's setting if someone moves it.
 pub fn dir_for(cwd: &Path) -> PathBuf {
-    let s = cwd.to_string_lossy();
-    // Pi names the folder after its plain cwd: no verbatim `\\?\` prefix, no trailing separator. Case does not matter.
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches(['/', '\\']);
-    let name: String = s.trim_start_matches(['/', '\\']).chars().map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
-    home().join(".pi/agent/sessions").join(format!("--{name}--"))
+    super::config::agent_dir().join("sessions").join(dir_name(&cwd.to_string_lossy()))
+}
+
+/// A path as Pi writes it: without the verbatim `\\?\` prefix Windows gives a canonical one.
+pub(super) fn plain(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
+}
+
+/// As Pi names it after its plain cwd: no trailing separator but a drive's or a share's own, one leading separator
+/// dropped. Case does not matter.
+fn dir_name(cwd: &str) -> String {
+    let plain = plain(cwd);
+    let s = plain.trim_end_matches(['/', '\\']);
+    let share_root = s.starts_with(r"\\") && s[2..].split(['/', '\\']).count() == 2;
+    let root = if s.ends_with(':') || share_root { "-" } else { "" };
+    let name = s.strip_prefix(['/', '\\']).unwrap_or(s).replace(['/', '\\', ':'], "-");
+    format!("--{name}{root}--")
+}
+
+/// Holds a conversation for as long as the file returned lives: two Pi writing one conversation lose messages, and
+/// each Pier window only knows its own tabs. `WouldBlock`: another window has it. `dir`: where the holds are.
+// shortcut: the empty lock files stay, one per conversation ever opened; clear those no window holds if they add up.
+pub fn hold(dir: &Path, session: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    // Over the whole path: the same name from every version of Pier.
+    let path = session.to_string_lossy().to_lowercase();
+    let hash = super::process::fingerprint(path.as_bytes());
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join(format!("{hash:016x}.lock")))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+/// Where the conversations open in a window are held.
+pub fn holds() -> PathBuf {
+    crate::files::data_dir().join("open")
 }
 
 /// Moves a saved session to the Recycle Bin (deleted for good elsewhere): the one thing Pier writes in Pi's folder,
@@ -136,14 +169,14 @@ fn shorten(text: &str) -> String {
     crate::text::shorten(first, TITLE_CHARS)
 }
 
-/// The session's name (its last `session_info` entry) if it has one, else its first user message; and the start of
-/// Pi's last answer. Only lines that can hold these are parsed (the last answer once, at the end): files can be large.
 /// A saved session's title, when it was last written and its size: what is shown while it opens.
 pub fn about(path: &Path) -> Option<(String, std::time::SystemTime, u64)> {
     let meta = path.metadata().ok()?;
     Some((title_of(path).0, meta.modified().ok()?, meta.len()))
 }
 
+/// The session's name (its last `session_info` entry) if it has one, else its first user message; and the start of
+/// Pi's last answer. Only lines that can hold these are parsed (the last answer once, at the end): files can be large.
 fn title_of(path: &Path) -> (String, String) {
     let fallback = || path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let Ok(file) = std::fs::File::open(path) else { return (fallback(), String::new()) };
@@ -185,9 +218,14 @@ const SNIPPET_SIDE: usize = 40;
 /// around the match; `None` when no message has it. Tool calls, tool output and thinking are not searched.
 pub fn search(path: &Path, query: &str) -> Option<String> {
     let q = query.to_lowercase();
+    // Written as they are in the file, so a line without the words is not parsed. JSON writes `"` and `\` otherwise.
+    let as_written = !q.contains(['"', '\\']);
     let file = std::fs::File::open(path).ok()?;
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         if !line.contains(r#""type":"message""#) || !(line.contains(r#""role":"user""#) || line.contains(r#""role":"assistant""#)) {
+            continue;
+        }
+        if as_written && !line.to_lowercase().contains(&q) {
             continue;
         }
         let Some(m) = serde_json::from_str::<Line>(&line).ok().and_then(|l| l.message) else { continue };
@@ -271,6 +309,11 @@ mod tests {
         assert_eq!(search(&path, "parser").as_deref(), Some("Fix the PARSER please"), "case-insensitive, first match");
         assert_eq!(search(&path, "TOKENIZER").as_deref(), Some("Done. The tokenizer now handles nested quotes, which the ol…"));
         assert_eq!(search(&path, "zebra"), None, "tool output is not searched");
+        let quoted = r#"{"type":"message","message":{"role":"user","content":"Open \"C:\\Été\" now"}}"#;
+        std::fs::write(&path, quoted).unwrap();
+        for words in [r#""c:"#, r"C:\été", "éTÉ", "now"] {
+            assert!(search(&path, words).is_some(), "{words}, however JSON writes it");
+        }
         let long = format!("{}needle{}", "a".repeat(100), "b".repeat(100));
         // 'ẞ' (3 bytes) lowercases to 'ß' (2) and 'İ' (2) to 'i̇' (3): same total length, shifted positions.
         assert!(snippet("ẞİ needle", "needle").unwrap().contains("needle"), "no panic on shifted positions");
@@ -324,5 +367,33 @@ mod tests {
         assert_eq!(title_of(&path), (path.file_stem().unwrap().to_string_lossy().into_owned(), String::new()));
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_is_held_by_one_window_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("pier-holds-{}", std::process::id()));
+        let file = Path::new(r"\\?\C:\Users\me\.pi\agent\sessions\a.jsonl");
+        let first = hold(&dir, file).unwrap();
+        let again = hold(&dir, Path::new(r"\\?\c:\users\me\.pi\agent\sessions\a.jsonl"));
+        assert_eq!(again.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(hold(&dir, Path::new(r"\\?\C:\Users\me\.pi\agent\sessions\b.jsonl")).is_ok(), "another one is free");
+        drop(first);
+        assert!(hold(&dir, file).is_ok(), "let go with its tab");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folders_are_named_as_pi_names_them() {
+        for (cwd, name) in [
+            (r"C:\work\blog", "--C--work-blog--"),
+            (r"\\?\C:\work\blog\", "--C--work-blog--"),
+            (r"D:\", "--D----"),
+            (r"\\nas\share\blog", "---nas-share-blog--"),
+            (r"\\?\UNC\nas\share\blog", "---nas-share-blog--"),
+            (r"\\nas\share", "---nas-share---"),
+            ("/home/me", "--home-me--"),
+        ] {
+            assert_eq!(dir_name(cwd), name, "{cwd}");
+        }
     }
 }

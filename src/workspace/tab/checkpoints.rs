@@ -4,7 +4,7 @@ use super::{BEFORE_MESSAGE, Tab};
 use crate::checkpoint::{Done, Job, Saved, Worker};
 use crate::pi::protocol::Command;
 use crate::session::journal::Record;
-use crate::session::transcript::{Entry, Kind, Transcript};
+use crate::session::transcript::{Entry, Kind, Transcript, same_message};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -53,8 +53,13 @@ impl Tab {
                 (Kind::Checkpoint, Some(before), Some(id)) => {
                     free.insert(before.trim(), id);
                 }
+                (Kind::User, _, Some(id)) => {
+                    pairs.insert(i, id);
+                }
                 (Kind::User, ..) => {
-                    if let Some(id) = free.remove(e.text.trim()) {
+                    let text = e.text.trim();
+                    let sent = if free.contains_key(text) { Some(text) } else { free.keys().find(|k| same_message(k, text)).copied() };
+                    if let Some(id) = sent.and_then(|text| free.remove(text)) {
                         pairs.insert(i, id);
                     }
                 }
@@ -64,8 +69,26 @@ impl Tab {
         pairs
     }
 
+    /// Writes down the checkpoint of each message Pi has just read, and asks for those of a history that has just come.
+    pub(super) fn keep_checkpoints(&mut self) {
+        let read = std::mem::take(&mut self.t.just_read);
+        let loaded = std::mem::take(&mut self.t.history_loaded);
+        let Some(w) = &self.checkpoints else { return };
+        if !read.is_empty() {
+            let pairs = self.checkpoints_by_message();
+            for i in read {
+                if let (Some(id), Some(sent_at)) = (pairs.get(&i), self.t.entries.get(i).and_then(|e| e.sent_at)) {
+                    w.send(Job::Note { sent_at, id: (*id).to_owned() });
+                }
+            }
+        }
+        if loaded {
+            w.send(Job::Points);
+        }
+    }
+
     /// Switches the tab to a new session going on from just before the user message `entry_id` (the original stays
-    /// in Resume); its text comes back to the editor. `restore`: first put the files back as they were before it.
+    /// in the sidebar); its text comes back to the editor. `restore`: first put the files back as they were before it.
     pub fn fork(&mut self, entry_id: &str, restore: Option<String>) {
         if self.busy() {
             self.t.error("Not forked: wait until the run ends.");
@@ -95,10 +118,13 @@ impl Tab {
         self.t.fork_messages.clear();
         self.refresh_fork_messages();
         let text = text.trim().to_owned();
-        let message = self.t.entries.iter().enumerate().filter(|(_, e)| e.kind == Kind::User && e.text.trim() == text).nth(nth);
+        let same: Vec<_> = self.t.entries.iter().enumerate().filter(|(_, e)| e.kind == Kind::User && e.text.trim() == text).collect();
+        let message = same.get(nth).copied();
+        // Pi's list also has the messages of branches left behind, which the tab does not show: counted from the last.
+        let after = same.len().saturating_sub(nth + 1);
         let checkpoint = message.filter(|_| restore).and_then(|(i, _)| self.checkpoints_by_message().get(&i).map(|c| c.to_string()));
         let images = message.map(|(_, e)| super::contents(e)).unwrap_or_default();
-        self.edit_pending = Some(super::Edit { text, nth, checkpoint, images });
+        self.edit_pending = Some(super::Edit { text, after, checkpoint, images });
     }
 
     /// Runs the pending Edit once Pi's list has come back.
@@ -108,7 +134,7 @@ impl Tab {
             return;
         }
         let Some(edit) = self.edit_pending.take() else { return };
-        let found = self.t.fork_messages.iter().filter(|m| m.text.trim() == edit.text).nth(edit.nth).map(|m| m.entry_id.clone());
+        let found = self.t.fork_messages.iter().rev().filter(|m| m.text.trim() == edit.text).nth(edit.after).map(|m| m.entry_id.clone());
         let Some(entry_id) = found else {
             self.t.error("Not forked: Pi no longer has that message.");
             return;
@@ -136,7 +162,7 @@ impl Tab {
             t.journal.push(Record::Checkpoint { id: saved.id.clone() });
             t.entries.push(Entry { checkpoint: Some(saved.id.clone()), before, ..Entry::new(Kind::Checkpoint, text) });
             if !saved.locked.is_empty() {
-                let msg = format!("Not in this checkpoint (locked by another program): {}", saved.locked.join(", "));
+                let msg = format!("Not in this restore point, in use by another program: {}", saved.locked.join(", "));
                 t.notice(msg);
             }
         };
@@ -144,6 +170,11 @@ impl Tab {
             Done::Files(Ok(files)) => {
                 self.files = files;
                 self.file_matches = None;
+            }
+            Done::Points(points) => {
+                for e in self.t.entries.iter_mut().filter(|e| e.kind == Kind::User) {
+                    e.checkpoint = e.sent_at.and_then(|at| points.get(&at).cloned());
+                }
             }
             Done::Files(Err(e)) => self.t.notice(format!("File list unavailable for @: {e}")),
             Done::Snapshot(result) => {
@@ -160,7 +191,7 @@ impl Tab {
                 };
                 match &result {
                     Ok(s) => saved(&mut self.t, s, if text.is_some() { BEFORE_MESSAGE } else { "Files saved (message not sent)" }, text),
-                    Err(e) => self.t.notice(format!("No checkpoint: {e}")),
+                    Err(e) => self.t.notice(format!("No restore point: {e}")),
                 }
                 // Sent even without a checkpoint: the notice says so, and holding the message back would lose it.
                 if let Some(prompt) = prompt {
@@ -184,7 +215,7 @@ impl Tab {
                                 self.t.notice("Files restored; forking…");
                                 self.send(Command::Fork { entry_id });
                             }
-                            None => self.t.notice("Files restored. Pi was not told; say so if it matters."),
+                            None => self.t.notice("Files restored. Pi does not know: tell it if needed."),
                         }
                     }
                     (Err(e), _) | (Ok(_), Err(e)) => {

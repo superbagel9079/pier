@@ -6,6 +6,7 @@ use super::{icons, style};
 use eframe::egui::{self, Color32, RichText};
 use pier::diag::{self, Kind, Source};
 use pier::session::state::State;
+use pier::text::count;
 use pier::workspace::Workspace;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -105,14 +106,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
 
 /// A program's first line of output, run without a console window.
 fn quiet(program: &std::path::Path, arg: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.arg(arg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().ok()?;
+    let out = pier::command::quiet_command(program).arg(arg).output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().next().map(|l| l.trim().to_owned())
 }
 
@@ -153,37 +147,39 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
         + usize::from(c.at.is_some() && c.npx.is_none())
         + usize::from(matches!(c.webview, Some(Err(_))));
     let issues = missing + crashed;
-    ui.horizontal(|ui| {
+    let state = |ui: &mut egui::Ui| {
         let (dot, text) = match (c.at.is_none(), issues, errors.len()) {
             (true, ..) => (t.dim, "Checking…".to_owned()),
             (false, 0, 0) => (t.green, "All good".to_owned()),
-            (false, 0, n) => (t.yellow, format!("Running, with {n} error{} to look at", plural(n))),
-            (false, n, _) => (t.red, format!("{n} thing{} need{} you", plural(n), if n == 1 { "s" } else { "" })),
+            (false, 0, n) => (t.yellow, format!("Running, with {} to look at", count(n, "error"))),
+            (false, n, _) => (t.red, format!("{} need{} you", count(n, "thing"), if n == 1 { "s" } else { "" })),
         };
         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
         ui.painter().circle_filled(r.center(), 4.0, dot);
         ui.label(RichText::new(text).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if c.running { "Checking…" } else { "Check again" };
-            let b = egui::Button::image_and_text(style::image(icons::REFRESH, 14.0).tint(t.fg), label);
-            if ui.add_enabled(!c.running, b).clicked() {
-                check(ui.ctx());
-            }
-            if let Some(at) = &c.at {
-                ui.label(RichText::new(format!("Checked at {at}")).small().weak());
-            }
-        });
+    };
+    style::sides(ui, style::CONTROL_H, state, |ui| {
+        let label = if c.running { "Checking…" } else { "Check again" };
+        let b = egui::Button::image_and_text(style::image(icons::REFRESH, 14.0).tint(t.fg), label);
+        if ui.add_enabled(!c.running, b).clicked() {
+            check(ui.ctx());
+        }
+        if let Some(at) = c.at.as_ref().filter(|_| ui.available_width() > 200.0) {
+            ui.label(RichText::new(format!("Checked at {at}")).small().weak());
+        }
     });
     ui.add_space(14.0);
 
-    // The four cards.
+    // The four numbers.
     let frames: Vec<(f32, f32)> = FRAMES.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
     let draw = median(frames.iter().map(|f| f.0).collect());
     // Frames drawn one after another (scrolling, an animation), not those after a pause.
     let hz = median(frames.iter().map(|f| f.1).filter(|g| *g > 0.5 && *g < 50.0).collect()).map(|g| 1000.0 / g);
     let late = frames.iter().filter(|f| f.0 > 16.7).count();
     let open = ws.tabs.len();
-    ui.columns(4, |cols| {
+    let mut cards = Vec::new();
+    {
+        let mut card = |title, value: &str, color, sub: &str| cards.push((title, value.to_owned(), color, sub.to_owned()));
         let pi = if crashed > 0 {
             (format!("{crashed} stopped"), t.red)
         } else if open == 0 {
@@ -191,7 +187,7 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
         } else {
             ("Ready".to_owned(), t.green)
         };
-        card(&mut cols[0], "Pi", &pi.0, pi.1, &format!("{open} conversation{} · {}", plural(open), c.pi));
+        card("Pi", &pi.0, pi.1, &format!("{} · {}", count(open, "conversation"), c.pi));
         let d = draw.map_or("–".to_owned(), |d| format!("{d:.1} ms"));
         let hz = hz.map_or("idle".to_owned(), |h| format!("{h:.0} Hz"));
         // Coloured by the usual draw time; a late frame now and then is normal (a page opening, fonts loading).
@@ -200,35 +196,47 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
             0 => "none late".to_owned(),
             n => format!("{n} late"),
         };
-        card(&mut cols[1], "Frames", &d, draw_color, &format!("{hz} · {late}"));
+        card("Frames", &d, draw_color, &format!("{hz} · {late}"));
         let (b, bc, bs) = match &c.webview {
             Some(Ok(v)) => ("Ready".to_owned(), t.green, format!("WebView2 {v}")),
             Some(Err(e)) => ("Missing".to_owned(), t.red, e.clone()),
             None => ("…".to_owned(), t.dim, "Checking".to_owned()),
         };
-        card(&mut cols[2], "Browser", &b, bc, &bs);
+        card("Browser", &b, bc, &bs);
         let ec = if errors.is_empty() { t.fg } else { t.red };
-        card(&mut cols[3], "Errors", &errors.len().to_string(), ec, "since Pier started");
-    });
+        card("Errors", &errors.len().to_string(), ec, "since Pier started");
+    }
+    // Two by two in a narrow window: a word is not cut in two.
+    let across = if ui.available_width() < 480.0 { 2 } else { 4 };
+    for (n, line) in cards.chunks(across).enumerate() {
+        if n > 0 {
+            ui.add_space(12.0);
+        }
+        ui.columns(across, |cols| {
+            for (ui, (title, value, color, sub)) in cols.iter_mut().zip(line) {
+                card(ui, title, value, *color, sub);
+            }
+        });
+    }
     ui.add_space(18.0);
 
     // The checks.
     ui.label(RichText::new("Checks").small().weak());
     ui.add_space(4.0);
-    // As the settings' rows: 12 points around the text, 60 at least, a line across the whole card between.
-    style::card(ui).inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
+    // As the settings' rows, a hairline between two.
+    ui.scope(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut first = true;
         let mut item = |ui: &mut egui::Ui, ok: Option<bool>, title: &str, detail: &str, button: Option<&str>| {
             if !first {
                 let y = ui.cursor().top();
-                ui.painter().hline(ui.max_rect().x_range().expand(16.0), y, egui::Stroke::new(1.0, t.line));
+                ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, t.line));
             }
             first = false;
             let mut clicked = false;
             let row = ui.horizontal(|ui| {
-                ui.set_min_height(60.0);
+                ui.set_min_height(50.0);
                 let (icon, color) = match ok {
                     Some(true) => (icons::CHECK, t.green),
                     Some(false) => (icons::CIRCLE_ALERT, t.red),
@@ -238,14 +246,14 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(title);
                     ui.label(RichText::new(detail).small().weak());
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
                 });
                 if let Some(b) = button {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| clicked = ui.button(b).clicked());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| clicked = ui.add(style::button(ui, b)).clicked());
                 }
                 (icon, color, slot)
             });
@@ -312,7 +320,7 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
 }
 
 fn card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32, sub: &str) {
-    style::card(ui).show(ui, |ui| {
+    ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(title).small().weak());
         ui.label(RichText::new(value).size(20.0).color(color));
@@ -326,8 +334,4 @@ fn median(mut v: Vec<f32>) -> Option<f32> {
     }
     v.sort_by(f32::total_cmp);
     Some(v[v.len() / 2])
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
 }

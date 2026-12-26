@@ -1,22 +1,30 @@
-//! Ctrl+F in a conversation: a small bar at the top right, the matches tinted wherever they are written (your
-//! messages, Pi's answers, its steps and thoughts), Enter / Shift+Enter from one to the next, Escape closes it.
+//! Ctrl+F in a conversation or an open file: a small bar at the top right, the matches tinted wherever they are
+//! written, Enter / Shift+Enter from one to the next, Escape closes it.
 
 use super::{icons, style};
 use eframe::egui::{self, Color32, text::LayoutJob};
 use pier::session::transcript::{Entry, Kind};
 
-/// One tab's search: open or not, what is looked for, which match is the current one.
+/// The search of one conversation or file, by its id as the panes know it: open or not, what is looked for, which match
+/// is the current one.
 #[derive(Clone, Default)]
 pub struct Find {
     pub open: bool,
     pub query: String,
     pub current: usize,
-    /// Set when the current match changed: the conversation scrolls to it once.
+    /// Set when the current match changed: it is scrolled to once.
     pub jump: bool,
+    /// Its field is to take the keyboard: at the second frame, as egui draws a new area unusable at its first.
+    focus: bool,
 }
 
 fn id(tab_id: u64) -> egui::Id {
     egui::Id::NULL.with(("find", tab_id))
+}
+
+/// Opens the bar, or goes back to its field.
+pub fn open(ctx: &egui::Context, tab_id: u64) {
+    set(ctx, tab_id, Find { open: true, focus: true, ..get(ctx, tab_id) });
 }
 
 fn query_id() -> egui::Id {
@@ -31,7 +39,7 @@ fn keys_id() -> egui::Id {
     egui::Id::NULL.with("find_keys_to")
 }
 
-/// Side by side: which conversation Ctrl+F opens in (the one under the pointer); `None`: the only one shown.
+/// Side by side: which pane Ctrl+F opens in (the one under the pointer); `None`: the only one shown.
 pub fn keys_to(ctx: &egui::Context, tab_id: Option<u64>) {
     ctx.data_mut(|d| d.insert_temp(keys_id(), tab_id));
 }
@@ -70,7 +78,7 @@ pub fn matches(entries: &[Entry], query: &str) -> Vec<usize> {
 type Found = (String, usize, usize, Vec<usize>);
 
 /// `matches`, walked again only when the words or the conversation changed.
-fn matches_cached(ctx: &egui::Context, tab_id: u64, entries: &[Entry], query: &str) -> Vec<usize> {
+pub fn matches_cached(ctx: &egui::Context, tab_id: u64, entries: &[Entry], query: &str) -> Vec<usize> {
     let key = egui::Id::NULL.with(("find_found", tab_id));
     // Every entry's length, not just the last's: a tool's result grows, a reloaded session has as many entries.
     let (len, last) = (entries.len(), entries.iter().fold(0usize, |h, e| h.wrapping_mul(31).wrapping_add(e.text.len())));
@@ -86,40 +94,53 @@ fn matches_cached(ctx: &egui::Context, tab_id: u64, entries: &[Entry], query: &s
     found
 }
 
-/// Ctrl+F opens the bar (or selects its text again); returns the search as it stands this frame.
-pub fn bar(ui: &mut egui::Ui, tab_id: u64, entries: &[Entry], area: egui::Rect) -> (Find, Vec<usize>) {
-    let ctx = ui.ctx().clone();
-    let mut find = get(&ctx, tab_id);
-    let field = egui::Id::NULL.with(("find_field", tab_id));
-    let ours = ctx.data(|d| d.get_temp::<Option<u64>>(keys_id())).flatten().is_none_or(|to| to == tab_id);
-    if ours && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-        find.open = true;
-        ctx.memory_mut(|m| m.request_focus(field));
+/// Ctrl+F, for this one: opens its bar, or goes back to the bar's field. True when it was pressed.
+pub fn opened(ctx: &egui::Context, tab_id: u64) -> bool {
+    let ours = ctx.data(|d| d.get_temp::<Option<u64>>(keys_id())).flatten().is_none_or(|to| to == tab_id) && !style::covered(ctx);
+    let pressed = ours && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+    if pressed {
+        open(ctx, tab_id);
     }
+    pressed
+}
+
+/// Draws the bar when it is open; returns the search as it stands this frame. `hint`: what its field says when empty.
+/// `from_last`: new words start at their last match, not the first. `count`: looks for the words and says how many
+/// times they are there; called last for the words of the search returned.
+pub fn bar(ui: &mut egui::Ui, tab_id: u64, hint: &str, from_last: bool, area: egui::Rect, mut count: impl FnMut(&str) -> usize) -> Find {
+    let ctx = ui.ctx().clone();
+    opened(&ctx, tab_id);
+    let mut find = get(&ctx, tab_id);
     if !find.open {
         set(&ctx, tab_id, find.clone());
-        return (find, vec![]);
+        return find;
     }
-    let found = matches_cached(&ctx, tab_id, entries, &find.query);
+    let found = count(&find.query);
     let t = style::theme(ui);
     let mut close = false;
     let before = find.query.clone();
     let mut step: i64 = 0;
+    let width = (area.width() - 40.0).clamp(200.0, 300.0);
     egui::Area::new(egui::Id::NULL.with(("find_area", tab_id)))
         .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(area.right() - 330.0, area.top() + 8.0))
+        .fixed_pos(egui::pos2(area.right() - width - 30.0, area.top() + 8.0))
         .show(&ctx, |ui| {
             style::card(ui).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.set_width(300.0);
+                ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add(style::image(icons::SEARCH, 14.0).tint(t.dim));
                     let edit = egui::TextEdit::singleline(&mut find.query)
-                        .id(field)
+                        .id(egui::Id::NULL.with(("find_field", tab_id)))
                         .frame(egui::Frame::NONE)
-                        .hint_text("Find in the conversation")
-                        .desired_width(150.0);
+                        .hint_text(hint)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .desired_width(width - 150.0);
                     let r = ui.add(edit);
+                    if find.focus && r.enabled() {
+                        find.focus = false;
+                        r.request_focus();
+                    }
                     if r.has_focus() || r.lost_focus() {
                         let (enter, shift, esc) =
                             ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
@@ -127,15 +148,15 @@ pub fn bar(ui: &mut egui::Ui, tab_id: u64, entries: &[Entry], area: egui::Rect) 
                             close = true;
                         } else if enter {
                             step = if shift { -1 } else { 1 };
-                            ui.memory_mut(|m| m.request_focus(field));
+                            r.request_focus();
                         }
                     }
                     let count = if find.query.trim().is_empty() {
                         String::new()
-                    } else if found.is_empty() {
+                    } else if found == 0 {
                         "none".to_owned()
                     } else {
-                        format!("{} / {}", find.current.min(found.len() - 1) + 1, found.len())
+                        format!("{} / {found}", find.current.min(found - 1) + 1)
                     };
                     ui.label(egui::RichText::new(count).small().color(t.dim));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -154,32 +175,29 @@ pub fn bar(ui: &mut egui::Ui, tab_id: u64, entries: &[Entry], area: egui::Rect) 
             });
         });
     if find.query != before {
-        // A new search starts from the last match (the latest in the conversation), as the eye is at the bottom.
-        let now = matches_cached(&ctx, tab_id, entries, &find.query);
-        find.current = now.len().saturating_sub(1);
-        find.jump = !now.is_empty();
+        let now = count(&find.query);
+        find.current = if from_last { now.saturating_sub(1) } else { 0 };
+        find.jump = now > 0;
         set(&ctx, tab_id, find.clone());
-        return (find, now);
+        return find;
     }
     if close {
         find.open = false;
         find.jump = false;
-    } else if step != 0 && !found.is_empty() {
-        let n = found.len() as i64;
-        find.current = ((find.current.min(found.len() - 1) as i64 + step).rem_euclid(n)) as usize;
+    } else if step != 0 && found > 0 {
+        find.current = (find.current.min(found - 1) as i64 + step).rem_euclid(found as i64) as usize;
         find.jump = true;
     }
     set(&ctx, tab_id, find.clone());
-    (find, found)
+    find
 }
 
-/// Opens the search on `query`, at its last match (the previews).
-#[cfg(test)]
-pub fn open_with(ctx: &egui::Context, tab_id: u64, query: &str) {
-    set(ctx, tab_id, Find { open: true, query: query.to_owned(), current: usize::MAX, jump: true });
+/// Opens the search on `query`, at its match number `current` once the conversation is there (past the last: the last).
+pub fn open_with(ctx: &egui::Context, tab_id: u64, query: &str, current: usize) {
+    set(ctx, tab_id, Find { open: true, query: query.to_owned(), current, jump: true, focus: false });
 }
 
-/// The jump is done: the conversation is on the current match.
+/// The jump is done: the current match is in sight.
 pub fn jumped(ctx: &egui::Context, tab_id: u64) {
     let mut find = get(ctx, tab_id);
     find.jump = false;
@@ -196,33 +214,7 @@ pub fn mark(ui: &egui::Ui, job: &mut LayoutJob) {
     if hits.is_empty() {
         return;
     }
-    let tint = style::theme(ui).yellow.gamma_multiply(0.4);
-    let mut sections = Vec::new();
-    for s in std::mem::take(&mut job.sections) {
-        let (start, end): (usize, usize) = (s.byte_range.start.into(), s.byte_range.end.into());
-        let mut cuts = vec![start, end];
-        for &(a, b) in &hits {
-            for x in [a, b] {
-                if x > start && x < end {
-                    cuts.push(x);
-                }
-            }
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        for (k, w) in cuts.windows(2).enumerate() {
-            let mut piece = s.clone();
-            piece.byte_range = egui::text::ByteIndex(w[0])..egui::text::ByteIndex(w[1]);
-            if k > 0 {
-                piece.leading_space = 0.0;
-            }
-            if hits.iter().any(|&(a, b)| w[0] >= a && w[1] <= b) {
-                piece.format.background = tint;
-            }
-            sections.push(piece);
-        }
-    }
-    job.sections = sections;
+    style::tint_words(job, &hits, style::theme(ui).yellow.gamma_multiply(0.4));
 }
 
 /// Where lower-case `q` is in `text`, case ignored, as byte ranges of `text` that start and end between its letters.
@@ -240,6 +232,28 @@ fn hits(text: &str, q: &str) -> Vec<(usize, usize)> {
     lower.match_indices(q).map(|(at, m)| (origin[at], origin[at + m.len()])).filter(|(a, b)| a < b).collect()
 }
 
+/// Where `query` is in `text`, line by line, case ignored: ranges counted in characters, as a laid out text counts.
+pub fn hits_in_lines(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let q = query.trim().to_lowercase();
+    let mut found = Vec::new();
+    if q.is_empty() {
+        return found;
+    }
+    let mut chars = 0;
+    for line in text.split_inclusive('\n') {
+        // Counted on from the last match: a line can be a whole minified file.
+        let mut counted = 0;
+        let mut chars_to = |byte: usize| {
+            chars += line[counted..byte].chars().count();
+            counted = byte;
+            chars
+        };
+        found.extend(hits(line, &q).into_iter().map(|(a, b)| chars_to(a)..chars_to(b)));
+        chars_to(line.len());
+    }
+    found
+}
+
 /// Plain text as a job of one format, tinted where the search finds it.
 pub fn text(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> LayoutJob {
     let mut job = LayoutJob::simple(text.to_owned(), font, color, width);
@@ -249,7 +263,13 @@ pub fn text(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, width
 
 #[cfg(test)]
 mod tests {
-    use super::hits;
+    use super::{hits, hits_in_lines};
+
+    #[test]
+    fn a_files_matches_are_counted_in_characters() {
+        assert_eq!(hits_in_lines("été Rust\nrust, RUST\n", " rust "), [4..8, 9..13, 15..19]);
+        assert!(hits_in_lines("abc", " ").is_empty());
+    }
 
     #[test]
     fn finds_whatever_the_case_and_cuts_between_letters() {

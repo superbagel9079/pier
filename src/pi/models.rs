@@ -31,7 +31,7 @@ pub struct Preset {
 pub const PRESETS: [Preset; 5] = [
     Preset { id: "ollama", name: "Ollama", base_url: "http://localhost:11434/v1", api: "openai-completions", key: "ollama" },
     Preset { id: "lmstudio", name: "LM Studio", base_url: "http://localhost:1234/v1", api: "openai-completions", key: "lmstudio" },
-    Preset { id: "llamacpp", name: "llama.cpp server", base_url: "http://localhost:8080/v1", api: "openai-completions", key: "none" },
+    Preset { id: "llamacpp", name: "llama.cpp server", base_url: "http://localhost:9931/v1", api: "openai-completions", key: "none" },
     Preset { id: "vllm", name: "vLLM", base_url: "http://localhost:8000/v1", api: "openai-completions", key: "none" },
     Preset { id: "custom", name: "Other endpoint", base_url: "https://", api: "openai-completions", key: "" },
 ];

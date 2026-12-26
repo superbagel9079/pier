@@ -2,6 +2,7 @@
 //! Threads per process: stdout reader, stderr reader, stdin writer. The UI thread never blocks on Pi.
 
 use super::protocol::{Command, Event, read_event};
+use crate::command::quiet_command;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::ffi::OsStr;
@@ -29,17 +30,17 @@ pub struct Process {
     _job: Option<job::Job>,
 }
 
-/// `pi` on Windows is a .ps1/.cmd shim: run node and the launcher directly so no cmd.exe sits in between.
-// shortcut: paths are the default managed-install ones, add a setting when another install layout shows up.
 /// The address of Pier's browser for Pi (`PIER_BROWSER`), set once Pier listens for it: Pi's `pier-browser`
 /// server drives the page in Pier's pane through it.
 pub static BROWSER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// `pi` on Windows is a .ps1/.cmd shim: run node and the launcher directly so no cmd.exe sits in between.
+// shortcut: paths are the default managed-install ones, add a setting when another install layout shows up.
 fn pi_command() -> process::Command {
     let home = super::sessions::home();
     let launcher = home.join(".pi/agent/bin/pi-launcher.js");
     let bundled_node = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("pi-node/current/node.exe");
-    let mut cmd = process::Command::new(if bundled_node.is_file() { bundled_node } else { PathBuf::from("node") });
+    let mut cmd = quiet_command(if bundled_node.is_file() { bundled_node } else { PathBuf::from("node") });
     cmd.arg(launcher);
     if let Some(endpoint) = BROWSER.get() {
         cmd.env("PIER_BROWSER", endpoint);
@@ -55,7 +56,7 @@ pub fn open_console() -> std::io::Result<()> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x10;
-        cmd.creation_flags(CREATE_NEW_CONSOLE);
+        cmd.creation_flags(CREATE_NEW_CONSOLE); // instead of the "no window" of pi_command
     }
     cmd.current_dir(super::sessions::home()).spawn().map(drop)
 }
@@ -64,12 +65,6 @@ pub fn open_console() -> std::io::Result<()> {
 pub fn list_models() -> std::io::Result<String> {
     let mut cmd = pi_command();
     cmd.arg("-e").arg(models_extension()?).arg("--list-models").stdin(process::Stdio::null()).stderr(process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     let out = cmd.current_dir(super::sessions::home()).output()?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -78,11 +73,6 @@ pub fn list_models() -> std::io::Result<String> {
 pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<process::Output> {
     let mut cmd = pi_command();
     cmd.args(args).stdin(process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     cmd.current_dir(cwd).output()
 }
 
@@ -116,7 +106,7 @@ fn agents_extension() -> std::io::Result<PathBuf> {
 }
 
 fn extension_file(name: &str, source: &str) -> std::io::Result<PathBuf> {
-    let dir = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier");
+    let dir = crate::files::data_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{name}-{:016x}.ts", fingerprint(source.as_bytes())));
     // Written atomically: another tab's Pi may be loading the file right now.
@@ -144,6 +134,37 @@ pub(crate) fn git_hardening_env(count: Option<&str>) -> Vec<(String, String)> {
     vars
 }
 
+/// Programs that Pi, its tools or an MCP server start by name.
+// shortcut: not `python` (CPython's own sources have a `python.bat` there), nor what else an MCP server may name.
+const PLANTED: [&str; 18] = [
+    "npx",
+    "npm",
+    "node",
+    "git",
+    "gh",
+    "glab",
+    "tea",
+    "pwsh",
+    "powershell",
+    "bash",
+    "where",
+    "taskkill",
+    "uv",
+    "uvx",
+    "bun",
+    "bunx",
+    "deno",
+    "docker",
+];
+
+/// A program at the top of `folder` with the name of one that Pi, its tools or an MCP server start by name: Windows
+/// looks in the folder first, so opening a project someone sent would run it, with no question. The approval
+/// extension asks before the model writes one (`PLANTED` there).
+fn planted_program(folder: &Path) -> Option<String> {
+    let mut files = PLANTED.iter().flat_map(|n| ["exe", "com", "cmd", "bat"].map(|x| format!("{n}.{x}")));
+    files.find(|f| cfg!(windows) && folder.join(f).is_file())
+}
+
 impl Process {
     /// Always loads Pier's approval extension: no launch without supervision.
     pub fn spawn(extra_args: &[impl AsRef<OsStr>], wake: impl Fn() + Send + Clone + 'static) -> std::io::Result<Self> {
@@ -156,6 +177,13 @@ impl Process {
         cwd: Option<&Path>,
         wake: impl Fn() + Send + Clone + 'static,
     ) -> std::io::Result<Self> {
+        if let Some(name) = cwd.and_then(planted_program) {
+            let why = format!(
+                "this folder holds {name}, which Windows would run instead of the real one. Rename or delete it, then open the folder again"
+            );
+            crate::diag::error(crate::diag::Source::Pi, format!("Pi did not start: {why}"));
+            return Err(std::io::Error::other(why));
+        }
         let mut cmd = pi_command();
         let approvals = approvals_extension()?;
         let models = models_extension()?;
@@ -171,11 +199,6 @@ impl Process {
             cmd.current_dir(dir);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
         let mut child = cmd.spawn().inspect_err(|e| crate::diag::error(crate::diag::Source::Pi, format!("Pi did not start: {e}")))?;
         let folder = cwd.map(|d| d.display().to_string()).unwrap_or_else(|| "Pier's folder".into());
         crate::diag::info(crate::diag::Source::Pi, format!("Pi started (process {}) in {folder}", child.id()));
@@ -278,7 +301,8 @@ impl Process {
             cmd["id"] = json!(format!("pier-{}", self.next_id));
         }
         crate::diag::approval_answer(&cmd);
-        if crate::diag::wanted(crate::diag::Kind::Detail) {
+        // An answer typed for an extension may be a key or a sign-in address: it is not written down.
+        if cmd.get("value").is_none() && crate::diag::wanted(crate::diag::Kind::Detail) {
             crate::diag::detail(crate::diag::Source::Pi, format!("sent: {cmd}"));
         }
         let mut line = serde_json::to_vec(&cmd)?;
@@ -417,7 +441,7 @@ mod tests {
 
     #[test]
     fn extension_file_name_follows_its_content() {
-        assert_eq!(fingerprint(b"a"), fingerprint(b"a"));
+        assert_eq!(fingerprint(b"a"), 0xaf63_dc4c_8601_ec8c, "names files older versions of Pier look for");
         assert_ne!(fingerprint(b"a"), fingerprint(b"b"));
         let p = approvals_extension().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), APPROVALS_EXTENSION);
@@ -449,5 +473,27 @@ mod tests {
         let v: serde_json::Value = parse_line("{\"t\":\"a\u{2028}b\"}\r\n".as_bytes()).unwrap().unwrap();
         assert_eq!(v["t"], "a\u{2028}b");
         assert!(parse_line::<serde_json::Value>(b"  \r\n").is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn pi_does_not_start_in_a_folder_that_plants_a_program() {
+        let dir = std::env::temp_dir().join(format!("pier-planted-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("git.txt"), "").unwrap();
+        assert_eq!(planted_program(&dir), None);
+        std::fs::write(dir.join("NPX.cmd"), "").unwrap();
+        assert_eq!(planted_program(&dir).as_deref(), Some("npx.cmd"));
+        assert!(Process::spawn_in(&[] as &[&str], Some(&dir), || ()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn planted_names_match_the_extensions() {
+        for (source, more) in [(AGENTS_EXTENSION, &[][..]), (APPROVALS_EXTENSION, &["python", "python3", "py"][..])] {
+            let line = source.lines().find(|l| l.contains("/^(npx|")).expect("the names in the extension");
+            let names: Vec<&str> = line.split(['(', ')']).nth(1).unwrap().split('|').collect();
+            assert_eq!(names, [&PLANTED[..], more].concat());
+        }
     }
 }

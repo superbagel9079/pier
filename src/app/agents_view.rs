@@ -25,7 +25,8 @@ pub fn estimate(e: &Entry) -> f32 {
 }
 
 /// The card in the conversation: what Pi asked of each agent, where each one is, and its answer once done.
-pub fn card(ui: &mut egui::Ui, tab_id: u64, i: usize, e: &Entry) {
+/// `asking`: the agents that wait for the user, by name.
+pub fn card(ui: &mut egui::Ui, tab_id: u64, i: usize, e: &Entry, asking: &[String]) {
     let t = style::theme(ui);
     egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -33,7 +34,7 @@ pub fn card(ui: &mut egui::Ui, tab_id: u64, i: usize, e: &Entry) {
         let call = e.agents.as_deref();
         // A quiet title, as the steps have theirs: who Pi called and how; the cost on the right.
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.add(style::image(icons::BOT, 14.0).tint(t.dim));
             ui.label(RichText::new(title(call, e.ok)).color(t.dim));
             if let Some(call) = call {
@@ -51,7 +52,7 @@ pub fn card(ui: &mut egui::Ui, tab_id: u64, i: usize, e: &Entry) {
             for (k, agent) in call.agents.iter().enumerate() {
                 let id = egui::Id::NULL.with(("agent", tab_id, i, k));
                 let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-                if chip(ui, agent, open).clicked() {
+                if chip(ui, agent, open, asking.contains(&agent.name)).clicked() {
                     ui.data_mut(|d| d.insert_temp(id, !open));
                 }
                 if open {
@@ -100,15 +101,21 @@ fn money(cost: f64) -> String {
     }
 }
 
-/// Its state as an icon: a spinner while it runs.
-fn state_icon(ui: &mut egui::Ui, agent: &Agent) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-    state_icon_at(ui, rect, agent);
+/// The agents of a conversation that wait for the user, by name.
+pub fn asking(tab: &Tab) -> Vec<String> {
+    tab.t.approvals().iter().filter_map(|a| a.agent.clone()).collect()
 }
 
-fn state_icon_at(ui: &egui::Ui, rect: egui::Rect, agent: &Agent) {
+/// Its state as an icon: a spinner while it runs, a still dot while it waits for the user (for hours, maybe).
+fn state_icon(ui: &mut egui::Ui, agent: &Agent, asks: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    state_icon_at(ui, rect, agent, asks);
+}
+
+fn state_icon_at(ui: &egui::Ui, rect: egui::Rect, agent: &Agent, asks: bool) {
     let t = style::theme(ui);
     match agent.status {
+        Status::Running if asks => _ = ui.painter().circle_filled(rect.center(), 3.5, t.yellow),
         Status::Running => style::spinner(ui, rect, 12.0, t.dim),
         Status::Done => style::paint_icon(ui, icons::CHECK, rect, 14.0, t.green),
         Status::Failed => style::paint_icon(ui, icons::CIRCLE_X, rect, 14.0, t.red),
@@ -156,15 +163,19 @@ fn is_number(s: &str) -> bool {
 }
 
 /// One agent as a chip: its state, its name, its model in short. Under the pointer: what it does or did, and its cost.
-fn chip(ui: &mut egui::Ui, agent: &Agent, open: bool) -> egui::Response {
+fn chip(ui: &mut egui::Ui, agent: &Agent, open: bool, asks: bool) -> egui::Response {
     let t = style::theme(ui);
     let body = egui::TextStyle::Body.resolve(ui.style());
     let small = egui::TextStyle::Small.resolve(ui.style());
-    let name = ui.painter().layout_no_wrap(agent.name.clone(), body, t.fg);
+    let most = ui.max_rect().width() - 42.0;
+    let name = style::faded(ui, &agent.name, body, t.fg, most.max(40.0));
     let model = agent.model.as_deref().map(short_model).unwrap_or_default();
     let model = ui.painter().layout_no_wrap(model, small, t.dim);
-    let gap = if model.size().x > 0.0 { 6.0 + model.size().x } else { 0.0 };
-    let width = 10.0 + 14.0 + 6.0 + name.size().x + gap + 12.0;
+    let name_width = name.size().x.min(most.max(40.0));
+    // A narrow pane: the model goes (its help says it), the name fades.
+    let model = (model.size().x > 0.0 && name_width + 6.0 + model.size().x <= most).then_some(model);
+    let gap = model.as_ref().map_or(0.0, |m| 6.0 + m.size().x);
+    let width = 10.0 + 14.0 + 6.0 + name_width + gap + 12.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CHIP_H), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &agent.name));
@@ -173,11 +184,14 @@ fn chip(ui: &mut egui::Ui, agent: &Agent, open: bool) -> egui::Response {
     let r = style::radius(ui).min(8);
     ui.painter().rect_filled(rect, r, fill);
     let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::vec2(14.0, 14.0));
-    state_icon_at(ui, icon, agent);
+    state_icon_at(ui, icon, agent, asks);
     let x = icon.right() + 6.0;
     let base = rect.center().y - name.size().y / 2.0 + style::baseline(&name);
     ui.painter().galley(egui::pos2(x, base - style::baseline(&name)), name.clone(), t.fg);
-    ui.painter().galley(egui::pos2(x + name.size().x + 6.0, base - style::baseline(&model)), model, t.dim);
+    if let Some(model) = model {
+        ui.painter().galley(egui::pos2(x + name_width + 6.0, base - style::baseline(&model)), model, t.dim);
+    }
+    style::focus_ring(ui, &response, rect);
     let mut tip = line(agent);
     let cost = money(agent.cost);
     if !cost.is_empty() {
@@ -203,7 +217,7 @@ fn detail(ui: &mut egui::Ui, agent: &Agent) {
         }
         let mut facts = vec![];
         if agent.turns > 0 {
-            facts.push(format!("{} turn{}", agent.turns, if agent.turns == 1 { "" } else { "s" }));
+            facts.push(pier::text::count(agent.turns as usize, "turn"));
         }
         if agent.context > 0 {
             facts.push(format!("{:.1}k tokens of context", agent.context as f64 / 1000.0));
@@ -225,7 +239,8 @@ fn detail(ui: &mut egui::Ui, agent: &Agent) {
 /// An agent's worktree, as Pier knows it: what it changed (read on a thread), and what the user did with it.
 #[derive(Default)]
 struct Work {
-    changes: Option<Result<AgentChanges, String>>,
+    /// Shared: asked for at every frame, and a whole diff.
+    changes: Option<std::sync::Arc<Result<AgentChanges, String>>>,
     reading: bool,
     read_at: Option<Instant>,
     /// Merging or discarding now.
@@ -266,7 +281,7 @@ fn read_changes(ctx: &egui::Context, w: &Worktree) {
     std::thread::spawn(move || {
         let changes = pier::git::agent_changes(&w);
         with_work(&w.path, |s| {
-            s.changes = Some(changes);
+            s.changes = Some(std::sync::Arc::new(changes));
             s.reading = false;
             s.read_at = Some(Instant::now());
         });
@@ -309,7 +324,7 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
     let small = |text: &str, color| RichText::new(text).small().color(color);
     let (outcome, busy) = with_work(&w.path, |s| (s.outcome.clone(), s.busy));
     let branch_line = |ui: &mut egui::Ui, note: &str| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add(style::image(icons::GIT_BRANCH, 12.0).tint(t.dim));
             ui.label(small(&w.branch, t.fg));
@@ -333,19 +348,20 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
     }
     read_changes(ui.ctx(), w);
     let changes = with_work(&w.path, |s| s.changes.clone());
-    let files = match &changes {
+    let changes = changes.as_deref();
+    let files = match changes {
         Some(Ok(c)) => c.files.len(),
         _ => 0,
     };
-    let note = match &changes {
+    let note = match changes {
         None => "· reading its changes…".to_owned(),
         Some(Err(e)) => format!("· {e}"),
         Some(Ok(_)) if files == 0 => "· no change".to_owned(),
-        Some(Ok(_)) => format!("· {files} file{} changed", if files == 1 { "" } else { "s" }),
+        Some(Ok(_)) => format!("· {} changed", pier::text::count(files, "file")),
     };
     branch_line(ui, &note);
     ui.spacing_mut().item_spacing.y = 2.0;
-    if let Some(Ok(c)) = &changes {
+    if let Some(Ok(c)) = changes {
         for (status, path) in c.files.iter().take(8) {
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
@@ -355,7 +371,7 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
                     _ => t.yellow,
                 };
                 ui.label(RichText::new(status).small().strong().color(color));
-                ui.label(small(path, t.fg));
+                ui.add(egui::Label::new(small(path, t.fg)).truncate());
             });
         }
         if c.files.len() > 8 {
@@ -404,7 +420,7 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
     if let Some(Err(e)) = &outcome {
         ui.label(small(e, t.red));
     }
-    if show_diff && let Some(Ok(c)) = &changes {
+    if show_diff && let Some(Ok(c)) = changes {
         ui.add_space(4.0);
         super::diff_view::show(ui, ("agent diff view", &w.path), &c.diff, 360.0);
     }
@@ -428,10 +444,11 @@ pub fn section(tab: &Tab, ui: &mut egui::Ui) {
     super::info::section(ui, "Agents", &note, |ui| {
         // The latest call's agents, then a line for the earlier ones.
         let latest = calls[0];
+        let asking = asking(tab);
         for agent in &latest.agents {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                state_icon(ui, agent);
+                state_icon(ui, agent, asking.contains(&agent.name));
                 ui.label(RichText::new(&agent.name).color(t.fg));
                 if let Some(m) = &agent.model {
                     let small = egui::TextStyle::Small.resolve(ui.style());

@@ -5,6 +5,7 @@
 //! A sign-in runs one at a time; its progress (the one-time code to enter, the wait, the account) is read by the
 //! settings, the Git view and the approval Pi asked it with.
 
+use crate::command::quiet_command;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -111,14 +112,9 @@ pub fn find(forge: Forge) -> Option<PathBuf> {
 }
 
 fn command(program: &std::path::Path) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = quiet_command(program);
     // No prompt ever waits on a closed stdin; no colours in what is read.
     cmd.env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1").env("GLAB_NO_PROMPT", "1").env("GIT_TERMINAL_PROMPT", "0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     cmd
 }
 
@@ -248,7 +244,8 @@ pub fn install(forge: Forge) -> Result<(), String> {
 /// Runs `args` in a console window of its own, left open at the end so its last words can be read.
 fn console(forge: Forge, title: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("cmd.exe");
-    cmd.args(["/c", "start", title, "cmd.exe", "/k"]).args(args);
+    // From the user's folder: Windows looks for `gh` or `winget` in the current one first, and a project may hold one.
+    cmd.args(["/c", "start", title, "cmd.exe", "/k"]).args(args).current_dir(crate::pi::sessions::home());
     // Installed since Pier started, it is not on Pier's PATH: its folder first.
     if let Some(dir) = find(forge).as_deref().and_then(std::path::Path::parent) {
         let path = std::env::var_os("PATH").unwrap_or_default();

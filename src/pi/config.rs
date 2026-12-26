@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 /// Pi's agent folder: `PI_CODING_AGENT_DIR`, or `~/.pi/agent`.
 pub fn agent_dir() -> PathBuf {
+    if cfg!(test) {
+        return crate::files::data_dir().join("agent"); // as data_dir: this library's own tests only
+    }
     std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).unwrap_or_else(|| super::sessions::home().join(".pi/agent"))
 }
 
@@ -47,28 +50,10 @@ pub const PROVIDERS: [Provider; 12] = [
 
 /// A provider's name for a heading: Pier's name for it, else its id.
 pub fn provider_name(id: &str) -> &str {
-    PROVIDERS.iter().find(|p| p.id == id).map_or(id, |p| p.name)
-}
-
-/// How Pi gets a provider's credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Credential {
-    /// An API key in auth.json.
-    Key,
-    /// A sign-in (OAuth) in auth.json, made with Pi's /login.
-    SignedIn,
-    /// Nothing stored; the environment variable is set.
-    Environment,
-    None,
-}
-
-/// What auth.json and the environment hold for `provider`.
-pub fn credential(auth: &Map<String, Value>, provider: &Provider) -> Credential {
-    match auth.get(provider.id).and_then(|v| v.get("type")).and_then(Value::as_str) {
-        Some("api_key") => Credential::Key,
-        Some(_) => Credential::SignedIn,
-        None if std::env::var_os(provider.env).is_some_and(|v| !v.is_empty()) => Credential::Environment,
-        None => Credential::None,
+    match id {
+        "openai-codex" => "ChatGPT (Codex)",
+        "github-copilot" => "GitHub Copilot",
+        _ => PROVIDERS.iter().find(|p| p.id == id).map_or(id, |p| p.name),
     }
 }
 
@@ -95,13 +80,80 @@ pub fn read_object(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
+/// Writes `map` to `path`; a file that says the same already is left alone.
 pub(crate) fn write_object(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let mut text = serde_json::to_string_pretty(map).unwrap_or_default();
     text.push('\n');
+    if std::fs::read(path).is_ok_and(|now| now == text.as_bytes()) {
+        return Ok(());
+    }
     crate::files::write_atomic(path, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// What Pi reads in a project's `.pi` only once the project is trusted (its trust-manager.js).
+const NEEDS_TRUST: [&str; 8] = ["settings.json", "mcp.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"];
+
+fn trust_path() -> PathBuf {
+    agent_dir().join("trust.json")
+}
+
+/// Whether Pi skips files of the project in `folder` because nobody trusted it. In a terminal Pi asks; run by Pier it
+/// cannot, and says nothing.
+pub fn skips_project_files(folder: &Path) -> bool {
+    has_files_to_trust(folder) && !loads_project_files(&trust_path(), &settings_path(), folder)
+}
+
+/// What was decided for the project, else what Pi's settings say for all.
+fn loads_project_files(trust: &Path, settings: &Path, folder: &Path) -> bool {
+    let always = || read_object(settings).is_ok_and(|s| s.get("defaultProjectTrust").is_some_and(|d| d == "always"));
+    trusted(trust, folder).unwrap_or_else(always)
+}
+
+/// Whether the project has files Pi reads only when it is trusted: in `.pi`, or skills in its `.agents` or in one above
+/// it (the user's own aside).
+fn has_files_to_trust(folder: &Path) -> bool {
+    let Ok(folder) = folder.canonicalize() else { return false };
+    let home = super::sessions::home().canonicalize().unwrap_or_default();
+    NEEDS_TRUST.iter().any(|name| folder.join(".pi").join(name).exists())
+        || folder.ancestors().any(|a| a != home && a.join(".agents").join("skills").exists())
+}
+
+/// The key of `folder` in trust.json.
+// shortcut: a drive letter that stands for a share or a folder is replaced by it, and Pi keeps the letter: such a project
+// stays skipped, write both keys if someone works on one.
+fn trust_key(folder: &Path) -> String {
+    super::sessions::plain(&folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf()).to_string_lossy())
+}
+
+/// Whether two keys name one folder: case does not matter, nor which way the slashes go.
+fn same_folder(a: &str, b: &str) -> bool {
+    Path::new(&a.to_lowercase()) == Path::new(&b.to_lowercase())
+}
+
+/// What the user decided for `folder`, or for the nearest folder above it, in Pi or here.
+fn trusted(file: &Path, folder: &Path) -> Option<bool> {
+    let saved = read_object(file).ok()?;
+    let key = trust_key(folder);
+    Path::new(&key)
+        .ancestors()
+        .find_map(|a| saved.iter().filter(|(k, _)| same_folder(k, &a.to_string_lossy())).find_map(|(_, trusted)| trusted.as_bool()))
+}
+
+/// Trusts the project in `folder`, as Pi's /trust does: only ever because the user asked for it.
+pub fn trust_project(folder: &Path) -> Result<(), String> {
+    save_trust(&trust_path(), folder)
+}
+
+// shortcut: Pi's lock (trust.json.lock) is not taken, take it if a /trust in a terminal at the same moment gets lost.
+fn save_trust(file: &Path, folder: &Path) -> Result<(), String> {
+    let mut saved = read_object(file)?;
+    let key = trust_key(folder);
+    saved.retain(|k, _| !same_folder(k, &key));
+    saved.insert(key, Value::Bool(true));
+    write_object(file, &saved)
 }
 
 /// Stores `key` as `provider`'s API key, replacing what it had; the other providers are kept.
@@ -193,7 +245,7 @@ pub fn parse_list(text: &str) -> Vec<Listed> {
 }
 
 /// Pi's thinking levels, lowest first.
-pub const THINKING: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+pub const THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[cfg(test)]
 mod tests {
@@ -212,9 +264,8 @@ mod tests {
         std::fs::write(&path, r#"{"github-copilot":{"type":"oauth","access":"x"}}"#).unwrap();
         set_key(&path, "openai", "  sk-test \n").unwrap();
         let auth = read_object(&path).unwrap();
-        assert_eq!(auth["openai"]["key"], "sk-test");
+        assert_eq!(auth["openai"], serde_json::json!({"type": "api_key", "key": "sk-test"}));
         assert_eq!(auth["github-copilot"]["type"], "oauth");
-        assert_eq!(credential(&auth, &PROVIDERS[1]), Credential::Key);
         remove(&path, "openai").unwrap();
         let auth = read_object(&path).unwrap();
         assert!(auth.get("openai").is_none());
@@ -238,6 +289,12 @@ mod tests {
     }
 
     #[test]
+    fn the_models_extension_offers_every_thinking_level() {
+        let levels = format!("const LEVELS = [{}];", THINKING.map(|l| format!("\"{l}\"")).join(", "));
+        assert!(crate::pi::process::MODELS_EXTENSION.contains(&levels), "{levels}");
+    }
+
+    #[test]
     fn the_list_of_models_is_read_from_its_table() {
         let text = "provider   model                      context  max-out  thinking  images\n\
                     anthropic  claude-haiku-4-5           200K     64K      yes       yes   \n\
@@ -251,6 +308,48 @@ mod tests {
         assert!(!list[1].thinks);
         assert!(parse_list("").is_empty());
         assert!(parse_list("No models available.\n").is_empty());
+    }
+
+    #[test]
+    fn a_file_that_says_the_same_is_not_written_again() {
+        let path = temp("same").join("mcp.json");
+        let map = |on: bool| Map::from_iter([("on".to_owned(), Value::Bool(on))]);
+        write_object(&path, &map(true)).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_object(&path, &map(true)).unwrap();
+        assert_eq!(modified(), old);
+        write_object(&path, &map(false)).unwrap();
+        assert_ne!(modified(), old);
+    }
+
+    #[test]
+    fn a_project_is_trusted_by_the_nearest_decision_above_it() {
+        let dir = temp("trust");
+        let (file, project) = (dir.join("trust.json"), dir.join("Code").join("blog"));
+        std::fs::create_dir_all(project.join(".pi")).unwrap();
+        assert!(!has_files_to_trust(&project), "an empty .pi");
+        std::fs::write(project.join(".pi/mcp.json"), "{}").unwrap();
+        assert!(has_files_to_trust(&project));
+        assert_eq!(trusted(&file, &project), None);
+        let settings = dir.join("settings.json");
+        assert!(!loads_project_files(&file, &settings, &project));
+        std::fs::write(&settings, r#"{"defaultProjectTrust":"always"}"#).unwrap();
+        assert!(loads_project_files(&file, &settings, &project));
+        save_trust(&file, &dir.join("Code")).unwrap();
+        assert_eq!(trusted(&file, &project), Some(true), "the folder above is trusted");
+        // As another program could write it: other letters' case, other slashes, and a decision nearer to the project.
+        let mut saved = read_object(&file).unwrap();
+        saved.insert(trust_key(&project).to_uppercase().replace('\\', "/"), Value::Bool(false));
+        write_object(&file, &saved).unwrap();
+        assert_eq!(trusted(&file, &project), Some(false));
+        assert!(!loads_project_files(&file, &settings, &project), "a no for this project goes before the setting");
+        save_trust(&file, &project).unwrap();
+        assert_eq!(trusted(&file, &project), Some(true));
+        let saved = read_object(&file).unwrap();
+        assert_eq!(saved.len(), 2, "one key for a folder");
+        assert!(saved.keys().all(|k| !k.starts_with(r"\\?\")), "{saved:?}");
     }
 
     #[test]

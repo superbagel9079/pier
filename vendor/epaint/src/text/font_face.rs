@@ -613,16 +613,26 @@ impl FontFace {
         let descent = (font_data.metrics.descent * pt_scale_factor).round_ui();
         let line_gap = (font_data.metrics.leading * pt_scale_factor).round_ui();
         let row_height = ascent - descent + line_gap;
-        // Pier: the tall letters in the middle of their line, as an icon beside them is: nearly every word has one, and
-        // the eye sets it against the icon. Fonts leave more room above than below, each its own (Segoe UI's letters sat
-        // 0.064 em low). The line is as tall as it was; the baseline alone moves.
-        let ascent = match font_data.metrics.cap_height {
-            Some(cap) if cap > 0.0 => (row_height / 2.0 + cap / 2.0 * pt_scale_factor).round_ui(),
-            _ => ascent,
-        };
 
         let scale = font_size * self.tweak.scale * pixels_per_point;
         let px_scale_factor = self.font.px_scale_factor(scale);
+
+        // Pier: the tall letters in the middle of their line, as an icon beside them is: nearly every word has one, and
+        // the eye sets it against the icon. Fonts leave more room above than below, each its own (Segoe UI's letters sat
+        // 0.064 em low). In whole pixels, as many over the letters as under them: the line goes to the screen's pixels
+        // as an icon does, and the two stay level at every text size and screen scale.
+        let (ascent, row_height) = match font_data.metrics.cap_height {
+            Some(cap) if cap > 0.0 && pixels_per_point > 0.0 => {
+                // As tall as Windows draws them: Segoe UI's hints take 8.4 pixels to 9, and 9.1 to 9.
+                let letters = (cap * px_scale_factor + 0.12).round();
+                let around = ((row_height * pixels_per_point - letters) / 2.0).round().max(0.0);
+                (
+                    (around + letters) / pixels_per_point,
+                    (2.0 * around + letters) / pixels_per_point,
+                )
+            }
+            _ => (ascent, row_height),
+        };
 
         let y_offset_in_points = ((font_size * self.tweak.scale * self.tweak.y_offset_factor)
             + self.tweak.y_offset)
