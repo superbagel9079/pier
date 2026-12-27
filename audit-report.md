@@ -603,3 +603,11 @@ Sept lots de fonctions, cinq lots de nettoyage, puis une relecture par dix relec
 - La recherche d'outils de Pi passe sans demander, aussi en mode Plan : elle ne fait que trouver. Celle d'une extension demande.
 - Confirmé dans Pier avec Haiku 4.5 : la première demande passe de 9 100 à 3 499 tokens (0,0123 $ à 0,0043 $). Une seule recherche a suffi pour lire, cliquer et capturer.
 - Pas vérifié : à quel point un modèle pense au navigateur quand on ne le demande pas.
+
+### 11.15 Filmer une fenêtre
+
+- Dans le menu +, « Film a window… » : Pier amène la fenêtre choisie devant, la filme jusqu'au retour dans Pier (1 minute au plus) et joint au message 6 images au plus des 5 dernières secondes, avec leurs temps.
+- Restent d'abord l'image qui apparaît et disparaît, avec celles d'avant et d'après ; puis les changements brusques ; puis des images réparties dans le temps.
+- 60 images regardées par seconde au plus, sur un fil de priorité basse, pour laisser la carte graphique au jeu.
+- Essayé dans Pier par l'utilisateur sur une vraie fenêtre : ça marche.
+- Pas vérifié : un jeu en plein écran exclusif (images noires possibles, Pier le dit alors) et le coût à côté d'un jeu.

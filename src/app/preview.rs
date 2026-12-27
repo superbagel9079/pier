@@ -404,6 +404,10 @@ fn preview_composer() {
     plus.get_by_label("Add to the message").click();
     plus.run_steps(4);
     save(&mut plus, "composer-plus");
+    // The windows to film, in place of its rows.
+    plus.get_by_label_contains("Film a window…").click();
+    plus.run_steps(6);
+    save(&mut plus, "composer-film-windows");
     shoot("composer-long", egui::vec2(1200.0, 700.0), true, |app| {
         let mut tab = sample_tab(false);
         tab.input = (1..40).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
@@ -1644,6 +1648,27 @@ fn preview_features() {
             attached: vec![file],
             ..Default::default()
         });
+    });
+    // A window being filmed, over the editor; then its pictures.
+    shoot("composer-filming", egui::vec2(1100.0, 700.0), true, |app| {
+        tabs(true)(app);
+        app.ws.active = 1;
+        app.ws.tabs[1].preparing.film(pier::film::Filming::by("A long page title that says a lot about its site - Browser".into(), |_| {
+            loop {
+                std::thread::park();
+            }
+        }));
+    });
+    shoot("composer-filmed", egui::vec2(1100.0, 700.0), true, |app| {
+        tabs(true)(app);
+        app.ws.active = 1;
+        let picture = image::DynamicImage::ImageRgba8(sunset()).to_rgb8();
+        app.ws.tabs[1].images = [0.0, 1.62, 1.63, 1.65, 3.2]
+            .map(|at| {
+                let moment = pier::film::Moment { title: "Snake".into(), at };
+                pier::attach::Image::from_film(picture.width(), picture.height(), picture.as_raw(), moment).unwrap()
+            })
+            .into();
     });
     // A pasted picture as a thumbnail, a file and a folder as chips, over the editor.
     shoot("composer-attached", egui::vec2(1100.0, 700.0), true, |app| {

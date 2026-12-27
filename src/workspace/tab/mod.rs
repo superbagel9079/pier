@@ -343,7 +343,7 @@ impl Tab {
         // A refused message's images come back with it (their file names were not kept).
         for content in std::mem::take(&mut self.t.restored_images) {
             let bytes = content.data.len() / 4 * 3; // base64: about the file's size
-            self.images.push(Image { name: "image (not sent)".into(), bytes, content, thumb: None });
+            self.images.push(Image { name: "image (not sent)".into(), bytes, content, thumb: None, film: None });
         }
     }
 
@@ -414,7 +414,7 @@ impl Tab {
         let (text, images) = if self.work_done() { (CARRY_ON.to_owned(), vec![]) } else { (last.text.clone(), contents(last)) };
         let images: Vec<Image> = images
             .into_iter()
-            .map(|content| Image { name: "image".into(), bytes: content.data.len() / 4 * 3, content, thumb: None })
+            .map(|content| Image { name: "image".into(), bytes: content.data.len() / 4 * 3, content, thumb: None, film: None })
             .collect();
         let draft =
             (std::mem::replace(&mut self.input, text), std::mem::take(&mut self.attached), std::mem::replace(&mut self.images, images));
@@ -464,15 +464,30 @@ impl Tab {
         }
     }
 
-    fn send_input(&mut self, after: bool) {
+    /// The words of the next message: the files added, then what was typed.
+    fn words(&self) -> String {
         let typed = self.input.trim();
         // The files and folders added, named first, as Pi reads mentions.
         let named: Vec<String> = self.attached.iter().map(crate::attach::Attached::mention).collect();
-        let text = match (named.is_empty(), typed.is_empty()) {
+        match (named.is_empty(), typed.is_empty()) {
             (true, _) => typed.to_owned(),
             (false, true) => named.join(" "),
             (false, false) => format!("{}\n\n{typed}", named.join(" ")),
-        };
+        }
+    }
+
+    /// `text`, then where the pictures of a film come from: last, so the conversation keeps the user's words for its title.
+    fn with_films(&self, text: String) -> String {
+        match crate::film::said(&self.images) {
+            Some(films) if text.is_empty() => films,
+            // The space ends a command's name: Pi would read it on to the first one, inside the line on the film.
+            Some(films) => format!("{text} \n\n{films}"),
+            None => text,
+        }
+    }
+
+    fn send_input(&mut self, after: bool) {
+        let text = self.words();
         if text.is_empty() && self.images.is_empty() {
             return;
         }
@@ -504,6 +519,7 @@ impl Tab {
             self.t.error(msg);
             return;
         }
+        let text = self.with_films(text);
         // While a run is going (or about to), Pi requires a streamingBehavior; steer lands after the current turn.
         let behavior = self.run_going().then_some(if after { StreamingBehavior::FollowUp } else { StreamingBehavior::Steer });
         let images: Vec<_> = std::mem::take(&mut self.images).into_iter().map(|i| i.content).collect();

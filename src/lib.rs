@@ -10,6 +10,7 @@ pub mod command;
 pub mod complete;
 pub mod diag;
 pub mod files;
+pub mod film;
 pub mod forge;
 pub mod git;
 pub mod left;

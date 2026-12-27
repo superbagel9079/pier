@@ -157,8 +157,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
             ui.add_space(gap);
             style::in_column(ui, |ui| {
                 style::card(ui).inner_margin(CARD).show(ui, |ui| {
-                    let preparing = tab.preparing_images() > 0;
-                    pending_row(ui, &mut tab.images, &mut tab.attached, preparing);
+                    pending_row(ui, &mut tab.images, &mut tab.attached, &mut tab.preparing);
                     let summarising = tab.t.summarising();
                     let hint = if running && !summarising { "Pi reads it at its next step" } else { "Message Pi" };
                     editor(ui, &mut tab.input, editor_id, hint, 1);
@@ -447,15 +446,29 @@ fn take_images(tab: &mut Tab, ui: &egui::Ui) {
         tab.attach_later(prepare);
     }
     tab.add_paths(dropped);
-    if tab.preparing_images() > 0 {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50)); // to show it once ready
+    look_again(ui, &tab.preparing);
+}
+
+/// Pier looks again soon while a picture is `preparing`, to show it once ready; once a second while the user is in the
+/// window being filmed, a game perhaps, which needs the graphics card more. Coming back shows it at once.
+pub(super) fn look_again(ui: &egui::Ui, preparing: &pier::attach::Preparing) {
+    let away = preparing.filming().is_some() && !ui.input(|i| i.focused);
+    if preparing.left() > 0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if away { 1000 } else { 50 }));
     }
 }
 
 /// What waits to go with the message, above its editor: the pictures (opened full size on a click), the files and folders
-/// named to Pi, each removable, and a place held for the pictures still `preparing`.
-pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: &mut Vec<pier::attach::Attached>, preparing: bool) {
-    if images.is_empty() && attached.is_empty() && !preparing {
+/// named to Pi, each removable, a place held for the pictures still `preparing`, and the window being filmed.
+pub(super) fn pending_row(
+    ui: &mut egui::Ui,
+    images: &mut Vec<Image>,
+    attached: &mut Vec<pier::attach::Attached>,
+    preparing: &mut pier::attach::Preparing,
+) {
+    film_line(ui, preparing);
+    let waiting = preparing.left() > usize::from(preparing.filming().is_some());
+    if images.is_empty() && attached.is_empty() && !waiting {
         return;
     }
     let t = style::theme(ui);
@@ -489,7 +502,7 @@ pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: 
         if let Some(i) = remove_file {
             attached.remove(i);
         }
-        if preparing {
+        if waiting {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB_SIDE, THUMB_SIDE), egui::Sense::hover());
             ui.painter().rect_filled(rect, style::radius(ui).min(8), t.wash(0.06));
             style::spinner(ui, rect, 16.0, t.dim);
@@ -501,12 +514,38 @@ pub(super) fn pending_row(ui: &mut egui::Ui, images: &mut Vec<Image>, attached: 
     ui.add_space(4.0);
 }
 
+/// The window being filmed and for how long, a button to end the film and one to give it up.
+fn film_line(ui: &mut egui::Ui, preparing: &mut pier::attach::Preparing) {
+    let Some(film) = preparing.filming() else { return };
+    let t = style::theme(ui);
+    let mut gone = false;
+    // The buttons first, from the right: a long title gives way to them.
+    let row = egui::vec2(ui.available_width(), 28.0);
+    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        gone = style::icon_button(ui, icons::X, "Give up this film", false).clicked();
+        if ui.button("Stop").clicked() {
+            film.stop();
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let (spot, _) = ui.allocate_exact_size(egui::vec2(16.0, 28.0), egui::Sense::hover());
+            style::paint_icon(ui, icons::FILM, spot, 16.0, t.accent);
+            let line = format!("Filming · {} s · {}", film.since.elapsed().as_secs(), film.title);
+            ui.add(egui::Label::new(line).truncate());
+        });
+    });
+    if gone {
+        preparing.drop_film();
+    }
+    ui.add_space(4.0);
+}
+
 /// The + menu: files or images (pictures go with the message, other files and folders show as chips and are named
 /// to Pi as `@path` when it is sent), and what the editor understands: what to type there, if picked.
 fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui, new_line: &str) -> Option<&'static str> {
     let mut insert = None;
     let blank = tab.input.trim().is_empty();
-    let (files, folder) = plus_menu(ui, Some(&tab.folder), new_line, |ui| {
+    let (files, folder) = plus_menu(ui, Some(&tab.folder), new_line, &mut tab.preparing, |ui| {
         menu::separator(ui);
         if menu::Item::new("Name a file").icon(icons::FILE).keys(&["@"]).show(ui).clicked() {
             insert = Some("@");
@@ -523,22 +562,42 @@ fn attach_menu(tab: &mut Tab, ui: &mut egui::Ui, new_line: &str) -> Option<&'sta
     insert
 }
 
-/// The + and its menu (files or images, a folder, then `more`), its dialogs opened in `dir`: the files and the folder
-/// picked. `new_line`: the keys that start a line in this editor.
+/// The + and its menu (files or images, a folder, a window to film into `preparing`, then `more`), its dialogs opened in
+/// `dir`: the files and the folder picked. `new_line`: the keys that start a line in this editor.
 pub(super) fn plus_menu(
     ui: &mut egui::Ui,
     dir: Option<&std::path::Path>,
     new_line: &str,
+    preparing: &mut pier::attach::Preparing,
     more: impl FnOnce(&mut egui::Ui),
 ) -> (Vec<std::path::PathBuf>, Option<std::path::PathBuf>) {
     let (rect, plus) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&plus));
     let plus = style::icon_button_in(ui, rect, plus, icons::PLUS, "Add to the message", open);
+    // The windows that can be filmed, in place of the menu's rows once asked for: listed once, as they were then (when).
+    type Listed = (f64, std::sync::Arc<Vec<pier::film::Window>>);
+    let windows = plus.id.with("windows to film");
+    if !open {
+        ui.data_mut(|d| d.remove::<Listed>(windows));
+    }
+    let now = ui.input(|i| i.time);
     let (_, picked) = menu::under(ui, plus, |ui| {
+        if let Some((since, list)) = ui.data(|d| d.get_temp::<Listed>(windows)) {
+            // The second click of a double click is not for the window that came under the pointer.
+            if let Some(window) = window_rows(ui, &list).filter(|_| now - since > 0.4) {
+                preparing.film(pier::film::Filming::start(window.clone()));
+                ui.close();
+            }
+            return (false, false);
+        }
         let files = menu::Item::new("Files or images…").icon(icons::PAPERCLIP).note("paste or drop").show(ui).clicked();
         let folder = menu::Item::new("Folder…").icon(icons::FOLDER).show(ui).clicked();
         if files || folder {
             ui.close();
+        }
+        if menu::Item::new("Film a window…").icon(icons::FILM).show(ui).clicked() {
+            ui.data_mut(|d| d.insert_temp::<Listed>(windows, (now, std::sync::Arc::new(open_windows()))));
+            ui.ctx().request_repaint();
         }
         more(ui);
         menu::separator(ui);
@@ -557,6 +616,36 @@ pub(super) fn plus_menu(
     let files = if files { dialog().pick_files().unwrap_or_default() } else { Vec::new() };
     let folder = if folder { dialog().pick_folder() } else { None };
     (files, folder)
+}
+
+#[cfg(not(test))]
+use pier::film::windows as open_windows;
+
+/// Never the machine's own in a test or a preview.
+#[cfg(test)]
+fn open_windows() -> Vec<pier::film::Window> {
+    ["Snake", "Untitled - Paint", "A very long page title that says everything about the site it is from - Browser"]
+        .map(|title| pier::film::Window { id: 0, title: title.to_owned() })
+        .into()
+}
+
+/// The windows that can be filmed: the one clicked.
+fn window_rows<'a>(ui: &mut egui::Ui, windows: &'a [pier::film::Window]) -> Option<&'a pier::film::Window> {
+    let mut picked = None;
+    menu::heading(ui, "Film a window");
+    style::scrolled(ui, egui::ScrollArea::vertical().max_height(360.0), [false, true], |ui| {
+        for window in windows {
+            if menu::Item::new(&pier::text::shorten(&window.title, 48)).show(ui).clicked() {
+                picked = Some(window);
+            }
+        }
+    });
+    if windows.is_empty() {
+        menu::note(ui, "No other window is open.");
+    }
+    menu::separator(ui);
+    menu::note(ui, "Show the problem, then come back right away: Pi gets the last 5 seconds. The film ends after 1 minute.");
+    picked
 }
 
 /// What the square at the end of the controls does now.

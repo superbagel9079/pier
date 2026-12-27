@@ -18,6 +18,8 @@ pub struct Image {
     /// A small copy to show before it is sent (THUMB at most on its longer side), RGBA; None when Pier cannot
     /// read the format (GIF, WebP) or it came back from a refused message.
     pub thumb: Option<Thumb>,
+    /// The film it is a picture of, and when in it.
+    pub film: Option<crate::film::Moment>,
 }
 
 /// An image made small, to show: its size and RGBA pixels.
@@ -90,12 +92,16 @@ pub struct Preparing {
     left: usize,
     tx: std::sync::mpsc::Sender<Result<Image, String>>,
     rx: std::sync::mpsc::Receiver<Result<Image, String>>,
+    /// The window being filmed.
+    film: Option<crate::film::Filming>,
+    /// The pictures of the last film, given one by one.
+    filmed: std::collections::VecDeque<Result<Image, String>>,
 }
 
 impl Default for Preparing {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { left: 0, tx, rx }
+        Self { left: 0, tx, rx, film: None, filmed: Default::default() }
     }
 }
 
@@ -113,14 +119,39 @@ impl Preparing {
 
     /// The next one made ready since last time.
     pub fn ready(&mut self) -> Option<Result<Image, String>> {
+        if let Some(done) = self.film.as_ref().and_then(crate::film::Filming::pictures) {
+            self.film = None;
+            match done {
+                Ok(images) => self.filmed.extend(images.into_iter().map(Ok)),
+                Err(e) => self.filmed.push_back(Err(e)),
+            }
+        }
+        if let Some(image) = self.filmed.pop_front() {
+            return Some(image);
+        }
         let image = self.rx.try_recv().ok()?;
         self.left -= 1;
         Some(image)
     }
 
-    /// How many are still being made ready.
+    /// How many are still being made ready, a film for one.
     pub fn left(&self) -> usize {
-        self.left
+        self.left + self.filmed.len() + usize::from(self.film.is_some())
+    }
+
+    /// Its pictures come once `film` ends; the film under way, if any, is given up.
+    pub fn film(&mut self, film: crate::film::Filming) {
+        self.film = Some(film);
+    }
+
+    /// The film under way, until it was asked to end.
+    pub fn filming(&self) -> Option<&crate::film::Filming> {
+        self.film.as_ref().filter(|f| !f.stopping())
+    }
+
+    /// Gives the film up: none of its pictures come.
+    pub fn drop_film(&mut self) {
+        self.film = None;
     }
 }
 
@@ -148,7 +179,13 @@ fn too_big(name: &str, bytes: usize) -> String {
 impl Image {
     fn new(name: String, mime: &'static str, data: &[u8]) -> Self {
         let thumb = image::load_from_memory(data).ok().map(|i| thumb(&i));
-        Self { name, bytes: data.len(), content: ImageContent { kind: "image", data: base64(data), mime_type: mime.into() }, thumb }
+        Self {
+            name,
+            bytes: data.len(),
+            content: ImageContent { kind: "image", data: base64(data), mime_type: mime.into() },
+            thumb,
+            film: None,
+        }
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
@@ -173,6 +210,16 @@ impl Image {
             return Err(too_big("pasted image", data.len()));
         }
         Ok(Self::new("pasted image".into(), "image/png", &data))
+    }
+
+    /// A picture of a film: `width` × `height` RGB pixels, encoded to JPEG (six of a game's would be 15 MB in PNG).
+    pub fn from_film(width: u32, height: u32, rgb: &[u8], moment: crate::film::Moment) -> Result<Self, String> {
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 90)
+            .encode(rgb, width, height, image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("film: {e}"))?;
+        let name = format!("{} · {:.2} s", crate::text::shorten(&moment.title, 40), moment.at);
+        Ok(Self { film: Some(moment), ..Self::new(name, "image/jpeg", &data) })
     }
 }
 

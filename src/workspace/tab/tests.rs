@@ -675,3 +675,55 @@ fn a_first_message_waits_for_its_picture() {
     }
     assert!(!tab.send_when_ready, "sent once it is ready");
 }
+
+#[test]
+fn a_film_gives_its_pictures_to_the_next_message_and_pi_is_told_when_each_was_taken() {
+    use crate::film::{Filming, Moment};
+    let until = |tab: &mut Tab, done: fn(&Tab) -> bool| {
+        for _ in 0..200 {
+            tab.update(Instant::now());
+            if done(tab) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("too long");
+    };
+    let film = || {
+        Filming::by("Snake".into(), |stop| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            [0.0, 1.25].into_iter().map(|at| Image::from_film(1, 1, &[9; 3], Moment { title: "Snake".into(), at })).collect()
+        })
+    };
+    let mut tab = Tab::offline("a");
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    tab.input = "the snake jumps".into();
+    tab.preparing.film(film());
+    tab.submit();
+    assert_eq!(tab.input, "the snake jumps", "not sent while the film goes on");
+    tab.preparing.filming().unwrap().stop();
+    assert!(tab.preparing.filming().is_none() && tab.preparing_images() == 1, "its pictures are being made");
+    until(&mut tab, |t| t.preparing_images() == 0);
+    assert_eq!(tab.images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Snake · 0.00 s", "Snake · 1.25 s"]);
+    assert_eq!(tab.images[0].content.mime_type, "image/jpeg");
+
+    // One given up brings nothing; one that fails says why, and messages go again.
+    tab.preparing.film(film());
+    tab.preparing.drop_film();
+    assert_eq!((tab.preparing_images(), tab.images.len()), (0, 2));
+    tab.preparing.film(Filming::by("Snake".into(), |_| panic!("broken")));
+    until(&mut tab, |t| t.preparing_images() == 0);
+    assert!(tab.t.entries.iter().any(|e| e.text.contains("Cannot film “Snake”")));
+
+    tab.checkpoints = None;
+    let sent = tab.with_films(tab.words());
+    assert_eq!(sent, "the snake jumps \n\n(Images 1 to 2 are from a film of the window “Snake”, where it changed: 0.00 s, 1.25 s.)");
+    // Pi reads a command's name up to the first space, not to the end of its line.
+    tab.input = "/skill:debug".into();
+    assert_eq!(tab.with_films(tab.words()).split(' ').next(), Some("/skill:debug"));
+    // Pier's own command does not take that line for its focus.
+    tab.input = "/compact".into();
+    assert_eq!(tab.compact_asked(&tab.words()), Some(""));
+}

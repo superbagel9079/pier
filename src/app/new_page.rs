@@ -444,12 +444,9 @@ impl PierApp {
                                 Err(e) => page.problem = Some(e),
                             }
                         }
-                        let preparing = page.preparing.left() > 0;
-                        if preparing {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50)); // to show it once ready
-                        }
+                        super::composer::look_again(ui, &page.preparing);
                         style::card(ui).inner_margin(super::composer::CARD).show(ui, |ui| {
-                            super::composer::pending_row(ui, &mut page.images, &mut page.attached, preparing);
+                            super::composer::pending_row(ui, &mut page.images, &mut page.attached, &mut page.preparing);
                             if page.making.is_some() {
                                 ui.label(RichText::new("Making the worktree…").small().weak());
                             }
@@ -481,7 +478,8 @@ impl PierApp {
                                 let key = page.mode.unwrap_or(MODES[0].0);
                                 let mode = MODES.iter().find(|m| m.0 == key).map_or(MODES[0].1, |m| m.1);
                                 let shape = super::composer::shape(ui, [mode, &model, level.as_deref().unwrap_or_default()], false);
-                                let (files, folder) = super::composer::plus_menu(ui, page.folder.as_deref(), new_line, |_| {});
+                                let (files, folder) =
+                                    super::composer::plus_menu(ui, page.folder.as_deref(), new_line, &mut page.preparing, |_| {});
                                 page.attach(files.into_iter().chain(folder));
                                 let button = super::composer::mode_button(ui, mode, shape);
                                 menu::under(ui, button, |ui| page.mode = super::status_bar::mode_rows(ui, key).or(page.mode));

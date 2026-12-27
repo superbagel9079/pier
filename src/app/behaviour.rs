@@ -1934,3 +1934,19 @@ fn words_are_never_drawn_over_others_in_a_narrow_window() {
     let _ = std::fs::remove_dir_all(&folder);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
+
+/// Two conversations side by side, each with its + menu: the list of windows shows in the one it was asked in.
+#[test]
+fn the_windows_to_film_are_listed_in_either_of_two_panes() {
+    for pane in 0..2 {
+        let (mut h, _app) = window([1400.0, 820.0], |app| {
+            app.ws.tabs = vec![sample_tab(false), sample_tab(false)];
+            app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, app.ws.tabs[1].id]));
+        });
+        h.get_all_by_label("Add to the message").nth(pane).unwrap().click();
+        h.run_steps(4);
+        h.get_by_label_contains("Film a window…").click();
+        h.run_steps(4);
+        assert!(h.query_by_label_contains("Untitled - Paint").is_some(), "pane {pane}");
+    }
+}

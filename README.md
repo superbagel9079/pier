@@ -62,6 +62,8 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
 - **Files and images**: paste a screenshot (Ctrl+V), drop files on the window, or pick them with + under the message box.
   Images (PNG, JPEG, GIF, WebP) are sent, 10 MB at most, and only to a model that reads them; of another file or a
   folder, only the path goes into the message.
+- **Film a window** (in +): for a problem a still picture cannot show. Pick a window, show the problem there and come
+  back: Pi gets up to six pictures of the last five seconds, where something changed, with their times.
 - **Journal**: one JSONL file per tab: tab opened, runs, every approval requested and decided.
 - The taskbar flashes when Pi waits for an answer or has finished and you are not looking, with a Windows notification
   when Pier is not in front. Windows does not sleep while Pi works; it may while Pi only
