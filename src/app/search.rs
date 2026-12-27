@@ -68,7 +68,10 @@ pub fn matches(entries: &[Entry], query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, e)| matches!(e.kind, Kind::User | Kind::Assistant | Kind::Thinking | Kind::Tool | Kind::Notice | Kind::Error))
-        .filter(|(_, e)| e.text.to_lowercase().contains(&q))
+        .filter(|(_, e)| {
+            let text = if e.kind == Kind::User { super::transcript_view::as_written(e).0 } else { &e.text };
+            text.to_lowercase().contains(&q)
+        })
         .map(|(i, _)| i)
         .collect()
 }

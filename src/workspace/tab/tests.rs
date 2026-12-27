@@ -720,6 +720,14 @@ fn a_film_gives_its_pictures_to_the_next_message_and_pi_is_told_when_each_was_ta
     tab.checkpoints = None;
     let sent = tab.with_films(tab.words());
     assert_eq!(sent, "the snake jumps \n\n(Images 1 to 2 are from a film of the window “Snake”, where it changed: 0.00 s, 1.25 s.)");
+    // Handed back (a fork, a refusal), its words are the user's and its pictures a film's again.
+    let mut back = Tab::offline("a");
+    back.t.restored = vec![sent.clone()];
+    back.t.restored_images = tab.images.iter().map(|i| i.content.clone()).collect();
+    back.update(Instant::now());
+    assert_eq!((back.input.as_str(), back.images[1].name.as_str()), ("the snake jumps", "Snake · 1.25 s"));
+    assert_eq!(back.with_films(back.words()), sent);
+
     // Pi reads a command's name up to the first space, not to the end of its line.
     tab.input = "/skill:debug".into();
     assert_eq!(tab.with_films(tab.words()).split(' ').next(), Some("/skill:debug"));

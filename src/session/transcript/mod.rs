@@ -825,7 +825,9 @@ impl Transcript {
                 let q: ClearedQueue = serde_json::from_value(data.clone()).unwrap_or_default();
                 let images = std::mem::take(&mut self.queued_images);
                 if std::mem::take(&mut self.queue_edit_pending) {
-                    let taken = items(&q.steering, &q.follow_up);
+                    let mut taken = items(&q.steering, &q.follow_up);
+                    // The pictures are lost: Pi is not told of a film it does not get.
+                    taken.iter_mut().for_each(|i| i.text = crate::film::unsaid(&i.text).0.to_owned());
                     if taken.is_empty() {
                         self.push(Kind::Notice, "Nothing left to edit: Pi had already read the queue.");
                     } else {

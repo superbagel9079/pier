@@ -642,7 +642,8 @@ fn restore_points(tab: &mut Tab, ui: &mut egui::Ui) {
     section(ui, "Go back to before…", "", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (id, before) in points.iter().rev() {
-            let first = before.lines().next().unwrap_or_default();
+            let words = pier::attach::titled(before);
+            let first = words.lines().next().unwrap_or_default();
             let row = ui.add_enabled_ui(can_restore, |ui| row(ui, icons::UNDO_2, first, "", Default::default(), !can_restore, 0.0)).inner;
             if row.tip(if can_restore { before } else { "Available once the run has ended" }).clicked() {
                 confirming = Some(id.clone());

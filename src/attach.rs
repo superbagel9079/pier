@@ -218,7 +218,7 @@ impl Image {
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 90)
             .encode(rgb, width, height, image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("film: {e}"))?;
-        let name = format!("{} · {:.2} s", crate::text::shorten(&moment.title, 40), moment.at);
+        let name = moment.name();
         Ok(Self { film: Some(moment), ..Self::new(name, "image/jpeg", &data) })
     }
 }
@@ -291,10 +291,16 @@ pub fn leading_mentions(text: &str) -> (Vec<Attached>, &str) {
     (found, rest)
 }
 
-/// A message as a title: its words without the files named first, or those files' names when it is only them.
+/// A message as a title: its words without the files named first nor what Pi is told of a film, or the names of those
+/// files, or the window filmed, when it is only them.
 pub fn titled(text: &str) -> String {
+    let (text, films) = crate::film::unsaid(text);
     let (named, words) = leading_mentions(text);
-    if words.is_empty() { named.iter().map(Attached::short).collect::<Vec<_>>().join(", ") } else { words.to_owned() }
+    match films.first() {
+        _ if !words.is_empty() => words.to_owned(),
+        Some((_, film)) if named.is_empty() => format!("Film of “{}”", film.title),
+        _ => named.iter().map(Attached::short).collect::<Vec<_>>().join(", "),
+    }
 }
 
 /// Decodes standard base64 (padding and line breaks allowed); `None` on any other character.
@@ -379,6 +385,8 @@ mod tests {
         assert_eq!(leading_mentions("@pi, look").0.len(), 0, "a word, not a file");
         assert_eq!(leading_mentions("hi @a.rs"), (vec![], "hi @a.rs"));
         assert_eq!((titled("@a/b.rs\n\nfix it"), titled("@a/b.rs @docs/")), ("fix it".to_owned(), "b.rs, docs".to_owned()));
+        let film = "(Image 1 is from a film of the window “Snake”, where it changed: 0.00 s.)";
+        assert_eq!((titled(&format!("fix it \n\n{film}")), titled(film)), ("fix it".to_owned(), "Film of “Snake”".to_owned()));
     }
 
     #[test]

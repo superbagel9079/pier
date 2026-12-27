@@ -336,14 +336,23 @@ impl Tab {
         if !self.run_going() {
             self.queued_images = false; // the run is over: nothing waits in Pi's queue any more
         }
+        let mut films = vec![];
         if !self.t.restored.is_empty() {
-            let back = std::mem::take(&mut self.t.restored).join("\n");
+            let mut back = std::mem::take(&mut self.t.restored);
+            // Its pictures are a film's again. Of several messages, whose picture is whose is not known: their text says it.
+            if let [only] = &mut back[..] {
+                let (words, of) = crate::film::unsaid(only);
+                (*only, films) = (words.to_owned(), of);
+            }
+            let back = back.join("\n");
             self.input = if self.input.is_empty() { back } else { format!("{back}\n{}", self.input) };
         }
         // A refused message's images come back with it (their file names were not kept).
-        for content in std::mem::take(&mut self.t.restored_images) {
+        for (i, content) in std::mem::take(&mut self.t.restored_images).into_iter().enumerate() {
             let bytes = content.data.len() / 4 * 3; // base64: about the file's size
-            self.images.push(Image { name: "image (not sent)".into(), bytes, content, thumb: None, film: None });
+            let film = films.iter().find(|(at, _)| *at == i).map(|(_, moment)| moment.clone());
+            let name = film.as_ref().map_or_else(|| "image (not sent)".into(), crate::film::Moment::name);
+            self.images.push(Image { name, bytes, content, thumb: None, film });
         }
     }
 

@@ -40,6 +40,18 @@ pub struct Moment {
     pub at: f32,
 }
 
+impl Moment {
+    /// "3.33 s", under its picture.
+    pub fn time(&self) -> String {
+        format!("{:.2} s", self.at)
+    }
+
+    /// The picture's name: its window and its time.
+    pub fn name(&self) -> String {
+        format!("{} · {}", crate::text::shorten(&self.title, 40), self.time())
+    }
+}
+
 /// A picture of the window: RGB pixels, and what it looks like on the grid.
 struct Frame {
     at: f32,
@@ -194,6 +206,27 @@ pub fn said(images: &[Image]) -> Option<String> {
         i = to;
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// A sent message without what `said` added for Pi, and that as moments, each with the place of its picture.
+pub fn unsaid(text: &str) -> (&str, Vec<(usize, Moment)>) {
+    fn read(line: &str) -> Option<Vec<(usize, Moment)>> {
+        let (which, rest) = line.strip_prefix("(Image")?.split_once(" from a film of the window “")?;
+        let (title, times) = rest.strip_suffix(".)")?.rsplit_once("”, where it changed: ")?;
+        let first = which.split(' ').find_map(|w| w.parse::<usize>().ok())?.checked_sub(1)?;
+        let moment = |(i, time): (usize, &str)| {
+            let at = time.strip_suffix(" s")?.parse().ok()?;
+            Some((first + i, Moment { title: title.to_owned(), at }))
+        };
+        times.split(", ").enumerate().map(moment).collect()
+    }
+    let (mut words, mut moments) = (text.trim_end(), vec![]);
+    loop {
+        let start = words.rfind('\n').map_or(0, |at| at + 1);
+        let Some(film) = read(&words[start..]) else { return (words, moments) };
+        moments.splice(0..0, film);
+        words = words[..start].trim_end();
+    }
 }
 
 /// A film being made: dropped, it stops and gives nothing.
@@ -371,6 +404,23 @@ mod tests {
         let shot = Image::from_rgba(1, 1, &[255; 4]).unwrap();
         assert_eq!(said(std::slice::from_ref(&shot)), None);
         assert_eq!(said(&[shot, images[1].clone()]).unwrap(), "(Image 2 is from a film of the window “Snake”, where it changed: 2.00 s.)");
+    }
+
+    #[test]
+    fn what_pi_is_told_of_a_film_is_read_back_and_never_the_users_words() {
+        let picture = |title: &str, at: f32| Image::from_film(1, 1, &[9; 3], Moment { title: title.into(), at }).unwrap();
+        let shot = Image::from_rgba(1, 1, &[255; 4]).unwrap();
+        // A title may hold anything, the words around it too; a second film follows a screenshot.
+        let images =
+            [picture("“A”, where it changed: 1, 2", 0.0), picture("“A”, where it changed: 1, 2", 3.35), shot, picture("Snake", 1.5)];
+        let films = said(&images).unwrap();
+        let text = format!("why?\n(Image 1 is mine) \n\n{films}");
+        let (words, moments) = unsaid(&text);
+        assert_eq!(words, "why?\n(Image 1 is mine)");
+        let sent: Vec<_> = images.iter().enumerate().filter_map(|(i, image)| Some((i, image.film.clone()?))).collect();
+        assert_eq!(moments, sent);
+        assert_eq!(unsaid(&films).0, "", "a film alone");
+        assert_eq!(unsaid("no film"), ("no film", vec![]));
     }
 
     #[test]

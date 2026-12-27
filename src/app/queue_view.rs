@@ -55,8 +55,9 @@ fn waiting(tab: &mut Tab, ui: &mut egui::Ui) {
                     let t = style::theme(ui);
                     let (spot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                     style::paint_icon(ui, icons::CLOCK, spot, 14.0, t.dim);
-                    let line = item.text.lines().next().unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(line).small()).truncate()).tip(&item.text);
+                    let words = pier::attach::titled(&item.text);
+                    let line = words.lines().next().unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(line).small()).truncate()).tip(pier::film::unsaid(&item.text).0);
                 });
             });
         }

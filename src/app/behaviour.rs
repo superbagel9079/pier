@@ -1950,3 +1950,27 @@ fn the_windows_to_film_are_listed_in_either_of_two_panes() {
         assert!(h.query_by_label_contains("Untitled - Paint").is_some(), "pane {pane}");
     }
 }
+
+/// A film's six pictures take several rows: read from the first one down, their times go up.
+#[test]
+fn a_sent_films_pictures_read_in_order_whatever_the_rows() {
+    let times = [0.0, 1.47, 2.18, 3.33, 3.35, 5.0];
+    for width in [600.0, 900.0, 1400.0] {
+        let (mut h, _app) = window([width, 1100.0], |app| {
+            let images = times.map(|at| {
+                pier::attach::Image::from_film(8, 8, &[at as u8 * 20; 192], pier::film::Moment { title: "Snake".into(), at }).unwrap()
+            });
+            let text = format!("@src/main.rs @docs/ \n\nWhy? \n\n{}", pier::film::said(&images).unwrap());
+            let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+            content.extend(images.map(|i| serde_json::json!({"type": "image", "data": i.content.data, "mimeType": "image/jpeg"})));
+            let line = serde_json::json!({"type": "message_start", "message": {"role": "user", "content": content}}).to_string();
+            let mut tab = sample_tab(false);
+            tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+            app.ws.tabs = vec![tab];
+        });
+        h.run_steps(6);
+        assert!(h.query_by_label_contains("from a film of the window").is_none(), "that line is for Pi");
+        let at = times.map(|at| h.get_by_label(&format!("{at:.2} s")).rect().min);
+        assert!(at.windows(2).all(|w| w[1].y > w[0].y + 1.0 || (w[1].y - w[0].y).abs() < 1.0 && w[1].x > w[0].x), "{width}: {at:?}");
+    }
+}

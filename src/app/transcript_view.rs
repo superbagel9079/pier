@@ -119,8 +119,11 @@ fn estimate(e: &Entry, row: f32, chars_per_line: usize) -> f32 {
         // Shown under its message, not as a line of its own.
         Kind::Checkpoint => 0.0,
         Kind::User => {
-            let files = if pier::attach::leading_mentions(&e.text).0.is_empty() { 0.0 } else { 36.0 };
+            let (words, films) = as_written(e);
+            let lines = words.lines().map(|l| l.chars().count().div_ceil(chars_per_line).max(1)).sum::<usize>().max(1);
+            let files = if pier::attach::leading_mentions(words).0.is_empty() { 0.0 } else { 36.0 };
             let pictures = if e.images.is_empty() { 0.0 } else { SENT_THUMB + 8.0 };
+            let pictures = if films.is_empty() { pictures } else { pictures + TIME_H };
             row * lines as f32 + 28.0 + files + pictures
         }
         _ => row * lines as f32,
@@ -1206,6 +1209,8 @@ fn answer_footer(ui: &mut egui::Ui, i: usize, text: &str, by: Option<&str>, act:
 
 /// A sent picture's side in the conversation, in points.
 const SENT_THUMB: f32 = 120.0;
+/// The room for a time under a film's picture.
+const TIME_H: f32 = 18.0;
 /// A tool's picture (Pi's screenshot), shown whole: at most this wide and tall.
 const SHOT_W: f32 = 280.0;
 const SHOT_H: f32 = 170.0;
@@ -1237,39 +1242,86 @@ fn screenshots(ui: &mut egui::Ui, images: &[std::sync::Arc<str>]) {
 }
 
 /// Above a message of yours, on the right: the pictures sent with it, then its files and folders as chips (a file
-/// of the project opens on a click). Returns the row's rect.
-fn sent_attachments(ui: &mut egui::Ui, named: &[pier::attach::Attached], images: &[std::sync::Arc<str>], max: f32) -> egui::Rect {
+/// of the project opens on a click). A film's pictures have their time under them. Returns the row's rect.
+fn sent_attachments(
+    ui: &mut egui::Ui,
+    named: &[pier::attach::Attached],
+    images: &[std::sync::Arc<str>],
+    films: &[(usize, pier::film::Moment)],
+    max: f32,
+) -> egui::Rect {
+    const GAP: f32 = 8.0;
     let t = style::theme(ui);
-    let width = ui.available_width();
-    let row =
-        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::right_to_left(egui::Align::Max).with_main_wrap(true), |ui| {
-            ui.set_max_width(max.max(SENT_THUMB));
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-            // Right to left: the last first, so they read in the order they were added.
-            for a in named.iter().rev() {
-                let path = std::path::Path::new(&a.name);
-                let (icon, color) = super::composer::kind_look(path, a.folder, &t);
-                let file = if a.folder { None } else { super::markdown::file_named(ui, &a.name) };
-                let hint = if file.is_some() { format!("Open {}", a.name) } else { a.name.clone() };
-                if super::composer::chip(ui, icon, color, a.short(), &hint, false)
-                    && let Some((path, line)) = file
-                {
-                    super::files_view::request_line(ui.ctx(), path, line);
-                }
+    let max = max.max(SENT_THUMB);
+    let files = |ui: &mut egui::Ui| {
+        for a in named.iter().rev() {
+            let path = std::path::Path::new(&a.name);
+            let (icon, color) = super::composer::kind_look(path, a.folder, &t);
+            let file = if a.folder { None } else { super::markdown::file_named(ui, &a.name) };
+            let hint = if file.is_some() { format!("Open {}", a.name) } else { a.name.clone() };
+            if super::composer::chip(ui, icon, color, a.short(), &hint, false)
+                && let Some((path, line)) = file
+            {
+                super::files_view::request_line(ui.ctx(), path, line);
             }
-            for data in images.iter().rev() {
-                match sent_texture(ui, data) {
-                    Some(texture) => {
-                        if super::composer::thumbnail(ui, &texture, SENT_THUMB, "", false).1 {
-                            super::viewer::open(ui.ctx(), data, "");
-                        }
-                    }
-                    None => {
-                        super::composer::chip(ui, icons::FILE, t.dim, "image", "An image Pier cannot show (GIF or WebP)", false);
-                    }
-                }
+        }
+    };
+    let picture = |ui: &mut egui::Ui, i: usize| {
+        let Some(texture) = sent_texture(ui, &images[i]) else {
+            super::composer::chip(ui, icons::FILE, t.dim, "image", "An image Pier cannot show (GIF or WebP)", false);
+            return;
+        };
+        let film = films.iter().find(|(at, _)| *at == i).map(|(_, moment)| moment);
+        let name = film.map(pier::film::Moment::name).unwrap_or_default();
+        // Beside a film, a picture without a time keeps the same room: they stay aligned.
+        let size = egui::vec2(SENT_THUMB, SENT_THUMB + if films.is_empty() { 0.0 } else { TIME_H });
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
+            ui.set_min_size(size);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if super::composer::thumbnail(ui, &texture, SENT_THUMB, &name, false).1 {
+                super::viewer::open(ui.ctx(), &images[i], name);
+            }
+            if let Some(film) = film {
+                ui.label(egui::RichText::new(film.time()).small().color(t.dim));
             }
         });
+    };
+    // Right to left, the last first, so a row reads in the order they were added; row by row, or a wrapped one would put
+    // the first pictures at the bottom.
+    let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+        let layout = egui::Layout::right_to_left(egui::Align::Max).with_main_wrap(true);
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), layout, |ui| {
+            ui.set_max_width(max);
+            ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+            add(ui);
+        });
+    };
+    let per = (((max + GAP) / (SENT_THUMB + GAP)) as usize).max(1);
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let chip = |a: &pier::attach::Attached| {
+        ui.painter().layout_no_wrap(a.short().to_owned(), font.clone(), t.fg).size().x + 14.0 + 3.0 * ui.spacing().button_padding.x + GAP
+    };
+    let files_width: f32 = named.iter().map(chip).sum();
+    // The files beside the last pictures when there is room, else under them.
+    let left = images.len() - images.len().saturating_sub(1) / per * per;
+    let beside = !named.is_empty() && left as f32 * (SENT_THUMB + GAP) + files_width <= max;
+    let row = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = GAP;
+        let mut from = 0;
+        while from < images.len() {
+            let to = (from + per).min(images.len());
+            row(ui, &mut |ui| {
+                if beside && to == images.len() {
+                    files(ui);
+                }
+                (from..to).rev().for_each(|i| picture(ui, i));
+            });
+            from = to;
+        }
+        if !named.is_empty() && (!beside || images.is_empty()) {
+            row(ui, &mut |ui| files(ui));
+        }
+    });
     row.response.rect
 }
 
@@ -1307,9 +1359,14 @@ fn without_picture_notes(text: &str) -> &str {
     text
 }
 
+/// A message of the user's as they wrote it, without what Pi or Pier added for the model, and its films' moments.
+pub(super) fn as_written(e: &Entry) -> (&str, Vec<(usize, pier::film::Moment)>) {
+    if e.images.is_empty() { (&e.text, vec![]) } else { pier::film::unsaid(without_picture_notes(&e.text)) }
+}
+
 /// A message of the user's in one line: its first words, else the files or the pictures it was sent with.
 fn asked_title(e: &Entry) -> String {
-    let text = if e.images.is_empty() { &e.text } else { without_picture_notes(&e.text) };
+    let (text, _) = as_written(e);
     // Asked at every frame the list shows: of a long paste, only the start.
     let title = pier::attach::titled(&text[..text.floor_char_boundary(1000)]);
     match title.lines().map(str::trim).find(|l| !l.is_empty()) {
@@ -1330,14 +1387,14 @@ fn user_message(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
         let max = (ui.available_width() * 0.78).min(ui.available_width() - 32.0 - 3.0 * 30.0 - 12.0).max(80.0);
         let t = style::theme(ui);
         // Files and folders added with the + menu lead the text as `@path`: shown as chips, with the pictures.
-        let text = if e.images.is_empty() { &e.text } else { without_picture_notes(&e.text) };
+        let (text, films) = as_written(e);
         let (named, words) = pier::attach::leading_mentions(text);
         let mut rect = None;
         let mut words_rect = None;
         if !named.is_empty() || !e.images.is_empty() {
             // The buttons go beside the words when there are some.
             let wide = if words.is_empty() { max } else { ui.available_width() * 0.78 };
-            rect = Some(sent_attachments(ui, &named, &e.images, wide));
+            rect = Some(sent_attachments(ui, &named, &e.images, &films, wide));
             ui.add_space(4.0);
         }
         if !words.is_empty() {

@@ -1670,6 +1670,23 @@ fn preview_features() {
             })
             .into();
     });
+    // The same sent: their times under them, not the line Pi reads.
+    for (name, width, dark) in [("film-sent", 1100.0, true), ("film-sent-narrow-light", 700.0, false)] {
+        shoot(name, egui::vec2(width, 700.0), dark, |app| {
+            tabs(dark)(app);
+            app.ws.active = 1;
+            let picture = image::DynamicImage::ImageRgba8(sunset()).to_rgb8();
+            let images = [0.0, 1.47, 2.18, 3.33, 3.35, 5.0].map(|at| {
+                let moment = pier::film::Moment { title: "Snake".into(), at };
+                pier::attach::Image::from_film(picture.width(), picture.height(), picture.as_raw(), moment).unwrap()
+            });
+            let text = format!("Why does the snake jump? \n\n{}", pier::film::said(&images).unwrap());
+            let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+            content.extend(images.map(|i| serde_json::json!({"type": "image", "data": i.content.data, "mimeType": "image/jpeg"})));
+            let line = serde_json::json!({"type": "message_start", "message": {"role": "user", "content": content}}).to_string();
+            app.ws.tabs[1].t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+        });
+    }
     // A pasted picture as a thumbnail, a file and a folder as chips, over the editor.
     shoot("composer-attached", egui::vec2(1100.0, 700.0), true, |app| {
         tabs(true)(app);

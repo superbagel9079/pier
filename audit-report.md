@@ -609,5 +609,6 @@ Sept lots de fonctions, cinq lots de nettoyage, puis une relecture par dix relec
 - Dans le menu +, « Film a window… » : Pier amène la fenêtre choisie devant, la filme jusqu'au retour dans Pier (1 minute au plus) et joint au message 6 images au plus des 5 dernières secondes, avec leurs temps.
 - Restent d'abord l'image qui apparaît et disparaît, avec celles d'avant et d'après ; puis les changements brusques ; puis des images réparties dans le temps.
 - 60 images regardées par seconde au plus, sur un fil de priorité basse, pour laisser la carte graphique au jeu.
+- La ligne qui donne les temps à Pi ne s'affiche pas : chaque image envoyée a son temps dessous. Sur plusieurs lignes, les images se lisent dans l'ordre (les dernières étaient en haut).
 - Essayé dans Pier par l'utilisateur sur une vraie fenêtre : ça marche.
 - Pas vérifié : un jeu en plein écran exclusif (images noires possibles, Pier le dit alors) et le coût à côté d'un jeu.
