@@ -13,9 +13,11 @@ mod catalog;
 mod composer;
 mod diagnostics_page;
 mod diff_view;
+mod document_view;
 #[cfg(windows)]
 pub mod dwrite;
 mod files_view;
+mod find_view;
 mod git_view;
 mod health_page;
 mod icons;
@@ -27,6 +29,7 @@ mod new_page;
 mod notify;
 mod palette;
 mod panes;
+mod paper;
 mod picture;
 #[cfg(test)]
 mod preview;
@@ -35,7 +38,9 @@ mod queue_view;
 mod review;
 mod search;
 mod settings_page;
+mod sheet_view;
 mod sidebar;
+mod slides_view;
 mod status_bar;
 pub mod style;
 mod transcript_view;
@@ -191,7 +196,11 @@ impl PierApp {
 
     /// Closes what the middle shows (Ctrl+W, Ctrl+K).
     fn close_shown(&mut self, ctx: &egui::Context) {
-        if self.new_page.is_some() {
+        // In a pane beside a conversation: the file one types in.
+        let focus = ctx.memory(|m| m.focused());
+        if let Some(j) = self.files.iter_mut().position(|f| f.is_typed_in(focus)) {
+            self.close_file(j, true);
+        } else if self.new_page.is_some() {
             if !self.ws.tabs.is_empty() {
                 self.leave_new_page();
             }
@@ -405,6 +414,7 @@ pub struct PierApp {
     lift: Option<panes::Lift>,
     /// The browser tabs, each shown in a pane beside a conversation.
     browsers: browser::Browsers,
+    papers: paper::Papers,
     /// The conversation whose Pi asked for the browser, and the browser tab made for it: its pane opens once that
     /// conversation is the active one.
     browser_due: Option<(u64, u64)>,
@@ -433,6 +443,9 @@ impl PierApp {
         // Settings not read: `kept` is a guess, and nothing is deleted on one.
         if settings_error.is_none() {
             std::thread::spawn(move || pier::checkpoint::prune(&pier::checkpoint::dir(), kept));
+        }
+        if !cfg!(test) {
+            std::thread::spawn(pier::find::sweep);
         }
         let mut ws = Workspace::new(pi_args, recent::path());
         // Not those open in another Pier window.
@@ -472,6 +485,7 @@ impl PierApp {
             lone: None,
             lift: None,
             browsers: browser::Browsers::default(),
+            papers: Default::default(),
             browser_due: None,
         }
     }
@@ -579,6 +593,11 @@ impl eframe::App for PierApp {
         [0.0; 4]
     }
 
+    /// Pier's keys pressed in an open file's page, as if in Pier's own window.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        raw.events.append(&mut self.papers.keys);
+    }
+
     /// Runs before every frame and also while the window is minimized or covered, when `ui` does not run:
     /// Pi's events, deadlines, taskbar alerts, keep-awake and replies to Pi must not wait for the window.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -647,6 +666,7 @@ impl eframe::App for PierApp {
             palette::is_open(&ctx) || viewer::is_open(&ctx) || self.lift.is_some() || self.closing_file.is_some() || self.quit_ask;
         let used = self.pi_uses_browser();
         self.browsers.sync(&ctx, frame, covered, used);
+        self.papers.follow(&ctx, frame, covered, self.files.iter_mut().filter_map(|f| f.paper()));
         // After the panels, so a click's answer leaves in the same frame.
         self.ws.flush();
     }

@@ -43,6 +43,23 @@ impl Tab {
         self.send(Command::GetForkMessages);
     }
 
+    /// The conversation's restore points, first to last, with the message each was taken before.
+    pub fn points(&self) -> Vec<(String, String)> {
+        let point = |e: &Entry| Some((e.checkpoint.clone()?, e.before.clone().unwrap_or_else(|| e.text.clone())));
+        self.t.entries.iter().filter_map(point).collect()
+    }
+
+    /// Looks for the message that broke the project (`finding`), instead of the search under way if any.
+    pub fn find_broken(&mut self, how: crate::find::How, wake: impl Fn() + Send + 'static) {
+        // Not those of no message: the files before a restore, or before a message taken back.
+        let none = |e: &&Entry| e.kind == Kind::Checkpoint && e.before.is_none();
+        let nobodys: Vec<_> = self.t.entries.iter().filter(none).filter_map(|e| e.checkpoint.clone()).collect();
+        let points = self.points().into_iter().filter(|(id, _)| !nobodys.contains(id)).collect();
+        if let Some(w) = &self.checkpoints {
+            self.finding = Some(crate::find::Search::start(w.worker.clone(), points, how, wake));
+        }
+    }
+
     /// The checkpoint taken just before each message sent in this tab, by the message's place among the entries. A
     /// message takes the last checkpoint of its text not taken yet: the same words sent twice keep each their own, and
     /// a message taken back by Stop cannot shift the pairs. Build once per frame, not per message.

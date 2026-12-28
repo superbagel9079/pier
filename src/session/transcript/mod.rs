@@ -435,7 +435,7 @@ pub fn runs(entries: &[Entry]) -> Vec<Run> {
                 match tool_name(&e.text) {
                     "read" => s.read += 1,
                     "edit" => s.edited += 1,
-                    "write" => s.wrote += 1,
+                    "write" | "make_document" => s.wrote += 1,
                     "bash" | "powershell" => s.ran += 1,
                     _ => s.other += 1,
                 }
@@ -484,6 +484,7 @@ pub fn step_verb(tool: &str) -> &str {
     match tool {
         "read" => "Read",
         "write" => "Wrote",
+        "make_document" => "Made",
         "edit" => "Edited",
         "bash" | "powershell" => "Ran",
         "grep" => "Searched",

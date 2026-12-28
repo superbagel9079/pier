@@ -375,7 +375,7 @@ fn blank_value(chars: &[char], mut i: usize, out: &mut String, bearer: bool) -> 
 /// reader thread, on the raw line Pi wrote.
 pub fn pi_event(raw: &[u8]) {
     // A token: nothing to say about it, and parsing the whole answer so far at every token cost O(n²) per answer.
-    if !wanted(Kind::Info) || crate::pi::protocol::is_update(raw) {
+    if crate::pi::protocol::is_update(raw) {
         return;
     }
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) else { return };

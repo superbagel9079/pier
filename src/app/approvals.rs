@@ -314,6 +314,7 @@ fn phrase(a: &Approval, target: bool) -> String {
         Some("bash" | "powershell") => if target { "Run" } else { "Run a command" }.to_owned(),
         Some("write") => if target { "Write" } else { "Write a file" }.to_owned(),
         Some("edit") => if target { "Edit" } else { "Edit a file" }.to_owned(),
+        Some("make_document") => if target { "Make" } else { "Make a document" }.to_owned(),
         Some("subagent") => "Call agents".to_owned(),
         Some(tool) if tool.starts_with("mcp__pier_browser__") || tool.starts_with("mcp__pier-browser__") => {
             let action = tool.rsplit("__").next().unwrap_or(tool).trim_start_matches("browser_");
@@ -355,7 +356,7 @@ fn phrase(a: &Approval, target: bool) -> String {
 /// The request as one short question, for the conversations' list and the notification: "Run cargo test?".
 pub(super) fn question(a: &Approval) -> String {
     let first = a.message.lines().next().unwrap_or_default().trim();
-    let named = matches!(a.tool.as_deref(), Some("bash" | "powershell" | "write" | "edit")) && !first.is_empty();
+    let named = matches!(a.tool.as_deref(), Some("bash" | "powershell" | "write" | "edit" | "make_document")) && !first.is_empty();
     let said = if named { format!("{} {first}", phrase(a, true)) } else { phrase(a, false) };
     let cut = named && a.message.trim().lines().count() > 1;
     let said = pier::text::shorten(said.lines().next().unwrap_or_default(), 80);

@@ -612,3 +612,58 @@ Sept lots de fonctions, cinq lots de nettoyage, puis une relecture par dix relec
 - La ligne qui donne les temps à Pi ne s'affiche pas : chaque image envoyée a son temps dessous. Sur plusieurs lignes, les images se lisent dans l'ordre (les dernières étaient en haut).
 - Essayé dans Pier par l'utilisateur sur une vraie fenêtre : ça marche.
 - Pas vérifié : un jeu en plein écran exclusif (images noires possibles, Pier le dit alors) et le coût à côté d'un jeu.
+
+### 11.16 Trouver ce qui a cassé le projet
+
+- Onglet Restore, « Find what broke it » : une commande qui échoue (« Pier checks ») ou qui ouvre le projet (« I check »). Pier essaie les points de retour dans une copie, du plus récent au plus ancien puis par moitiés, et nomme le message après lequel ça ne marche plus. Aucun modèle n'est appelé.
+- La copie est dans `%LOCALAPPDATA%\pier\find`, avec ce que git ignore (dépendances, réglages ; 3 Go au plus) sans ce qu'un build refait. Elle est supprimée à la fin, ou au prochain démarrage si Pier a été fermé au milieu.
+- Trois relectures ont trouvé des cas où un mauvais message était accusé, ou un vrai fichier touché ; corrigés, avec un test pour les principaux : liens de `node_modules` vers le projet, restes d'un essai, points défaits par un retour, dépôt git dans le projet, paquets changés entre-temps, commande qui contient le chemin du projet.
+- Pier ne nomme personne si la même version marche puis échoue, ou si la liste des paquets a changé depuis.
+- Mesuré : 16 097 fichiers de dépendances (153 Mo) copiés en 7 s.
+- Limites : une base de données ignorée par git garde les changements d'un essai à l'autre ; un défaut réparé puis revenu peut faire nommer le premier message ; un changement fait à la main ou par une autre conversation compte pour le message d'avant (c'est écrit sous le résultat).
+- Pas vérifié : dans Pier ouvert, sur un vrai projet de l'utilisateur ; pnpm ; un vrai `pip install -e`.
+
+### 11.17 Documents : Word, Excel, PowerPoint et PDF
+
+- Pier les affiche dans la page d'un fichier ouvert, sans Office : les pages d'un PDF, les diapositives, toutes les feuilles, et Word en vraies pages (section 11.18 pour les modifier).
+- Pi les lit : Pier lui donne leur texte à la place de leurs octets. Un PDF numérisé est lu par Windows (40 pages au plus).
+- Pi en crée avec un seul outil, `make_document`, à partir d'un fichier Markdown ou CSV. Pour changer le document, il modifie ce fichier et le refait.
+- Tokens, mesurés en lettres à écrire pour le même document : 868 contre 2 513 en Word, 477 contre 1 389 en Excel, 746 contre 2 946 en PowerPoint. L'outil coûte moins de 620 lettres par demande.
+- Pas de programme à installer : deux petites bibliothèques (`flate2`, `roxmltree`) ; les PDF passent par ce que Windows a déjà.
+- Fluidité (limite 4,16 ms à 240 Hz, médiane et maximum) : Excel 20 000 lignes 0,95 et 2,49 ms, PowerPoint 80 diapositives 0,39 et 3,49.
+- Relecture : 59 remarques, 56 vraies, corrigées. Les principales : un fichier piégé fermait Pier ; la lecture d'un PDF par Pi échouait à cause du pilote graphique ; « 2,40 € » devenait un autre montant ; une formule mal écrite rendait le fichier illisible ; un document modifié par l'utilisateur pouvait être remplacé sans demander ; une image sur un autre ordinateur du réseau était ouverte.
+- Deuxième relecture, sur les corrections : 20 autres défauts, corrigés. Les principaux : « 1.500 € » lu comme 1,5 ; `COUNTIF` faux avec `*`, une date ou un pourcentage ; un commentaire Markdown sur plusieurs lignes imprimé dans le document ; un tableau large coupé au bord du PDF ; un minuscule fichier Word qui remplissait la mémoire.
+- Autorisations, défaut plus ancien : pour un nom avec une espace insécable ou un dossier qui commence par `@`, la carte regardait un autre fichier que celui que Pi écrit. En « Accept edits », un lien nommé ainsi laissait écrire hors du projet sans demander. Corrigé, avec des tests.
+- En écrivant la documentation (`docs/`, 17 pages) : les erreurs de Pi manquaient dans les journaux réglés sur « Errors », la page Health ne voyait pas le Node livré avec Pi, et un message de fusion ne nommait pas les fichiers. Corrigés.
+- Limites : ni graphiques ni notes de l'orateur dans ce que Pi crée, pas de modèle d'entreprise, pas de recherche Ctrl+F dans Excel et PowerPoint, formats d'avant 2007 non lus.
+- Pas vérifié : les fichiers créés n'ont pas été ouverts dans le vrai Office, absent de ce PC. Ils ont été relus par Pier et comparés à la norme.
+
+### 11.18 Documents : les modifier dans Pier
+
+- Word s'affiche en vraies pages (marges, en-têtes, pieds, notes, colonnes, tableaux, images) et se modifie dans la page. PowerPoint et Excel se modifient sur place, toutes les feuilles comprises. Un PDF s'ouvre dans le lecteur d'Edge : sélection à la souris, copie, recherche, largeur du panneau.
+- L'enregistrement ne réécrit que ce qui a changé. Le reste du fichier garde ses octets, même ce que Pier n'affiche pas.
+- Si Pi ou un autre programme change le fichier pendant la frappe, rien ne se perd : Pier demande quelle version garder.
+- WebView2 démarre à part : la fenêtre ne s'arrête plus que 0,13 s à la première ouverture, contre 0,65 s.
+- Relectures : une cinquantaine de défauts trouvés, vérifiés un par un et corrigés. Les principaux : des lettres frappées pendant une relecture du fichier étaient perdues, et l'enregistrement suivant pouvait vider le document ; une ligne ajoutée perdait le texte de sa dernière cellule ; un fichier Word piégé ouvrait un site ; `=SOMME(B2*1,2)` comptait deux nombres ; un nombre copié d'un fichier Excel à l'autre était divisé par 1 000.
+- Essais au hasard sur Word : plus de 250 séries de 20 à 60 gestes, chacune annulée, refaite, enregistrée puis relue, sans différence à la fin.
+- Limites : en-têtes, notes, images et zones de texte de Word non modifiés ; pas d'ajout de diapositive, de ligne ou de colonne de feuille ; cliquer une cellule n'écrit pas son nom dans la formule en cours ; un texte collé dans Word perd son style ; un formulaire PDF rempli n'est pas gardé.
+- Les vingt corrections d'Excel issues de la seconde relecture ont leurs tests, mais n'ont pas eu de troisième relecture.
+- Pas vérifié : aucun fichier modifié n'a été ouvert dans le vrai Office, absent de ce PC. Le retour du clavier dans la page après Alt+Tab n'a pas été essayé, pour ne pas prendre l'écran de l'utilisateur.
+
+### 11.19 Fichiers Markdown
+
+- La page est centrée dans une fenêtre large, sur la même colonne que la conversation. Les titres se distinguent mieux par leur taille et l'espace au-dessus.
+- Les réglages en tête de fichier (`title: …` entre deux lignes `---`) ne sont plus pris pour un titre. Ils restent dans Source.
+- Les emojis et les ✓ étaient trois à quatre pixels trop bas : un décalage ancien, devenu faux, est retiré.
+
+### 11.20 PDF : les boutons de Pier
+
+- La barre du lecteur d'Edge est retirée, avec son menu qui ne se refermait pas. Page, zoom, impression et recherche sont dans l'en-tête du fichier, avec les infobulles de Pier.
+- La recherche de Pier sert aussi aux PDF et à Word : Ctrl+F ou F3, le nombre de résultats, Entrée pour avancer, Échap pour fermer et revenir à la page.
+- En moins par rapport à la barre d'Edge : le sommaire, la rotation, le plein écran et le numéro de la page qui suit le défilement.
+- Essayé dans une vraie fenêtre hors de l'écran. Pas essayé : le bouton Imprimer, qui aurait pu ouvrir une fenêtre à l'écran.
+
+### 11.21 Excel : des cases jusqu'aux bords
+
+- La grille s'arrêtait deux colonnes et cinq lignes après les données, et ses traits continuaient seuls : de longues cases vides à droite et en bas. De vraies cases remplissent la fenêtre, et les flèches vont au-delà, jusqu'aux limites d'Excel.
+- Tout sélectionner puis copier ne prend plus les colonnes vides après la dernière remplie.

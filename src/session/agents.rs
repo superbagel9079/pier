@@ -141,7 +141,7 @@ fn files(messages: &[Value]) -> Vec<String> {
     for m in messages.iter().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
         for call in m.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
             let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
-            if call.get("type").and_then(Value::as_str) != Some("toolCall") || !matches!(name, "write" | "edit") {
+            if call.get("type").and_then(Value::as_str) != Some("toolCall") || !matches!(name, "write" | "edit" | "make_document") {
                 continue;
             }
             if call.get("id").and_then(Value::as_str).is_some_and(|id| failed.contains(id)) {

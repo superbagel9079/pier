@@ -111,6 +111,7 @@ pub(super) fn call_in_words(tool: &str, detail: &str) -> String {
     match tool {
         "bash" | "powershell" if !first.is_empty() => first.to_owned(),
         "write" | "edit" => format!("{tool} {}", super::tool_summary(&format!("{tool} {detail}")).1),
+        "make_document" if !first.is_empty() => format!("make {first}"),
         _ => tool.to_owned(),
     }
 }

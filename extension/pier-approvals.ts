@@ -4,7 +4,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Built-in tools that only read. Skipped only when they are still Pi's own (an extension can replace one by name).
@@ -84,6 +84,7 @@ function home(): string {
 function detail(toolName: string, input: Record<string, unknown>, hasDiff: boolean): string {
 	if (SHELLS.has(toolName) && typeof input.command === "string") return input.command;
 	if ((toolName === "write" || toolName === "edit") && hasDiff && typeof input.path === "string") return input.path;
+	if (toolName === "make_document") return `${input.path} from ${input.from}`;
 	return JSON.stringify(input, null, 2);
 }
 
@@ -94,11 +95,15 @@ function isNetworkPath(p: string): boolean {
 	return /^[\\/]{2}/.test(p);
 }
 
-/** Mirrors Pi's normalizePath (dist/utils/paths.js), plus home variables used in shells. */
+/** `p` as other tools may take it: with home variables (shells), plain spaces and no `@` (older Pi). */
 function normalize(p: string): string {
-	let n = p.trim().replace(UNICODE_SPACES, " ");
-	if (n.startsWith("@")) n = n.slice(1);
-	n = n.replace(/^(\$HOME|\$\{HOME\}|\$env:USERPROFILE|\$env:HOME|%USERPROFILE%|%HOME%)(?=$|[\\/])/i, "~");
+	const n = p.trim().replace(UNICODE_SPACES, " ").replace(/^@/, "");
+	return asWritten(n.replace(/^(\$HOME|\$\{HOME\}|\$env:USERPROFILE|\$env:HOME|%USERPROFILE%|%HOME%)(?=$|[\\/])/i, "~"));
+}
+
+/** Where Pi's `write` goes: Pi's own normalizePath (dist/utils/paths.js). Not a letter more is changed: a name with a
+ *  no-break space is another file. */
+function asWritten(n: string): string {
 	const drive = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(\/.*)?$/.exec(n); // Git Bash, MSYS, Cygwin, WSL
 	// Like Pi: a path with a backslash is not a POSIX drive path (`/c/x\y` stays as is for Pi too).
 	if (drive && !n.startsWith("//") && !n.includes("\\")) n = `${drive[1].toUpperCase()}:${drive[2] ?? "/"}`;
@@ -107,6 +112,10 @@ function normalize(p: string): string {
 	if (/^file:\/\//.test(n)) return fileURLToPath(n);
 	return n;
 }
+
+/** The places `p` may name: what is asked and protected goes by both. */
+const readings = (p: string) => [...new Set([asWritten(p), normalize(p)])];
+const onNetwork = (cwd: string, p: string) => readings(p).some((r) => isNetworkPath(r) || isNetworkPath(resolve(cwd, r)));
 
 /** Whether something is at `p`, a dangling link included (`existsSync` follows links and says no). */
 const present = (p: string) => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
@@ -128,12 +137,15 @@ function real(p: string): string {
 }
 
 function isOutside(cwd: string, target: string): boolean {
-	if (isNetworkPath(normalize(target))) return true; // outside by definition, and not probed
+	if (onNetwork(cwd, target)) return true; // outside by definition, and not probed
 	try {
 		const base = real(resolve(cwd));
-		const rel = relative(base, real(resolve(base, normalize(target))));
-		// Different drive or UNC share gives an absolute `rel`; a parent gives a leading "..".
-		return rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+		return readings(target).some((r) => {
+			// From the folder as it was opened, as the tools do: `..` of a junction is beside the junction.
+			const rel = relative(base, real(resolve(cwd, r)));
+			// Different drive or UNC share gives an absolute `rel`; a parent gives a leading "..".
+			return rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+		});
 	} catch {
 		return true; // a link that cannot be followed: treated as outside
 	}
@@ -166,6 +178,8 @@ function outsideTargets(toolName: string, input: Record<string, unknown>, cwd: s
 	if ((toolName === "write" || toolName === "edit") && typeof input.path === "string") {
 		return isOutside(cwd, input.path) ? [input.path] : [];
 	}
+	// Pier's own: it writes `path`, from what `from` says.
+	if (toolName === "make_document") return [input.from, input.path].filter((p): p is string => typeof p === "string" && isOutside(cwd, p));
 	// Pier's agents: each agent judges "inside" by its own folder, so a folder the model picks moves that line.
 	if (toolName === "subagent") {
 		const steps = [input, ...(Array.isArray(input.tasks) ? input.tasks : []), ...(Array.isArray(input.chain) ? input.chain : [])];
@@ -203,11 +217,15 @@ const PLANTED = /^(npx|npm|node|git|gh|glab|tea|pwsh|powershell|bash|where|taskk
  *  the names that make the folder's top a bare repository and those of git's hooks; false for a command's arguments,
  *  where `HEAD` is a revision far more often than a file. */
 function isProtected(cwd: string, path: string, rootFiles = true): boolean {
+	return readings(path).some((r) => isProtectedAt(cwd, r, rootFiles));
+}
+
+function isProtectedAt(cwd: string, path: string, rootFiles: boolean): boolean {
 	let target: string;
 	let base: string;
 	try {
 		base = real(resolve(cwd));
-		target = real(resolve(cwd, normalize(path)));
+		target = real(resolve(cwd, path));
 	} catch {
 		return true; // a link that cannot be followed: where it writes is unknown
 	}
@@ -354,11 +372,11 @@ function loadPatcher(): Promise<Patcher | null> {
 const lf = (text: string) => text.replaceAll("\r\n", "\n");
 
 /** Current content of the target, `""` for a new file. Throws when it must not or cannot be previewed. */
-function currentContent(cwd: string, path: string): string {
-	const target = normalize(path);
-	if (isNetworkPath(target)) throw new Error("network path, not read before your decision");
-	const abs = resolve(cwd, target);
-	if (isNetworkPath(abs)) throw new Error("network path, not read before your decision");
+function currentContent(cwd: string, path: string, isEdit = false): string {
+	if (onNetwork(cwd, path)) throw new Error("network path, not read before your decision");
+	let abs = resolve(cwd, asWritten(path));
+	// An edit takes a file that is there under another spelling; a write makes the one it names.
+	if (isEdit && !present(abs)) abs = resolve(cwd, normalize(path));
 	if (!existsSync(abs)) return "";
 	const stat = statSync(abs);
 	if (!stat.isFile()) throw new Error("not a regular file");
@@ -370,10 +388,8 @@ function currentContent(cwd: string, path: string): string {
 function stamp(cwd: string, path: unknown): string {
 	if (typeof path !== "string") return "";
 	try {
-		const target = normalize(path);
-		const abs = resolve(cwd, target);
-		if (isNetworkPath(target) || isNetworkPath(abs)) return "";
-		const { mtimeMs, size } = statSync(abs);
+		if (onNetwork(cwd, path)) return "";
+		const { mtimeMs, size } = statSync(resolve(cwd, asWritten(path)));
 		return `${mtimeMs} ${size}`;
 	} catch {
 		return "";
@@ -389,7 +405,7 @@ async function preview(toolName: string, input: Record<string, any>, cwd: string
 	try {
 		const patch = await loadPatcher();
 		if (!patch) return "(preview unavailable: Pi's diff not found)";
-		const before = currentContent(cwd, input.path);
+		const before = currentContent(cwd, input.path, toolName === "edit");
 		if (toolName === "write") {
 			if (typeof input.content !== "string") return null;
 			const after = lf(input.content);
@@ -596,12 +612,96 @@ function registerConnect(pi: any) {
 	});
 }
 
-/** Our own `pier_connect`: it asks by itself, with a card of its own. */
-function isOwnConnect(pi: any, name: string): boolean {
-	if (name !== "pier_connect" || SELF === null) return false;
+/** A tool this extension registers, not another one of its name. */
+function isOwn(pi: any, name: string, wanted: string): boolean {
+	if (name !== wanted || SELF === null) return false;
 	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
 	const path = String(tool?.sourceInfo?.path ?? "").replace(/\//g, "\\").toLowerCase();
 	return path === SELF;
+}
+
+// ------------------------------------------------------------------------------------------------------- documents
+
+const DOCUMENT = /\.(docx|docm|dotx|xlsx|xlsm|xltx|pptx|pptm|potx|ppsx|pdf)$/i;
+// As much of a text as Pi's own `read` gives at once.
+const LINES_MAX = 2000;
+const LETTERS_MAX = 50_000;
+
+/** Runs `pier document …`: what it says, or why not. */
+function pierDocument(args: string[], signal?: AbortSignal): Promise<{ ok: boolean; said: string }> {
+	const exe = process.env.PIER_EXE;
+	if (!exe) return Promise.resolve({ ok: false, said: "Pier is not there." });
+	return new Promise((done) => {
+		const options = { signal, timeout: 180_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: "utf8" as const };
+		execFile(exe, ["document", ...args], options, (e, out, err) => done(e ? { ok: false, said: String(err || e.message).trim() } : { ok: true, said: out }));
+	});
+}
+
+/** The lines `read` was asked for, and how to get the next ones. */
+function pageOf(all: string, offset: unknown, limit: unknown): string {
+	const lines = all.replace(/\s+$/, "").split("\n");
+	const from = Math.max(0, (Number(offset) || 1) - 1);
+	if (from >= lines.length) return `[Only ${lines.length} lines.]`;
+	const most = Math.min(LINES_MAX, Number(limit) > 0 ? Number(limit) : LINES_MAX);
+	const out: string[] = [];
+	let letters = 0;
+	for (const line of lines.slice(from, from + most)) {
+		letters += line.length + 1;
+		if (letters > LETTERS_MAX && out.length) break;
+		out.push(line.length > LETTERS_MAX ? `${line.slice(0, LETTERS_MAX)}…` : line);
+	}
+	const next = from + out.length;
+	if (next < lines.length) out.push(`\n[${lines.length - next} more lines. Use offset=${next + 1} to continue.]`);
+	return out.join("\n");
+}
+
+function registerDocuments(pi: any, made: Map<string, string>) {
+	pi.registerTool({
+		name: "make_document",
+		label: "Make a document",
+		description:
+			"Make a .docx, .pdf, .pptx or .xlsx from a Markdown file you wrote (.csv too for .xlsx). To change it, edit that file and make it again. " +
+			"pptx: `## Title` starts a slide, `###` a column. xlsx: `## Sheet`, then a ```csv block; =FORMULAS work. " +
+			"Pictures: ![caption](file.png). Optional front matter: title, author, accent (#hex), font, landscape.",
+		parameters: {
+			type: "object",
+			properties: { from: { type: "string" }, path: { type: "string", description: "The document to make" } },
+			required: ["from", "path"],
+		},
+		// Not beside a command of the same message, which may still be writing what goes in.
+		executionMode: "sequential",
+		async execute(_id: string, params: any, signal: AbortSignal | undefined, _onUpdate: any, ctx: any) {
+			const source = String(params?.from ?? "");
+			const from = readings(source).map((p) => resolve(ctx.cwd, p)).find((p) => existsSync(p)) ?? resolve(ctx.cwd, asWritten(source));
+			const to = resolve(ctx.cwd, asWritten(String(params?.path ?? "")));
+			// As the approval saw it: `folder./x.docx`, which Windows would open as `folder/x.docx`, is not there.
+			const { ok, said } = await pierDocument(["make", from, toNamespacedPath(to)], signal);
+			if (!ok) throw new Error(said);
+			made.set(to.toLowerCase(), stamp(ctx.cwd, to));
+			return text(said);
+		},
+	});
+	const known = new Map<string, string>();
+	// `read` gives a document's bytes as if they were text: its words are put in their place.
+	pi.on("tool_result", async (event: any, ctx: any) => {
+		const path = event.input?.path;
+		if (event.toolName !== "read" || !isBuiltin(pi, "read") || typeof path !== "string" || !DOCUMENT.test(path.trim())) return undefined;
+		// Read already, so allowed. Pi finds a name written with a plain apostrophe or space for another.
+		const names = readings(path).flatMap((p) => [p, p.replace(/'/g, "\u2019")]).map((p) => resolve(ctx.cwd, p));
+		const file = names.find((p) => existsSync(p));
+		if (!file) return event.isError ? undefined : { ...text("This document could not be read: Pier does not find it."), isError: true };
+		const { mtimeMs, size } = statSync(file);
+		const key = `${file} ${mtimeMs} ${size}`;
+		let all = known.get(key);
+		if (all === undefined) {
+			const { ok, said } = await pierDocument(["read", file], ctx.signal);
+			if (!ok) return { ...text(`This document could not be read: ${said}`), isError: true };
+			all = said;
+			known.clear(); // one at a time: read page after page
+			known.set(key, all);
+		}
+		return { ...text(all.trim() ? pageOf(all, event.input.offset, event.input.limit) : "[No text in this document.]"), isError: false };
+	});
 }
 
 /** Whether a "no" to a request made at `asked` came from the timeout, not from the user. */
@@ -615,6 +715,10 @@ function tellPier(ctx: any, decision: "allowed" | "denied", tool: string, what: 
 
 export default function (pi: any) {
 	registerConnect(pi);
+	// The documents made in this session, as they were then: making one again is asked no more than editing a file, unless
+	// the user changed it since.
+	const made = new Map<string, string>();
+	registerDocuments(pi, made);
 
 	// Each session (a new one, a fork) starts supervised: a mode never outlives the session it was set in.
 	let mode = "supervised";
@@ -656,11 +760,11 @@ export default function (pi: any) {
 		try {
 			const input = event.input ?? {};
 			// A read of a network path asks: just touching `\\host\x` can send the user's credentials to that host.
-			const networkRead = typeof input.path === "string" && isNetworkPath(normalize(input.path));
+			const networkRead = typeof input.path === "string" && readings(input.path).some(isNetworkPath);
 			if (READ_ONLY.has(event.toolName) && isBuiltin(pi, event.toolName) && !networkRead) return undefined;
 			if (isToolSearch(pi, event.toolName)) return undefined;
 			// Asking to sign in asks the user by itself (even in plan mode: it changes nothing in the folder).
-			if (isOwnConnect(pi, event.toolName)) return undefined;
+			if (isOwn(pi, event.toolName, "pier_connect")) return undefined;
 			const what = detail(event.toolName, input, true);
 			// Looking at the page in Pier's browser: shown as allowed, never asked, in every mode.
 			if (isBrowserRead(pi, event.toolName, input)) {
@@ -673,8 +777,16 @@ export default function (pi: any) {
 			}
 			const isFileEdit = (event.toolName === "write" || event.toolName === "edit") && isBuiltin(pi, event.toolName);
 			// Not in .git, .pi and the like: a write there would make a later allowed command (git status) run code.
-			const plainEdit = isFileEdit && outsideTargets(event.toolName, input, ctx.cwd)?.length === 0 && !isProtected(ctx.cwd, input.path);
-			if (mode === "accept-edits" && plainEdit) {
+			const plainEdit = isFileEdit && outsideTargets(event.toolName, input, ctx.cwd)?.length === 0 && !isProtected(ctx.cwd, input.path) &&
+				// An edit of a file that is not there tries other spellings (another space, another apostrophe): asked, not guessed.
+				(event.toolName === "write" || /^[\w.\/\\:@+()-]+$/.test(input.path) || present(resolve(ctx.cwd, asWritten(input.path))));
+			// A document is a file like another, unless it takes the place of one that was not made here.
+			const isMake = isOwn(pi, event.toolName, "make_document") && typeof input.path === "string";
+			const there = isMake ? stamp(ctx.cwd, input.path) : "";
+			const plainMake =
+				isMake && outsideTargets(event.toolName, input, ctx.cwd)?.length === 0 && !isProtected(ctx.cwd, input.path) &&
+				(!there || made.get(resolve(ctx.cwd, asWritten(input.path)).toLowerCase()) === there);
+			if (mode === "accept-edits" && (plainEdit || plainMake)) {
 				tellPier(ctx, "allowed", event.toolName, what, MODES[mode]);
 				deepFreeze(input);
 				if (event.toolName === "write") keepWritten(event, await preview("write", input, ctx.cwd));
@@ -700,7 +812,7 @@ export default function (pi: any) {
 				outside: outsideTargets(event.toolName, input, ctx.cwd),
 				outsideGuessed: SHELLS.has(event.toolName),
 				diff,
-				risks: shellCommand !== null ? risks(shellCommand) : [],
+				risks: shellCommand !== null ? risks(shellCommand) : isMake && there ? ["replaces the file that is there"] : isMake && onNetwork(ctx.cwd, input.path) ? ["on the network: may replace a file"] : [],
 				// What Pier's "always allow" button would add; null when this command can never be allowlisted.
 				allowAs: ownShell ? allowAs(shellCommand, ctx.cwd) : null,
 			});
@@ -710,8 +822,8 @@ export default function (pi: any) {
 			if (ok !== true) return { block: true, reason: unanswered(asked) ? NO_ANSWER : "The user refused this." };
 			// The user can take hours: a whole file written over what changed meanwhile would lose it, unseen on the card.
 			// An edit only replaces the text it still finds.
-			if (event.toolName === "write" && stamp(ctx.cwd, input.path) !== asIs) {
-				return { block: true, reason: "Not written: the file changed while this waited for the user. Read it again, then write it again." };
+			if ((event.toolName === "write" || isMake) && stamp(ctx.cwd, input.path) !== asIs) {
+				return { block: true, reason: "Not written: the file changed while this waited for the user. Read it again, then do it again." };
 			}
 			deepFreeze(input);
 			keepWritten(event, diff);

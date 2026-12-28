@@ -73,8 +73,8 @@ pub fn installed_fonts() -> &'static (Vec<&'static str>, Vec<&'static str>) {
     })
 }
 
-/// Segoe UI Emoji's size and shift (of the font size) beside the text.
-const EMOJI_TWEAK: (f32, f32) = (0.9, 0.22);
+/// Segoe UI Emoji's size beside the text. No shift: epaint sets it on the middle of the line.
+const EMOJI_SCALE: f32 = 0.9;
 
 /// Windows' fonts hinted as Windows does: each horizontal stroke snapped to a whole row of pixels. egui's default
 /// (symmetric rendering) left the bars of an E across two rows at 135 %, and every letter looked blurred.
@@ -132,9 +132,9 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
     crate::app::dwrite::use_fonts(files);
     #[cfg(not(windows))]
     drop(files);
-    // Colour emoji from Windows' own font, set on the text's line: found on its own it sat off the line.
+    // Colour emoji from Windows' own font, a little smaller than the text.
     if let Ok(bytes) = std::fs::read(windows.join("seguiemj.ttf")) {
-        let tweak = egui::epaint::text::FontTweak { scale: EMOJI_TWEAK.0, y_offset_factor: EMOJI_TWEAK.1, ..Default::default() };
+        let tweak = egui::epaint::text::FontTweak { scale: EMOJI_SCALE, ..Default::default() };
         fonts.font_data.insert("emoji".into(), Arc::new(FontData::from_owned(bytes).tweak(tweak)));
         for family in [FontFamily::Proportional, FontFamily::Monospace, bold()] {
             fonts.families.entry(family).or_default().push("emoji".into());

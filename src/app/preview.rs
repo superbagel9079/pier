@@ -277,6 +277,7 @@ pub(super) fn harness_app<'a>(
         lift: None,
         browsers: Default::default(),
         browser_due: None,
+        papers: Default::default(),
     };
     setup(&mut app);
     let settings = app.settings.clone();
@@ -531,6 +532,63 @@ fn preview_column() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     save(&mut git, "column-git");
+}
+
+/// "Find what broke it", from the row to the message found.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_find() {
+    let _gpu = gpu();
+    use pier::find::{End, How, Progress, Search};
+    let size = egui::vec2(1200.0, 700.0);
+    let how = |look| How { command: if look { "npm run dev" } else { "npm test" }.into(), look };
+    let said = "  1) login keeps the user signed in\n\n  AssertionError: expected 401 to equal 200\n      at test/login.test.js:14:10\n\n1 failing";
+    let points = || -> Vec<(String, String)> {
+        ["Set up the project", "Add a login page", "Make the session last a week, and tidy up the way it is kept", "Change the colours"]
+            .map(|m| (m.to_owned(), m.to_owned()))
+            .into()
+    };
+    let trying =
+        || Progress { before: Some(1), tries: 3, running: true, said: "Local: http://localhost:5173/".into(), ..Default::default() };
+    let files = vec![("src/session.js".to_owned(), 24, 9), ("src/login/page_with_a_long_name_for_a_file.js".to_owned(), 3, 1)];
+    let states = [
+        ("find-trying", how(false), Progress { said: String::new(), ..trying() }),
+        ("find-look", how(true), trying()),
+        (
+            "find-found",
+            how(false),
+            Progress { end: Some(End::Broken { at: 2, files, said: said.into(), missing: vec![] }), ..Default::default() },
+        ),
+        (
+            "find-never",
+            how(false),
+            Progress { end: Some(End::Never { said: said.into(), missing: vec!["data/".into()] }), ..Default::default() },
+        ),
+    ];
+    let shot = |dark: bool, name: &str, state: Option<(How, Progress)>| {
+        let mut h = harness(
+            size,
+            dark,
+            |_| {},
+            |app| {
+                let mut tab = sample_tab(false).with_points(&points());
+                tab.finding = state.map(|(how, progress)| Search::at(how, points(), progress).0);
+                app.ws.tabs = vec![tab];
+            },
+        );
+        h.get_by_role_and_label(egui::accesskit::Role::Tab, "Restore").click();
+        h.run_steps(4);
+        if name == "find-ask" {
+            h.get_by_label("Find what broke it").click();
+            h.run_steps(6);
+        }
+        save(&mut h, name);
+    };
+    shot(true, "find-row", None);
+    shot(true, "find-ask", None);
+    for (name, how, progress) in states {
+        shot(name != "find-found", name, Some((how, progress)));
+    }
 }
 
 /// Every settings page in the smallest window: nothing may run past its edge.
@@ -879,7 +937,7 @@ fn preview_settings() {
     }
     // A dropdown open: its menu as wide as its button.
     let mut open = harness(egui::vec2(1200.0, 700.0), true, page("approvals"), |app| app.settings_open = true);
-    open.get_by_label("1 min").click();
+    open.get_by_label("Never").click();
     open.run_steps(3);
     save(&mut open, "dropdown-open");
     // Pier's menus open: options that say what they do (Material), the permission mode with its help and action.
@@ -1903,7 +1961,30 @@ fn frame_cost() {
     let words = "Some words of a long document, with `code`, **bold** and [a link](https://example.com).";
     let doc: String = (0..5_000).map(|i| if i % 20 == 0 { format!("## Part {i}\n") } else { format!("{words}\n") }).collect();
     let code: String = (0..5_000).map(|i| format!("    let value_{i} = compute(\"text {i}\", {i}); // why\n")).collect();
-    let cases = cases.into_iter().chain([
+    // Documents: read before the measure, by the thread they open on.
+    let document = |name: &str, text: String| -> Setup {
+        std::fs::write(folder.join("from.md"), text).unwrap();
+        pier::document::make(&folder.join("from.md"), &folder.join(name)).unwrap();
+        let shown = super::files_view::FilePage::open(folder.join(name), folder.clone(), None);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        Box::new(move |app: &mut PierApp| {
+            app.ws.tabs = vec![long_tab(10)];
+            app.files = vec![shown];
+            app.show_file(0);
+        })
+    };
+    let rows: String =
+        (0..20_000).map(|i| format!("Name {i},{},{}.5,Some words of row {i},2026-01-02,=B{}*2\n", i * 7, i % 90, i + 2)).collect();
+    let slides: String = (0..80)
+        .map(|i| {
+            format!("## Slide {i}\n\n- One thing\n- Another, with **bold** words\n- A third\n\n|A|B|C|\n|-|-|-|\n|1|2|3|\n|4|5|6|\n\n")
+        })
+        .collect();
+    let documents = [
+        ("Excel, 20,000 rows", document("big.xlsx", format!("```csv\nName,Count,Price,Note,Date,Double\n{rows}```\n"))),
+        ("PowerPoint, 80", document("big.pptx", slides)),
+    ];
+    let cases = cases.into_iter().chain(documents).chain([
         ("10,000-line diff", Box::new(|app: &mut PierApp| review_of(app, changes_tab(100, 100, 60))) as Setup),
         (
             "same, words changed",
@@ -1957,7 +2038,11 @@ fn frame_cost() {
         // There, and the wheel turned over it.
         arriving("300 lines, there", "", line),
     ];
+    let only = std::env::var("PIER_ONLY").ok();
     for (name, setup) in cases.into_iter().chain(arriving).chain([("resizing, 2,000", resizing)]) {
+        if only.as_ref().is_some_and(|o| !o.split(';').any(|o| name.starts_with(o))) {
+            continue;
+        }
         let resize = name.starts_with("resizing");
         let (h, app) = harness_app(Harness::builder(), 1.0, egui::vec2(1600.0, 1000.0), true, |_| {}, setup);
         // Drawn as the window does, one frame at a time: the harness keeps an accessibility tree of every line, which
@@ -2389,5 +2474,93 @@ fn browser_bar() {
         h.get_by_label("Add this page to the message").click();
         h.run_steps(10);
         save(&mut h, &format!("{name}-added"));
+    }
+}
+
+/// Made by Pier from Markdown, then shown by it: an Excel and a PowerPoint file. WebView2 draws the others (paper.rs).
+#[test]
+#[ignore = "writes PNGs, run by hand"]
+fn preview_documents() {
+    let _gpu = gpu();
+    let dir = std::env::temp_dir().join("pier-preview-documents");
+    std::fs::create_dir_all(&dir).unwrap();
+    sunset().save(dir.join("harbour.png")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "sales.md",
+        "## Sales\n\n```csv\nProduct,Price,January,February,March,Total,Income\nCoffee,2.40 €,810,934,1120,=SUM(C2:E2),=B2*F2\nBreakfast,9.50 €,402,515,690,=SUM(C3:E3),=B3*F3\nSoup of the day,7.20 €,344,301,280,=SUM(C4:E4),=B4*F4\n\"Cake, by the slice\",4.10 €,288,342,395,=SUM(C5:E5),=B5*F5\n**Total**,,=SUM(C2:C5),=SUM(D2:D5),=SUM(E2:E5),=SUM(F2:F5),=SUM(G2:G5)\n```\n\n## Suppliers\n\n| Name | Since | Share |\n|---|---|---|\n| Old mill | 2026-01-12 | 35% |\n| Coast farm | 2026-02-03 | 65% |\n",
+    );
+    write(
+        "talk.md",
+        "---\naccent: #2F6F73\n---\n\n# Harbour café\n\nFirst quarter 2026\n\n## What changed this winter\n\n- **Breakfast** now brings in more than lunch\n- Two new suppliers, both within 20 km\n  - Bread from the old mill\n  - Milk from the coast farm\n- The terrace opens in May\n\n## The harbour side\n\nMost guests come for the view, and stay for the cake.\n\n- 40 seats inside\n- 24 on the terrace\n\n![The harbour](harbour.png)\n\n## Sales by month\n\n| Month | Guests | Sales |\n|---|---|---|\n| January | 1204 | 14,820 € |\n| February | 1391 | 17,055 € |\n| March | 1688 | 21,430 € |\n\n## Two ways to grow\n\n### Longer days\n\n- Open until 20:00\n- One more person\n- Pays for itself in four months\n\n### A second place\n\n- Near the station\n- A loan to ask for\n- A year of work\n",
+    );
+    let make = |from: &str, to: &str| {
+        let said = pier::document::make(&dir.join(from), &dir.join(to)).unwrap();
+        assert!(!said.contains("To check"), "{said}");
+    };
+    make("sales.md", "sales.xlsx");
+    make("talk.md", "talk.pptx");
+    let only = std::env::var("PIER_ONLY").ok();
+    let shot = |name: &str, file: &str, size: egui::Vec2, dark: bool, then: &dyn Fn(&mut Harness<'_>)| {
+        if only.as_ref().is_some_and(|o| !o.split(',').any(|o| o == name)) {
+            return;
+        }
+        let path = dir.join(file);
+        let mut h = harness(
+            size,
+            dark,
+            |_| {},
+            |app| {
+                app.ws.tabs = vec![sample_tab(false)];
+                app.files = vec![super::files_view::FilePage::open(path.clone(), dir.clone(), None)];
+                app.show_file(0);
+            },
+        );
+        // Read, and drawn, by threads of their own.
+        for _ in 0..40 {
+            h.run_steps(2);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        then(&mut h);
+        save(&mut h, name);
+    };
+    let (wide, narrow) = (egui::vec2(1300.0, 860.0), egui::vec2(560.0, 720.0));
+    let wheel = |by: f32| {
+        move |h: &mut Harness<'_>| {
+            h.hover_at(egui::pos2(700.0, 500.0));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -by),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+            for _ in 0..30 {
+                h.run_steps(2);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        }
+    };
+    for (name, file) in [("excel", "sales.xlsx"), ("powerpoint", "talk.pptx")] {
+        shot(&format!("document-{name}"), file, wide, true, &|_| {});
+        shot(&format!("document-{name}-light"), file, wide, false, &wheel(700.0));
+        shot(&format!("document-{name}-narrow"), file, narrow, true, &|_| {});
+    }
+    shot("document-powerpoint-end", "talk.pptx", wide, true, &wheel(2000.0));
+    shot("document-powerpoint-last", "talk.pptx", wide, true, &wheel(9000.0));
+    shot("document-excel-selected", "sales.xlsx", wide, true, &|h| {
+        h.drag_at(egui::pos2(620.0, 230.0));
+        h.run_steps(2);
+        h.hover_at(egui::pos2(800.0, 280.0));
+        h.run_steps(2);
+        h.drop_at(egui::pos2(800.0, 280.0));
+        h.run_steps(3);
+    });
+    if let Ok(files) = std::env::var("PIER_DOCUMENTS") {
+        for (i, file) in files.split(';').enumerate() {
+            // A window wider than the reading column, for a Markdown file.
+            let size = if file.ends_with(".md") || file.ends_with(".xlsx") { egui::vec2(1900.0, 1000.0) } else { wide };
+            shot(&format!("document-real-{i}"), file, size, true, &|_| {});
+        }
     }
 }

@@ -460,7 +460,7 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                     {
                         ui.add_space(style::space::XS);
                         let more = pier::text::count(*more, "more line");
-                        ui.label(RichText::new(format!("{more}: Open shows the whole file.")).small().color(t.dim));
+                        ui.label(RichText::new(format!("{more}: open the file to see them all.")).small().color(t.dim));
                     }
                     ui.add_space(style::space::L);
                 });

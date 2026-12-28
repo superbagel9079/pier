@@ -70,7 +70,7 @@ pub(super) fn check_now() {
 }
 
 fn run_checks() -> Checks {
-    let node = on_path("node.exe").map(|p| {
+    let node = pier::pi::process::bundled_node().or_else(|| on_path("node.exe")).map(|p| {
         let v = quiet(&p, "--version").unwrap_or_else(|| "?".into());
         (p, v)
     });

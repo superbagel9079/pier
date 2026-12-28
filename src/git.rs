@@ -307,9 +307,17 @@ fn reason(said: &str) -> String {
     // A hook refused a merge: its own words come just before this line of git's.
     let useful = |l: &&str| !l.is_empty() && !l.starts_with("Not committing merge");
     let lines: Vec<&str> = said.lines().map(str::trim).filter(useful).collect();
-    let cause = lines.iter().find(|l| l.starts_with("fatal:")).or_else(|| lines.iter().find(|l| l.starts_with("error:"))).or(lines.last());
-    let line = cause.map_or("git failed", |l| l.trim_start_matches("fatal:").trim_start_matches("error:").trim());
+    let starts = |with: &str| lines.iter().position(|l| l.starts_with(with));
+    let cause = starts("fatal:").or_else(|| starts("error:")).or(lines.len().checked_sub(1));
+    let line = cause.map_or("git failed", |i| lines[i].trim_start_matches("fatal:").trim_start_matches("error:").trim());
     let mut out = line.to_owned();
+    // "…would be overwritten by merge:", then the files, a line each.
+    if let Some(i) = cause.filter(|_| line.ends_with(':')) {
+        let files: Vec<&str> =
+            lines[i + 1..].iter().take_while(|l| !l.starts_with("Please") && !l.starts_with("Aborting")).copied().collect();
+        let more = if files.len() > 3 { format!(" and {} more", files.len() - 3) } else { String::new() };
+        out.push_str(&format!(" {}{more}", files[..files.len().min(3)].join(", ")));
+    }
     if let Some(first) = out.get_mut(0..1) {
         first.make_ascii_uppercase();
     }
@@ -668,6 +676,8 @@ error: src refspec HEAD does not match any
 error: failed to push some refs to 'origin'
 ";
         assert_eq!(reason(push), "Your current branch 'master' does not have any commits yet");
+        let merge = "error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\n\tb.txt\nPlease commit your changes or stash them before you merge.\nAborting";
+        assert_eq!(reason(merge), "Your local changes to the following files would be overwritten by merge: a.txt, b.txt");
         assert_eq!(
             reason(
                 "error: a

@@ -128,7 +128,7 @@ pub fn language(path: &Path) -> Option<&'static str> {
 pub fn file_icon(path: &Path) -> icons::Icon {
     match extension(path).as_str() {
         _ if is_markdown(path) => icons::FILE_TEXT,
-        "txt" | "log" | "csv" | "rst" | "adoc" | "pdf" | "doc" | "docx" => icons::FILE_TEXT,
+        "txt" | "log" | "csv" | "rst" | "adoc" | "pdf" | "doc" | "docx" | "xlsx" | "pptx" => icons::FILE_TEXT,
         _ if language(path).is_some() => icons::FILE_CODE,
         "html" | "htm" | "xml" | "svg" | "css" | "scss" | "less" | "ini" | "cfg" | "lua" | "rb" | "zig" => icons::FILE_CODE,
         _ => icons::FILE,
@@ -145,7 +145,10 @@ pub fn kind_color(path: &Path, t: &style::Theme) -> Color32 {
         "ts" | "tsx" | "mts" | "cts" => style::mix(t.link, t.accent, 0.5),
         "md" | "markdown" | "mdx" => style::mix(t.link, t.fg, 0.25),
         "json" | "toml" | "yaml" | "yml" | "ini" | "cfg" => t.green,
-        "html" | "htm" | "xml" | "svg" => t.red,
+        "html" | "htm" | "xml" | "svg" | "pdf" => t.red,
+        "docx" => t.link,
+        "xlsx" | "csv" => t.green,
+        "pptx" => style::mix(t.red, t.yellow, 0.5),
         "css" | "scss" | "less" => style::mix(t.accent, t.red, 0.4),
         "sh" | "bash" | "ps1" | "bat" | "cmd" => style::mix(t.green, t.link, 0.5),
         "c" | "h" | "cpp" | "cc" | "hpp" | "cs" | "java" | "go" => style::mix(t.link, t.dim, 0.4),
@@ -242,6 +245,8 @@ pub struct FilePage {
     problem: Option<String>,
     /// A picture (PNG, JPEG, BMP, SVG): its bytes, shown as it is rather than as text.
     picture: Option<(String, std::sync::Arc<[u8]>)>,
+    /// A Word, Excel or PowerPoint file, a PDF: shown as what it is.
+    document: Option<super::document_view::Document>,
     save_error: Option<String>,
     /// The file changed on disk since it was read (someone else's edit): only "Keep mine" writes over it.
     changed_outside: bool,
@@ -278,6 +283,7 @@ impl FilePage {
             doc: Default::default(),
             problem: None,
             picture: None,
+            document: None,
             save_error: None,
             changed_outside: false,
             saved_at: None,
@@ -327,12 +333,24 @@ impl FilePage {
     }
 
     fn read(&mut self) {
+        self.read_again(false);
+    }
+
+    /// `unasked`: a document keeps what is typed in it while it is read.
+    fn read_again(&mut self, unasked: bool) {
         self.modified = Self::modified(&self.path);
         self.problem = None;
         self.changed_outside = false;
         self.generation += 1;
         // Still to be shown: the line was asked for in the file as it is now.
         self.line = self.line.filter(|_| self.go);
+        if pier::document::kind(&self.path).is_some() {
+            match &mut self.document {
+                Some(document) => document.read(unasked),
+                None => self.document = Some(super::document_view::Document::open(&self.path)),
+            }
+            return;
+        }
         if is_picture(&self.path) {
             // A new address each read, whichever page reads it, so egui decodes the file again rather than showing the
             // old picture.
@@ -377,19 +395,27 @@ impl FilePage {
     /// Once a second while it shows: written by someone else since (Pi, another program), it is read again, or said to
     /// have changed when you have edits here.
     fn follow_disk(&mut self, now: f64) {
+        if self.document.as_mut().is_some_and(super::document_view::Document::outrun) {
+            self.changed_outside = true;
+        }
         if now - self.looked_at < 1.0 {
             return;
         }
         self.looked_at = now;
         let modified = Self::modified(&self.path);
-        if modified.is_none() || modified == self.modified {
+        // Held by another program when it was read: tried again.
+        let again = self.document.as_ref().is_some_and(super::document_view::Document::failed);
+        if modified.is_none() || (modified == self.modified && !again) {
             return;
         }
         if self.dirty() {
             self.modified = modified;
-            self.changed_outside = Self::load(&self.path).is_ok_and(|(text, _)| text != self.disk);
+            self.changed_outside = match &self.document {
+                Some(document) => pier::document::bytes(&self.path).is_ok_and(|bytes| !document.is_on_disk(&bytes)),
+                None => Self::load(&self.path).is_ok_and(|(text, _)| text != self.disk),
+            };
         } else {
-            self.read();
+            self.read_again(true);
         }
     }
 
@@ -412,6 +438,13 @@ impl FilePage {
         pier::text::file_name(&self.path)
     }
 
+    /// Ctrl+S or the button: a page in a window of its own is asked for its last letters, and saves then.
+    fn ask_save(&mut self, now: f64) {
+        if self.document.as_ref().is_none_or(|d| d.save_now()) {
+            self.save(now, false);
+        }
+    }
+
     /// Saves (closing its tab): true once it is on disk.
     pub fn save_now(&mut self, now: f64) -> bool {
         self.save(now, false);
@@ -419,7 +452,22 @@ impl FilePage {
     }
 
     pub fn dirty(&self) -> bool {
-        self.problem.is_none() && self.buffer != self.disk
+        self.problem.is_none() && self.buffer != self.disk || self.document.as_ref().is_some_and(|d| d.dirty())
+    }
+
+    /// Whether Ctrl+W is pressed in it; `focus`: what has the keyboard.
+    pub fn is_typed_in(&mut self, focus: Option<egui::Id>) -> bool {
+        self.paper().is_some_and(|p| std::mem::take(&mut p.close)) || self.has_focus(focus)
+    }
+
+    /// Its text has the keyboard, or its cells, or the line above them.
+    fn has_focus(&self, focus: Option<egui::Id>) -> bool {
+        focus.is_some_and(|f| ["file_editor", "file_bar"].iter().any(|name| f == egui::Id::NULL.with((name, &self.path))))
+    }
+
+    /// The window its document shows in, when it has one.
+    pub fn paper(&mut self) -> Option<&mut super::paper::Paper> {
+        self.document.as_mut()?.paper()
     }
 
     /// Writes the buffer. Unless `force`, first checks that the file on disk is still what was read: if someone else
@@ -427,8 +475,12 @@ impl FilePage {
     /// edit landing in the same second is still seen.
     fn save(&mut self, now: f64, force: bool) {
         if !force {
-            match Self::load(&self.path) {
-                Ok((text, _)) if text == self.disk => {}
+            let same = match &self.document {
+                Some(document) => pier::document::bytes(&self.path).map(|bytes| document.is_on_disk(&bytes)),
+                None => Self::load(&self.path).map(|(text, _)| text == self.disk),
+            };
+            match same {
+                Ok(true) => {}
                 // Deleted meanwhile: saving makes it again, as an editor does.
                 Err(_) if !self.path.exists() => {}
                 _ => {
@@ -442,10 +494,22 @@ impl FilePage {
             Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone()),
             _ => self.path.clone(),
         };
-        let bytes = if self.crlf { self.buffer.replace('\n', "\r\n") } else { self.buffer.clone() };
-        match pier::files::write_atomic(&target, bytes.as_bytes()) {
-            Ok(()) => {
-                self.disk = self.buffer.clone();
+        let bytes = match &self.document {
+            Some(document) => document.save(),
+            None if self.crlf => Ok(self.buffer.replace('\n', "\r\n").into_bytes()),
+            None => Ok(self.buffer.clone().into_bytes()),
+        };
+        let written = bytes.and_then(|bytes| match pier::files::write_atomic(&target, &bytes) {
+            Ok(()) => Ok(bytes),
+            Err(e) if self.document.is_some() => Err(format!("{e}. If it is open in another program, close it there.")),
+            Err(e) => Err(e.to_string()),
+        });
+        match written {
+            Ok(bytes) => {
+                match &mut self.document {
+                    Some(document) => document.saved(bytes),
+                    None => self.disk = self.buffer.clone(),
+                }
                 self.generation += 1;
                 self.changed_outside = false;
                 self.save_error = None;
@@ -494,10 +558,10 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
     let search = super::panes::file_id(&page.path);
     // Side by side, the key is for the file being typed in; typing nowhere, for one with edits.
     let focus = ui.memory(|m| m.focused());
-    let mine = focus == Some(egui::Id::NULL.with(("file_editor", &page.path))) || (focus.is_none() && page.dirty());
+    let mine = page.has_focus(focus) || (focus.is_none() && page.dirty());
     let save_key = (named || mine) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
     if save_key && page.dirty() {
-        page.save(now, false);
+        page.ask_save(now);
     }
     egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 24, right: 24, top: 10, bottom: 12 })).show(ui, |ui| {
         // The modes, Settings' segmented choice: Preview for Markdown only; Changes counts Pi's edits. On a line of their
@@ -508,6 +572,7 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
             modes.insert(0, (Mode::Preview, "Preview"));
         }
         let mut modes_fit = true;
+        let rel = page.relative();
         // The head: the file's name and folder, the modes, Save, the system's app, close.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -519,8 +584,25 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
                 if style::icon_button(ui, icons::FOLDER_OPEN, "Open with the system's app", false).clicked() {
                     let _ = super::open_in_editor(&page.path);
                 }
-                if style::icon_button(ui, icons::REFRESH, "Read it again from disk (your unsaved edits are lost)", false).clicked() {
+                let again = if page.document.as_ref().is_some_and(|d| !d.is_editable()) {
+                    "Read it again from disk"
+                } else {
+                    "Read it again from disk (your unsaved edits are lost)"
+                };
+                if style::icon_button(ui, icons::REFRESH, again, false).clicked() {
                     page.read();
+                }
+                if page.document.as_ref().is_some_and(|d| d.is_editable()) {
+                    save_button(ui, page, now);
+                    ui.add_space(4.0);
+                }
+                if let Some(document) = &mut page.document {
+                    document.tools(ui, search);
+                    if named {
+                        ui.add_space(8.0);
+                        name(ui, &rel, &page.path, &t);
+                    }
+                    return;
                 }
                 if page.mode == Mode::Source {
                     use std::sync::atomic::Ordering;
@@ -532,28 +614,7 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
                     }
                 }
                 ui.add_space(4.0);
-                let dirty = page.dirty();
-                let just_saved = page.saved_at.is_some_and(|at| now - at < 1.5);
-                if just_saved {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-                }
-                // Always in its place and of one width: only its fill and words change.
-                let save = if dirty {
-                    style::primary(ui, "Save")
-                } else {
-                    let label = if just_saved { RichText::new("Saved").color(t.green) } else { RichText::new("Save").color(t.dim) };
-                    egui::Button::new(label).frame_when_inactive(false)
-                };
-                let save = ui
-                    .scope(|ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
-                        ui.add_enabled(dirty, save.min_size(egui::vec2(64.0, 26.0)))
-                    })
-                    .inner
-                    .tip("Ctrl+S");
-                if save.clicked() {
-                    page.save(now, false);
-                }
+                save_button(ui, page, now);
                 modes_fit = style::segmented_width(ui, &modes) + 24.0 <= ui.available_width();
                 if modes_fit {
                     ui.add_space(8.0);
@@ -564,20 +625,11 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
                 }
                 // Last, in the room left; without enough of it, its tab says the name.
                 if named && ui.available_width() > 90.0 {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add(style::image(file_icon(&page.path), 16.0).tint(kind_color(&page.path, &t)));
-                        let rel = page.relative();
-                        let (dir, name) = rel.rsplit_once('/').map_or(("", rel.as_str()), |(d, n)| (d, n));
-                        ui.add(egui::Label::new(style::strong(name)).truncate());
-                        if !dir.is_empty() && ui.available_width() > 50.0 {
-                            ui.add(egui::Label::new(RichText::new(dir).small().color(t.dim)).truncate());
-                        }
-                    });
+                    name(ui, &rel, &page.path, &t);
                 }
             });
         });
-        if !modes_fit {
+        if !modes_fit && page.document.is_none() {
             style::segmented(ui, &mut page.mode, &modes);
         }
         if page.changed_outside {
@@ -599,6 +651,14 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
             style::notice(ui, t.red, &e, |_| ());
         }
         ui.add_space(6.0);
+        if let Some(document) = &mut page.document {
+            let asked = document.show(ui, search);
+            if asked.save && page.dirty() {
+                page.save(now, false);
+            }
+            close |= asked.escape;
+            return;
+        }
         if let Some((uri, bytes)) = &page.picture {
             // As big as it is, smaller when it does not fit; centred.
             ui.add_space(12.0);
@@ -635,10 +695,17 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
                         egui::ScrollArea::vertical().id_salt(("file_preview", &page.path)).auto_shrink(false),
                         [false, true],
                         |ui| {
-                            egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                                let width = ui.available_width().min(super::transcript_view::COLUMN);
-                                ui.set_max_width(width);
-                                super::markdown::show_doc(ui, &mut page.doc, &page.buffer, page.generation);
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 20)).show(ui, |ui| {
+                                // In the middle of a wide window, as the conversation.
+                                let room = ui.available_width();
+                                let width = room.min(super::transcript_view::COLUMN);
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space(((room - width) / 2.0).round());
+                                    ui.vertical(|ui| {
+                                        ui.set_width(width);
+                                        super::markdown::show_doc(ui, &mut page.doc, &page.buffer, page.generation);
+                                    });
+                                });
                             });
                         },
                     );
@@ -652,7 +719,7 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
     if style::escape(ui.ctx()) {
         // The search first, wherever it was left.
         let mut find = super::search::get(ui.ctx(), search);
-        if find.open && page.mode == Mode::Source {
+        if find.open && (page.mode == Mode::Source || page.document.is_some()) {
             find.open = false;
             super::search::set(ui.ctx(), search, find);
         } else {
@@ -661,6 +728,45 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
     }
     super::search::drawn(ui.ctx());
     close
+}
+
+/// Always in its place and of one width: only its fill and words change.
+fn save_button(ui: &mut egui::Ui, page: &mut FilePage, now: f64) {
+    let t = style::theme(ui);
+    let dirty = page.dirty();
+    let just_saved = page.saved_at.is_some_and(|at| now - at < 1.5);
+    if just_saved {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+    }
+    let save = if dirty {
+        style::primary(ui, "Save")
+    } else {
+        let label = if just_saved { RichText::new("Saved").color(t.green) } else { RichText::new("Save").color(t.dim) };
+        egui::Button::new(label).frame_when_inactive(false)
+    };
+    let save = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+            ui.add_enabled(dirty, save.min_size(egui::vec2(64.0, 26.0)))
+        })
+        .inner
+        .tip("Ctrl+S");
+    if save.clicked() {
+        page.ask_save(now);
+    }
+}
+
+/// The file's name, then its folder, in the room left of its head.
+fn name(ui: &mut egui::Ui, rel: &str, path: &Path, t: &style::Theme) {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add(style::image(file_icon(path), 16.0).tint(kind_color(path, t)));
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        ui.add(egui::Label::new(style::strong(name)).truncate());
+        if !dir.is_empty() && ui.available_width() > 50.0 {
+            ui.add(egui::Label::new(RichText::new(dir).small().color(t.dim)).truncate());
+        }
+    });
 }
 
 /// The text with line numbers, coloured by language, edited in place. `search`: whose Ctrl+F it is.

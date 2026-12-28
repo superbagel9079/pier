@@ -19,16 +19,22 @@ pulldown-cmark = { version = "0.13", default-features = false }
 png = "0.18" # already built by eframe; encodes pasted images
 raw-window-handle = "0.6" # already built by eframe; gives the window's handle
 rfd = "0.18"
+# Word, Excel and PowerPoint files are XML in a zip (src/document); both already built for the icons.
+flate2 = "1.1"
+roxmltree = "0.20"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-wry = { version = "0.53", default-features = false, features = ["os-webview"] }
+wry = { version = "0.53", default-features = false, features = ["os-webview", "protocol"] }
 
 # Job Objects: a tab's whole process tree (launcher, Pi, what bash started) dies with the tab or with Pier.
 [target.'cfg(windows)'.dependencies]
 # DirectWrite draws Pier's text as Windows draws every other app's (app/dwrite.rs), and Graphics Capture films a window
-# (film/record.rs); already built for wgpu and wry.
-windows = { version = "0.62", features = ["Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation","Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# (film/record.rs), Data.Pdf and Media.Ocr read PDF files (document/pdf.rs); already built for wgpu and wry.
+windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Storage_IndexServer", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_Shell_PropertiesSystem", "Graphics_Imaging", "Media_Ocr", "Storage_Streams"] }
+# Prints a page to a PDF (src/document/pdf.rs), and searches one (app/paper.rs), in the WebView2 that wry opens.
+webview2-com = "0.38"
+windows-core = "0.61" # the one webview2-com is built with, to reach its newer interfaces
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation","Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # Draws Pier's screens off screen into PNG files (the ignored `preview` test), so checking the interface never drives the desktop.

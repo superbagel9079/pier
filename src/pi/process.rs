@@ -34,13 +34,17 @@ pub struct Process {
 /// server drives the page in Pier's pane through it.
 pub static BROWSER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// The Node that Pi's installer brought, if it did.
+pub fn bundled_node() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("pi-node/current/node.exe")).filter(|node| node.is_file())
+}
+
 /// `pi` on Windows is a .ps1/.cmd shim: run node and the launcher directly so no cmd.exe sits in between.
 // shortcut: paths are the default managed-install ones, add a setting when another install layout shows up.
 fn pi_command() -> process::Command {
     let home = super::sessions::home();
     let launcher = home.join(".pi/agent/bin/pi-launcher.js");
-    let bundled_node = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("pi-node/current/node.exe");
-    let mut cmd = quiet_command(if bundled_node.is_file() { bundled_node } else { PathBuf::from("node") });
+    let mut cmd = quiet_command(bundled_node().unwrap_or_else(|| PathBuf::from("node")));
     cmd.arg(launcher);
     if let Some(endpoint) = BROWSER.get() {
         cmd.env("PIER_BROWSER", endpoint);
@@ -194,6 +198,10 @@ impl Process {
         cmd.env("PIER_APPROVALS_EXTENSION", &approvals).env("PIER_MODELS_EXTENSION", &models);
         let timeout = crate::settings::APPROVAL_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
         cmd.env("PIER_APPROVAL_TIMEOUT_MS", timeout.to_string()); // read by the approval extension
+        // It reads and makes documents: `pier document …` (extension/pier-approvals.ts).
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("PIER_EXE", exe);
+        }
         cmd.envs(git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -338,6 +346,9 @@ impl Drop for Process {
         let _ = self.child.wait();
     }
 }
+
+#[cfg(windows)]
+pub(crate) use job::Job;
 
 #[cfg(windows)]
 mod job {

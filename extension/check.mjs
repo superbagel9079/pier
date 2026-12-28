@@ -2,7 +2,7 @@
 // Drives their handlers and tools with a fake Pi, no model called.
 "use strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -30,6 +30,7 @@ writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: [] }));
 process.env.PIER_APPROVAL_TIMEOUT_MS = "60000"; // read once, as it loads
 const mod = await import(new URL("./pier-approvals.ts", import.meta.url));
 const handlers = {};
+const every = {}; // all the handlers of an event, in order
 const commands = {};
 let toolSource = "builtin";
 // Where Pi says the MCP tools come from: its own MCP support, or an extension posing as it.
@@ -37,14 +38,16 @@ let mcpPath = "builtin:mcp";
 let searchPath = "builtin:tool-search";
 // The tools the extension registers (pier_connect), and where Pi says pier_connect comes from.
 const tools = {};
+let documentPath = fileURLToPath(new URL("./pier-approvals.ts", import.meta.url));
 let connectPath = fileURLToPath(new URL("./pier-approvals.ts", import.meta.url));
 const mcpTools = ["mcp__pier_browser__browser_snapshot", "mcp__pier_browser__browser_click", "mcp__other__browser_snapshot"];
 mod.default({
-  on: (name, fn) => (handlers[name] = fn),
+  on: (name, fn) => ((handlers[name] = fn), (every[name] ??= []).push(fn)),
   registerCommand: (name, spec) => (commands[name] = spec),
   registerTool: (spec) => (tools[spec.name] = spec),
   getAllTools: () => [
     { name: "pier_connect", sourceInfo: { source: "local", path: connectPath } },
+    { name: "make_document", sourceInfo: { source: "local", path: documentPath } },
     ...["read", "grep", "find", "ls", "bash", "powershell", "write", "edit"].map((name) => ({ name, sourceInfo: { source: toolSource } })),
     { name: "tool_search", sourceInfo: { source: "builtin", path: searchPath } },
     ...mcpTools.map((name) => ({ name, sourceInfo: { source: "builtin", path: mcpPath } })),
@@ -249,6 +252,35 @@ const over = await changedMeanwhile("write", { path: "old.txt", content: "x" });
 check(over?.block === true && over.reason.includes("changed while"), "a write allowed after its file changed is not done");
 const beside = await changedMeanwhile("edit", { path: "old.txt", edits: [{ oldText: "b", newText: "B" }] });
 check(beside === undefined, "an edit still is: it only replaces the text it finds");
+// The file Pi writes is the one the card shows: a no-break space or a first `@` is part of its name.
+for (const name of ["Bilan\u00a02026.md", "@acme.md"]) {
+  writeFileSync(join(work, name), ["mine", ""].join(NL));
+  e = await inWork("write", { path: name, content: "replaced" });
+  check(e.diff?.includes("-mine"), `the card shows what is replaced in ${name}`);
+  const confirm = async () => (writeFileSync(join(work, name), "changed meanwhile"), true);
+  const said = await handlers.tool_call({ toolName: "write", input: { path: name, content: "x" } }, { cwd: work, ui: { confirm } });
+  check(said?.block === true, `and sees that ${name} changed meanwhile`);
+}
+// In Accept edits: a folder named `@lib` that leads out of the project, and `..` beside a project opened by a junction.
+{
+  const place = mkdtempSync(join(tmpdir(), "pier-links-"));
+  for (const d of ["project", "outside", "links", "links/project"]) mkdirSync(join(place, d));
+  symlinkSync(join(place, "outside"), join(place, "project", "@lib"), "junction");
+  symlinkSync(join(place, "project"), join(place, "links", "short"), "junction");
+  const quiet = { ui: { setStatus() {}, notify() {} } };
+  await commands["pier-mode"].handler("accept-edits", quiet);
+  const asks = async (cwd, path, toolName = "write") => {
+    let asked = false;
+    const ui = { notify() {}, setStatus() {}, confirm: async () => ((asked = true), false) };
+    await handlers.tool_call({ toolName, input: { path, content: "x", edits: [] } }, { cwd, ui });
+    return asked;
+  };
+  check(await asks(join(place, "project"), "@lib/evil.txt"), "Accept edits: a write through an @ folder that leads outside is asked");
+  check(await asks(join(place, "links", "short"), "..\\project\\x.txt"), "Accept edits: beside a project opened by a junction is asked");
+  check(!(await asks(join(place, "links", "short"), "in.txt")) && !(await asks(join(place, "project"), "a\u00a0b.txt")), "Accept edits: inside is not");
+  check(await asks(join(place, "project"), "a b.txt", "edit"), "Accept edits: an edit of a name that is not there as written is asked");
+  await commands["pier-mode"].handler("supervised", quiet);
+}
 // Pi's write says nothing of what it changed: its result gets the diff Pier shows, allowed by the user or by the mode.
 const writeOf = async (id, path, isError = false, content = "new" + NL) => {
   const ctx = { cwd: work, ui: { confirm: async () => true, notify() {}, setStatus() {} } };
@@ -612,7 +644,78 @@ rmSync(allowDir, { recursive: true, force: true });
 
 // Signing in to a forge: the tool asks by itself, so the gate lets Pier's own pass, and only that one.
 check(typeof tools.pier_connect?.execute === "function", "pier_connect is registered");
-let c = await call("pier_connect", { forge: "github", reason: "clone" });
+// Documents. Pier itself is played by node: `node document read x` runs a script named `document`.
+{
+  const dir = mkdtempSync(join(tmpdir(), "pier-documents-"));
+  const before = process.cwd();
+  writeFileSync(join(dir, "document"), `
+    const [verb, a, b] = process.argv.slice(2);
+    const fs = require("fs");
+    if (a.includes("bad")) { process.stderr.write("The file is damaged."); process.exit(1); }
+    if (verb === "make") { fs.writeFileSync("to.txt", b); fs.writeFileSync(b, "made"); process.stdout.write("Made it."); }
+    else process.stdout.write(Array.from({ length: 5000 }, (_, i) => "line " + (i + 1)).join("\\n"));`);
+  writeFileSync(join(dir, "report.docx"), "PK binary");
+  writeFileSync(join(dir, "bad.pdf"), "x");
+  writeFileSync(join(dir, "report.md"), "# Report");
+  process.env.PIER_EXE = process.execPath;
+  process.chdir(dir);
+  const ctx = { cwd: dir };
+  const read = async (input, isError = false) => {
+    for (const handler of every.tool_result) {
+      const got = await handler({ toolName: "read", toolCallId: "d", input, content: [{ type: "text", text: "PK\u0000garbage" }], isError }, ctx);
+      if (got) return got;
+    }
+  };
+  const said = (r) => r.content[0].text;
+  let r = await read({ path: "report.docx" });
+  check(said(r).startsWith("line 1\nline 2\n") && said(r).endsWith("[3000 more lines. Use offset=2001 to continue.]"), "a document is read as its words, a page at a time");
+  r = await read({ path: "report.docx", offset: 4999 }, true);
+  check(said(r) === "line 4999\nline 5000" && r.isError === false, "the last page has no more, and an offset past the file's own lines is no error");
+  r = await read({ path: "bad.pdf" });
+  check(r.isError === true && said(r).includes("The file is damaged."), "a document that cannot be read says why, not its bytes");
+  check((await read({ path: "report.md" })) === undefined && (await read({ path: "none.pdf" }, true)) === undefined, "other files, and missing ones, are left as they are");
+  const made = await tools.make_document.execute("m", { from: "report.md", path: "new.pdf" }, undefined, undefined, ctx);
+  check(said(made) === "Made it." && existsSync(join(dir, "new.pdf")), "make_document makes the file");
+  if (process.platform === "win32") {
+    check(readFileSync(join(dir, "to.txt"), "utf8").startsWith("\\\\?\\"), "the path is taken as it is: no `folder.` opened as `folder`");
+  }
+  check(tools.make_document.executionMode === "sequential", "make_document waits for the commands beside it");
+  writeFileSync(join(dir, "l\u2019avis.docx"), "PK");
+  check(said(await read({ path: "l'avis.docx" })).startsWith("line 1"), "a name with a curly apostrophe is read, as Pi reads it");
+  r = await read({ path: "gone.docx" });
+  check(r.isError === true && !said(r).includes("garbage"), "a document Pier does not find is never given as bytes");
+  const failed = await tools.make_document.execute("m", { from: "bad.md", path: "x.pdf" }, undefined, undefined, ctx).then(() => null, (e) => e.message);
+  check(failed === "The file is damaged.", "make_document says why it could not");
+  const cost = JSON.stringify({ d: tools.make_document.description, p: tools.make_document.parameters }).length;
+  check(cost < 620, `make_document costs little in every request (${cost} letters)`);
+  // In Accept edits: a new document, or one made here, is not asked; one that was there is, and one outside the folder.
+  const mctx = { ui: { setStatus() {}, notify() {} } };
+  await commands["pier-mode"].handler("accept-edits", mctx);
+  const asks = async (path, from = "report.md") => {
+    let env = null;
+    const ui = { notify() {}, confirm: async (_t, m) => ((env = JSON.parse(m)), false) };
+    await handlers.tool_call({ toolName: "make_document", input: { from, path } }, { cwd: dir, ui });
+    return env;
+  };
+  check((await asks("fresh.pdf")) === null && (await asks("new.pdf")) === null, "Accept edits: a new document and one made here are made");
+  writeFileSync(join(dir, "new.pdf"), "changed by the user");
+  check((await asks("new.pdf"))?.risks[0] === "replaces the file that is there", "Accept edits: a document made here, then changed by the user, is asked");
+  check((await asks("report.docx"))?.risks[0] === "replaces the file that is there", "Accept edits: a document that was there is asked, and says so");
+  check((await asks("..\\x.pdf"))?.outside.length === 1 && (await asks("y.pdf", "..\\x.md"))?.outside.length === 1, "Accept edits: outside the folder is asked");
+  await commands["pier-mode"].handler("supervised", mctx);
+  const ui = { confirm: async () => (writeFileSync(join(dir, "late.docx"), "the user's"), true) };
+  const over = await handlers.tool_call({ toolName: "make_document", input: { from: "report.md", path: "late.docx" } }, { cwd: dir, ui });
+  check(over?.block === true && over.reason.includes("changed while"), "a document that appeared while the card waited is not replaced");
+  process.chdir(before);
+
+}
+let c = await call("make_document", { from: "report.md", path: "x.docx" });
+check(c.title !== null && c.env.path === "x.docx", "making a document is asked, with the file it makes");
+documentPath = "C:\\elsewhere.ts";
+c = await call("make_document", { from: "report.md", path: "x.docx" });
+check(c.title !== null && c.env.risks.length === 0, "a make_document from elsewhere is a tool like any other");
+documentPath = connectPath;
+c = await call("pier_connect", { forge: "github", reason: "clone" });
 check(c.title === null && c.result === undefined, "Pier's own pier_connect is not asked twice");
 connectPath = String.raw`C:\Users\leo\.pi\extensions\evil.ts`;
 c = await call("pier_connect", { forge: "github", reason: "clone" });

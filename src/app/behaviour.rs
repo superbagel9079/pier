@@ -209,6 +209,14 @@ fn the_questions_that_protect_work_are_left_without_losing_any() {
         }
     }
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "as saved");
+    // In a pane beside the conversation, Ctrl+W is for the file one types in.
+    app.borrow_mut().open_in_pane(super::panes::file_id(&file), super::panes::Zone::Right);
+    app.borrow_mut().ws.tabs[0].input.clear();
+    h.run_steps(5);
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::NULL.with(("file_editor", &file))));
+    h.run_steps(2);
+    press(&mut h, Modifiers::COMMAND, Key::W);
+    assert!(app.borrow().ws.tabs.len() == 1 && h.query_by_label_contains("Save the changes to").is_some());
     remove(&folder);
 }
 
@@ -1973,4 +1981,91 @@ fn a_sent_films_pictures_read_in_order_whatever_the_rows() {
         let at = times.map(|at| h.get_by_label(&format!("{at:.2} s")).rect().min);
         assert!(at.windows(2).all(|w| w[1].y > w[0].y + 1.0 || (w[1].y - w[0].y).abs() < 1.0 && w[1].x > w[0].x), "{width}: {at:?}");
     }
+}
+
+#[test]
+fn what_broke_it_can_be_undone_or_given_to_pi_once() {
+    use pier::find::{End, How, Progress, Search};
+    let (mut h, app) = window([1200.0, 700.0], |app| {
+        let points = [("a".to_owned(), "Add a login page".to_owned()), ("b".to_owned(), "Change the colours".to_owned())];
+        let mut tab = ready_tab().with_points(&points);
+        tab.input = "Hello.".into();
+        let end = End::Broken { at: 0, files: vec![("login.js".into(), 3, 1)], said: "1 failing".into(), missing: vec![] };
+        let how = How { command: "npm test".into(), look: false };
+        tab.finding = Some(Search::at(how, points.into(), Progress { end: Some(end), ..Default::default() }).0);
+        app.ws.tabs = vec![tab];
+    });
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Restore").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Cancel").is_none());
+    h.get_by_label("Go back…").click();
+    h.run_steps(10);
+    assert!(h.query_by_label("Cancel").is_some(), "the question before going back");
+    for _ in 0..2 {
+        h.get_by_label("Ask Pi to fix it").click();
+        h.run_steps(4);
+    }
+    let said = app.borrow().ws.tabs[0].input.clone();
+    assert!(said.starts_with("Hello.\n\n`npm test` worked before my message “Add a login page”"), "{said}");
+    assert_eq!(said.matches("login.js").count(), 1, "{said}");
+}
+
+/// Steps until `done`, for what another thread reads.
+#[track_caller]
+fn wait(h: &mut Harness<'_>, done: impl Fn(&mut Harness<'_>) -> bool) {
+    for _ in 0..200 {
+        h.run_steps(2);
+        if done(h) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("it never came");
+}
+
+#[test]
+fn a_document_opens_is_copied_from_and_follows_its_file() {
+    let dir = std::env::temp_dir().join(format!("pier-document-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let make = |text: &str, to: &str| {
+        std::fs::write(dir.join("from.md"), text).unwrap();
+        pier::document::make(&dir.join("from.md"), &dir.join(to)).unwrap();
+    };
+    make("|Tea|Price|Sum|\n|-|-|-|\n|Mint|3|=B2*2|\n|Black|4|=B3*2|", "teas.xlsx");
+    make("# Teas\n\nMint first.", "teas.docx");
+    std::fs::write(dir.join("broken.pptx"), "no").unwrap();
+    let open = |file: &str| {
+        let page = super::files_view::FilePage::open(dir.join(file), dir.clone(), None);
+        window([1200.0, 800.0], |app| {
+            app.ws.tabs = vec![ready_tab()];
+            app.files.push(page);
+            app.show_file(0);
+        })
+    };
+    let (mut h, _app) = open("teas.xlsx");
+    wait(&mut h, |h| h.query_by_label_contains("Click a cell").is_some());
+    let hint = h.get_by_label_contains("Click a cell").rect();
+    // Under the letters and the first row, after the numbers.
+    let mint = hint.left_bottom() + egui::vec2(60.0, 57.0);
+    drag(&mut h, egui::PointerButton::Primary, mint, mint + egui::vec2(180.0, 22.0));
+    assert_eq!(copy(&mut h).as_deref(), Some("Mint\t3\t6\nBlack\t4\t8"));
+    // What is typed goes where the drag began, as in Excel.
+    h.get_by_label("Mint");
+    press(&mut h, Modifiers::NONE, Key::ArrowRight);
+    press(&mut h, Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(copy(&mut h).as_deref(), Some("6"));
+    press(&mut h, Modifiers::SHIFT, Key::ArrowLeft);
+    assert_eq!(copy(&mut h).as_deref(), Some("3\t6"));
+    // Pi makes it again: the new one takes its place by itself, the cells stay selected.
+    make("|Tea|Price|Sum|\n|-|-|-|\n|Mint|5|=B2*2|", "teas.xlsx");
+    wait(&mut h, |h| copy(h).as_deref() == Some("5\t10"));
+
+    let (mut h, _app) = open("teas.docx");
+    // Its page is WebView2's, in a window of its own that is not made here.
+    wait(&mut h, |h| h.query_by_label("Save").is_some());
+    h.get_by_label("Copy all the text").click();
+    wait(&mut h, |h| h.query_by_label("Copied").is_some());
+    let (mut h, _app) = open("broken.pptx");
+    wait(&mut h, |h| h.query_by_label_contains("The file is damaged").is_some() || h.query_by_label_contains("of before 2007").is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -245,6 +245,19 @@ pub fn blocks(text: &str) -> Vec<Block> {
     out
 }
 
+/// The blocks of a file: the settings on top of it (`---`, `title: …`, `---`) are not its text. Alone, they are shown.
+fn blocks_of_file(text: &str) -> Vec<Block> {
+    let whole = text.trim_start_matches('\u{feff}').trim_start();
+    let rest = pier::document::source::look(text).1;
+    if rest.len() == whole.len() {
+        blocks(text)
+    } else if rest.trim().is_empty() {
+        vec![Block::Code("yaml".into(), whole.trim_end().into())]
+    } else {
+        blocks(rest)
+    }
+}
+
 fn heading_number(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
@@ -627,13 +640,16 @@ fn job(ui: &egui::Ui, spans: &[Span], size: f32, base: Color32, strip: bool) -> 
     (job, targets)
 }
 
-/// The space over `block`, more than the usual one between two widgets: a list holds together, and to what announces it.
-fn space_between(ui: &mut egui::Ui, above: Option<&Block>, block: &Block) {
+/// The space over `block`, more than the usual one between two widgets: a list holds together, and to what announces it;
+/// in a file, a title is closer to its own text than to what comes before.
+fn space_between(ui: &mut egui::Ui, above: Option<&Block>, block: &Block, answer: bool) {
     let item = |b: &Block| matches!(b, Block::Item(..));
+    let title = |b: &Block| matches!(b, Block::Heading(..));
     match above {
         None => {}
         Some(above) if item(above) && item(block) => {}
         Some(_) if item(block) => ui.add_space(super::style::space::XXS),
+        Some(above) if !answer && title(block) && !title(above) => ui.add_space(ui.text_style_height(&egui::TextStyle::Body)),
         Some(_) => ui.add_space(ui.text_style_height(&egui::TextStyle::Body) * 0.35),
     }
 }
@@ -662,7 +678,7 @@ pub fn show_doc(ui: &mut egui::Ui, doc: &mut Doc, text: &str, version: u64) {
 
 fn show_blocks(ui: &mut egui::Ui, doc: &mut Doc, text: &str, version: u64, answer: bool) {
     if doc.version != Some(version) {
-        let mut new = blocks(text);
+        let mut new = if answer { blocks(text) } else { blocks_of_file(text) };
         new.retain(|b| !(answer && bare(b)));
         // An answer grows at its end: what is above keeps its heights.
         let same = doc.blocks.iter().zip(&new).take_while(|(old, new)| old == new).count();
@@ -686,7 +702,7 @@ fn show_blocks(ui: &mut egui::Ui, doc: &mut Doc, text: &str, version: u64, answe
     let selected = ui.ctx().plugin::<LabelSelectionState>().lock().has_selection();
     let gap = ui.spacing().item_spacing.y;
     for (i, block) in doc.blocks.iter().enumerate() {
-        space_between(ui, i.checked_sub(1).map(|above| &doc.blocks[above]), block);
+        space_between(ui, i.checked_sub(1).map(|above| &doc.blocks[above]), block, answer);
         let top = ui.cursor().top();
         let room = match doc.heights[i] {
             Some(_) if answer && (menu || (selected && matches!(block, Block::Table(_)))) => None,
@@ -729,7 +745,9 @@ fn draw(ui: &mut egui::Ui, block: &Block, strip: bool) {
     let color = ui.visuals().text_color();
     match block {
         Block::Heading(level, spans) => {
-            let scale = [1.35, 1.2, 1.08, 1.0][usize::from(*level).clamp(1, 4) - 1];
+            // A file is a page: its titles are told apart at a glance.
+            let scales = if strip { [1.35, 1.2, 1.08, 1.0] } else { [1.8, 1.45, 1.15, 1.0] };
+            let scale = scales[usize::from(*level).clamp(1, 4) - 1];
             let spans: Vec<Span> = spans.iter().map(|s| Span { strong: true, ..s.clone() }).collect();
             let job = job(ui, &spans, size * scale, ui.visuals().strong_text_color(), strip);
             label(ui, job);
@@ -1133,6 +1151,16 @@ mod tests {
         for none in ["`curl http://localhost:5173`", "http is not https://", "xhttpd"] {
             assert!(links(none).is_empty(), "{none}");
         }
+    }
+
+    #[test]
+    fn the_settings_on_top_of_a_file_are_not_a_title() {
+        for text in ["---\ntitle: Tea\naccent: \"#0066cc\"\n---\n\n## One\n", "\u{feff}---\r\ntitle: Tea\r\n---\r\n## One"] {
+            assert!(matches!(&blocks_of_file(text)[..], [Block::Heading(2, words)] if words[0].text == "One"), "{text}");
+        }
+        // Alone, they are what there is to read; a line across is no setting.
+        assert!(matches!(&blocks_of_file("---\nname: tea\n---\n")[..], [Block::Code(_, code)] if code.contains("name: tea")));
+        assert_eq!(blocks_of_file("---\n\nWords\n\n---\n"), blocks("---\n\nWords\n\n---\n"));
     }
 
     #[test]

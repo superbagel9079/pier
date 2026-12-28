@@ -51,7 +51,7 @@ fn set_view(ui: &egui::Ui, view: View) {
     ui.data_mut(|d| d.insert_temp(view_id(), view));
 }
 
-fn go_id() -> egui::Id {
+pub(super) fn go_id() -> egui::Id {
     egui::Id::NULL.with("go to conversation")
 }
 
@@ -587,7 +587,7 @@ pub(super) fn touched<'a>(folder: &std::path::Path, entries: &'a [pier::session:
             continue;
         }
         let (name, target) = e.tool_summary();
-        if e.ok != Some(true) || !matches!(name, "edit" | "write") || target.is_empty() {
+        if e.ok != Some(true) || !matches!(name, "edit" | "write" | "make_document") || target.is_empty() {
             continue;
         }
         let at = place(&mut touched, &target);
@@ -629,16 +629,17 @@ fn files(tab: &mut Tab, ui: &mut egui::Ui) {
 
 /// Checkpoints taken before each message: restore puts the folder's files back (after a confirmation).
 fn restore_points(tab: &mut Tab, ui: &mut egui::Ui) {
-    let points: Vec<(String, String)> =
-        tab.t.entries().iter().filter_map(|e| Some((e.checkpoint.clone()?, e.before.clone().unwrap_or_else(|| e.text.clone())))).collect();
+    let points = tab.points();
     let confirm_id = super::transcript_view::confirm_id(tab.id);
-    let mut confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
     let can_restore = tab.can_restore();
     let mut restore = None;
     if points.is_empty() {
         nothing(ui, "Nothing to go back to yet", "Pier saves the folder's files before each of your messages.");
         return;
     }
+    super::find_view::show(tab, ui);
+    // After it: it may ask to go back to a point.
+    let mut confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
     section(ui, "Go back to before…", "", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (id, before) in points.iter().rev() {

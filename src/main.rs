@@ -9,6 +9,18 @@ use eframe::Renderer;
 
 fn main() -> eframe::Result {
     let pi_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = pier::document::command(&pi_args) {
+        // Without Windows' own cleaning: after a PDF was read, a graphics driver can fail in it, and all that was read
+        // would pass for a failure.
+        #[cfg(windows)]
+        // SAFETY: ends this program, whose work is done and written.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+        std::process::exit(code);
+    }
     let (settings, settings_error) = pier::settings::load(&pier::settings::path());
     settings.publish();
     pier::diag::info(pier::diag::Source::Pier, format!("Pier {} started", env!("CARGO_PKG_VERSION")));

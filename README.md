@@ -11,6 +11,8 @@ Renderers: wgpu on DirectX 12 first. If it cannot start, on old graphics, Pier f
 egui's own OpenGL renderer (OpenGL 2.0 and up). That one uses about 90 MB; choose OpenGL under Settings > System >
 Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default because it froze a whole PC on window resize with an Intel Arc GPU.
 
+**[Read the documentation](docs/README.md)**: every screen, setting and key, and what to do when something fails.
+
 ## What Pier does
 
 - **Tabs**: one `pi --mode rpc` process per tab. Background tabs keep running.
@@ -21,7 +23,7 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
   can start in a **new worktree**: a copy of a branch's last commit in `%LOCALAPPDATA%\pier\worktrees`, on a branch
   `pier/…` of its own. The Git view merges it back, or discards it: it says what is lost and asks first.
 - **Approvals**: every tool call that is not read-only shows the whole command and a warning when it reaches outside the
-  project. It waits for your answer (or is denied after 30 seconds, one or two minutes: in Settings). The card stays
+  project. It waits for your answer (a time limit can be set in Settings). The card stays
   above the message box however the conversation is scrolled; Alt+Y allows, Alt+A always allows, Alt+N denies.
 - **Keys**: Ctrl+T new conversation, Ctrl+Shift+T the last one closed again, Ctrl+W close the open file, the
   Changes page or the tab (only when idle), Ctrl+Tab / Ctrl+Shift+Tab next / previous tab, Ctrl+1…8 a tab and Ctrl+9 the
@@ -47,6 +49,9 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
 - **Panes**: up to four conversations side by side; drag a tab to an edge.
 - **Browser** pane: a private browser beside the conversation, which Pi can use too.
 - **Files** tab: open, edit and save the project's files.
+- **Word, Excel, PowerPoint and PDF** files show in Pier, without Office. Change Word, Excel and
+  PowerPoint files in place. Pi reads their text, and makes them from
+  Markdown: about three times less to write than a script that makes the same file.
 - **Git** tab: branches, history, commit, pull and push.
 - **Changes** page: every diff of a conversation; click a line to write Pi a note about it.
 - **Agents**: Pi can hand work to a scout, a planner, a worker or a reviewer; what they write or run asks too.
@@ -62,6 +67,10 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
 - **Files and images**: paste a screenshot (Ctrl+V), drop files on the window, or pick them with + under the message box.
   Images (PNG, JPEG, GIF, WebP) are sent, 10 MB at most, and only to a model that reads them; of another file or a
   folder, only the path goes into the message.
+- **Find what broke it** (in the Restore tab): give a command that fails, or one that opens the project and say yourself
+  whether it works. Pier tries a copy of the project as it was before some of your messages, and names the one after
+  which it no longer works. Your files are not touched and no model is asked. What the command reaches outside the
+  project, a database for instance, is the real one.
 - **Film a window** (in +): for a problem a still picture cannot show. Pick a window, show the problem there and come
   back: Pi gets up to six pictures of the last five seconds, where something changed, with their times.
 - **Journal**: one JSONL file per tab: tab opened, runs, every approval requested and decided.

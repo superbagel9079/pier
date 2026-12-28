@@ -148,10 +148,11 @@ struct Seen {
 }
 
 /// Where a page's window is.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Place {
     /// Not drawn: it uses nothing.
+    #[default]
     Hidden,
     /// Beside Pier's window, out of sight, drawn all the same: Pi works in it.
     Aside,
@@ -171,13 +172,139 @@ fn place(drawn: bool, covered: bool, blank: bool, used: bool) -> Place {
     }
 }
 
+/// A page's own window, laid over Pier's: a site's, or an open file's (document_view.rs).
+#[derive(Default)]
+pub struct Window {
+    /// Where the page shows this frame (None: not shown).
+    pub rect: Option<egui::Rect>,
+    /// Its card's corner radius, in points: the page is cut to it.
+    pub radius: f32,
+    #[cfg(windows)]
+    place: Place,
+    /// The holes cut in the page for what Pier shows over it (menus, tips), in its own pixels, as last set.
+    #[cfg(windows)]
+    holes: (Vec<[i32; 4]>, [i32; 2]),
+    #[cfg(windows)]
+    pub view: Option<wry::WebView>,
+    /// It has the keyboard, or had it when the user went to another program; and whether Pier's own window had it.
+    #[cfg(windows)]
+    keyboard: (bool, bool),
+}
+
+#[cfg(windows)]
+impl Window {
+    /// The keyboard to Pier.
+    pub fn give_back(&mut self) {
+        if let Some(view) = &self.view {
+            let _ = view.focus_parent();
+        }
+        self.keyboard.0 = false;
+    }
+
+    /// Back from another program, Windows gives the keyboard to Pier's window: the page that had it has it again.
+    fn keep_keyboard(&mut self, ctx: &egui::Context) {
+        use windows_sys::Win32::UI::{Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::GetParent, WindowsAndMessaging::IsChild};
+        let Some(view) = self.view.as_ref().filter(|_| self.place == Place::Shown) else { return self.keyboard.0 = false };
+        let Some(hwnd) = holder(view) else { return };
+        // SAFETY: plain calls; a window that is gone is no child of another.
+        let (is_in, elsewhere) = unsafe {
+            let focus = GetFocus();
+            // None while another program has it.
+            (IsChild(hwnd, focus) != 0, !focus.is_null() && focus != GetParent(hwnd))
+        };
+        let mine = ctx.input(|i| i.focused);
+        if is_in {
+            self.keyboard.0 = true;
+        } else if mine && !self.keyboard.1 && self.keyboard.0 {
+            let _ = view.focus();
+        } else if mine || elsewhere {
+            // In Pier, or in another page beside.
+            self.keyboard.0 = false;
+        }
+        self.keyboard.1 = mine;
+    }
+
+    /// Out of sight, drawn or not: `place` is not `Shown`.
+    fn put_away(&mut self, place: Place) {
+        let Some(view) = self.view.as_ref().filter(|_| self.place != place) else { return };
+        if place == Place::Aside
+            && let Ok(mut bounds) = view.bounds()
+        {
+            // Its size stays: the page Pi works in does not change under it.
+            let width = bounds.size.to_physical::<i32>(1.0).width;
+            bounds.position = wry::dpi::PhysicalPosition::new(-width - 1, 0).into();
+            // Hidden first: Windows then gives Pier the keyboard back, else what is typed would go on into the page.
+            let _ = view.set_visible(false);
+            let _ = view.set_bounds(bounds);
+        }
+        let _ = view.set_visible(place == Place::Aside);
+        self.place = place;
+    }
+
+    /// At `r` when `place` is `Shown`, less what Pier draws `over` it, else out of sight.
+    fn lay(&mut self, ctx: &egui::Context, place: Place, r: Option<egui::Rect>, over: &[egui::Rect]) {
+        use wry::dpi::{PhysicalPosition, PhysicalSize};
+        let ppp = ctx.pixels_per_point();
+        match (r, &self.view) {
+            (Some(r), Some(view)) if place == Place::Shown => {
+                let bounds = wry::Rect {
+                    position: PhysicalPosition::new((r.left() * ppp).round() as i32, (r.top() * ppp).round() as i32).into(),
+                    size: PhysicalSize::new((r.width() * ppp).round() as u32, (r.height() * ppp).round() as u32).into(),
+                };
+                let _ = view.set_bounds(bounds);
+                let holes: Vec<[i32; 4]> = over
+                    .iter()
+                    .filter(|o| o.intersects(r))
+                    .map(|o| {
+                        let o = o.expand(2.0);
+                        let px = |v: f32| (v * ppp).round() as i32;
+                        [px(o.left() - r.left()), px(o.top() - r.top()), px(o.right() - r.left()), px(o.bottom() - r.top())]
+                    })
+                    .collect();
+                let size = [(r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32];
+                // Set again when the holes or the page's size change.
+                if holes != self.holes.0 || size != self.holes.1 {
+                    cut(view, size, (self.radius * ppp).round() as i32, &holes);
+                    self.holes = (holes, size);
+                }
+                let _ = view.set_visible(true);
+                self.place = place;
+            }
+            _ => self.put_away(place),
+        }
+        // A click in Pier takes the keyboard back from the page.
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.give_back();
+        }
+        self.keep_keyboard(ctx);
+    }
+
+    /// A file's window, after the frame is drawn: where its pane drew it, hidden when not drawn or `covered`.
+    pub fn follow(&mut self, ctx: &egui::Context, covered: bool, over: &[egui::Rect]) {
+        let rect = self.rect.take().filter(|r| r.width() > 8.0 && r.height() > 8.0);
+        self.lay(ctx, place(rect.is_some(), covered, false, false), rect, over);
+    }
+}
+
+/// What Pier shows above the panes (menus, tips): cut out of the pages under it.
+#[cfg(windows)]
+pub fn over(ctx: &egui::Context) -> Vec<egui::Rect> {
+    ctx.memory(|m| {
+        m.areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip | egui::Order::Debug))
+            .filter_map(|l| m.area_rect(l.id))
+            .collect()
+    })
+}
+
 /// One browser tab.
 pub struct Page {
     pub id: u64,
     /// The address field, as typed or as the page is.
     address: String,
-    /// Where the page shows this frame (None: not shown).
-    rect: Option<egui::Rect>,
+    window: Window,
     seen: Arc<Mutex<Seen>>,
     /// The address to open once the view exists.
     start: Option<String>,
@@ -187,15 +314,6 @@ pub struct Page {
     /// Pi waits for it: its view is made even if no pane shows it.
     #[cfg_attr(not(windows), allow(dead_code))]
     for_pi: bool,
-    #[cfg(windows)]
-    place: Place,
-    /// The holes cut in the page for what Pier shows over it (menus, tips), in its own pixels, as last set.
-    #[cfg(windows)]
-    holes: (Vec<[i32; 4]>, [i32; 2]),
-    /// Its card's corner radius, in points: the page is cut to it.
-    radius: f32,
-    #[cfg(windows)]
-    view: Option<wry::WebView>,
 }
 
 impl Page {
@@ -239,7 +357,7 @@ impl Page {
         self.address = url.clone();
         self.failed = false;
         #[cfg(windows)]
-        match &self.view {
+        match &self.window.view {
             Some(view) => {
                 let _ = view.load_url(&url);
             }
@@ -251,27 +369,9 @@ impl Page {
         }
     }
 
-    /// Out of sight, drawn or not: `place` is not `Shown`.
-    #[cfg(windows)]
-    fn put_away(&mut self, place: Place) {
-        let Some(view) = self.view.as_ref().filter(|_| self.place != place) else { return };
-        if place == Place::Aside
-            && let Ok(mut bounds) = view.bounds()
-        {
-            // Its size stays: the page Pi works in does not change under it.
-            let width = bounds.size.to_physical::<i32>(1.0).width;
-            bounds.position = wry::dpi::PhysicalPosition::new(-width - 1, 0).into();
-            // Hidden first: Windows then gives Pier the keyboard back, else what is typed would go on into the page.
-            let _ = view.set_visible(false);
-            let _ = view.set_bounds(bounds);
-        }
-        let _ = view.set_visible(place == Place::Aside);
-        self.place = place;
-    }
-
     fn script(&self, _js: &str) {
         #[cfg(windows)]
-        if let Some(view) = &self.view {
+        if let Some(view) = &self.window.view {
             let _ = view.evaluate_script(_js);
         }
     }
@@ -294,22 +394,8 @@ impl Browsers {
     pub fn open(&mut self, url: &str) -> u64 {
         self.count += 1;
         let id = egui::Id::NULL.with(("browser", self.count, std::process::id())).value();
-        let mut page = Page {
-            id,
-            address: String::new(),
-            rect: None,
-            seen: Arc::default(),
-            start: None,
-            failed: false,
-            for_pi: false,
-            #[cfg(windows)]
-            place: Place::Hidden,
-            #[cfg(windows)]
-            holes: (Vec::new(), [0, 0]),
-            radius: 0.0,
-            #[cfg(windows)]
-            view: None,
-        };
+        let mut page =
+            Page { id, address: String::new(), window: Window::default(), seen: Arc::default(), start: None, failed: false, for_pi: false };
         if !url.trim().is_empty() {
             page.go(url);
         }
@@ -371,7 +457,8 @@ impl Browsers {
         }
         match build(ctx, frame, context, page, r, ctx.pixels_per_point(), self.port) {
             Ok(view) => {
-                page.view = Some(view);
+                wake_on_focus(&view, ctx);
+                page.window.view = Some(view);
                 page.start = None;
                 pier::diag::info(pier::diag::Source::Browser, format!("page opened, Pi reaches it on port {}", self.port));
                 DEBUG_PORT.store(self.port, Ordering::Relaxed);
@@ -393,18 +480,18 @@ impl Browsers {
     pub fn tend(&mut self, ctx: &egui::Context, frame: &eframe::Frame, used: bool) {
         let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
         for k in 0..self.pages.len() {
-            if self.pages[k].for_pi && self.pages[k].view.is_none() {
+            if self.pages[k].for_pi && self.pages[k].window.view.is_none() {
                 let size = egui::vec2(1280.0, 800.0);
                 self.make(k, ctx, frame, egui::Rect::from_min_size(egui::pos2(-size.x, 0.0), size));
             }
             let page = &mut self.pages[k];
             let popup = page.seen().popup.take();
-            if let (Some(url), Some(view)) = (popup, &page.view) {
+            if let (Some(url), Some(view)) = (popup, &page.window.view) {
                 let _ = view.load_url(&url);
             }
             // One in its pane is `sync`'s, while there are frames.
-            if page.place != Place::Shown || minimized {
-                page.put_away(place(false, false, false, used));
+            if page.window.place != Place::Shown || minimized {
+                page.window.put_away(place(false, false, false, used));
             }
         }
     }
@@ -416,65 +503,48 @@ impl Browsers {
     /// (`covered`); makes the views not made yet. After the frame is drawn.
     #[cfg(windows)]
     pub fn sync(&mut self, ctx: &egui::Context, frame: &eframe::Frame, covered: bool, used: bool) {
-        use wry::dpi::{PhysicalPosition, PhysicalSize};
-        let ppp = ctx.pixels_per_point();
-        // A click in Pier takes the keyboard back from the page.
-        let pressed = ctx.input(|i| i.pointer.any_pressed());
-        // What Pier shows above the panes (menus, tips): cut out of the pages under it.
-        let over: Vec<egui::Rect> = ctx.memory(|m| {
-            m.areas()
-                .visible_layer_ids()
-                .into_iter()
-                .filter(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip | egui::Order::Debug))
-                .filter_map(|l| m.area_rect(l.id))
-                .collect()
-        });
+        let over = over(ctx);
         for k in 0..self.pages.len() {
-            let rect = self.pages[k].rect.take().filter(|r| r.width() > 8.0 && r.height() > 8.0);
-            if self.pages[k].view.is_none() && !rect.is_some_and(|r| self.make(k, ctx, frame, r)) {
+            let rect = self.pages[k].window.rect.take().filter(|r| r.width() > 8.0 && r.height() > 8.0);
+            if self.pages[k].window.view.is_none() && !rect.is_some_and(|r| self.make(k, ctx, frame, r)) {
                 continue;
             }
             let page = &mut self.pages[k];
             let place = place(rect.is_some(), covered, page.blank(), used);
-            match (rect, &page.view) {
-                (Some(r), Some(view)) if place == Place::Shown => {
-                    let bounds = wry::Rect {
-                        position: PhysicalPosition::new((r.left() * ppp).round() as i32, (r.top() * ppp).round() as i32).into(),
-                        size: PhysicalSize::new((r.width() * ppp).round() as u32, (r.height() * ppp).round() as u32).into(),
-                    };
-                    let _ = view.set_bounds(bounds);
-                    let holes: Vec<[i32; 4]> = over
-                        .iter()
-                        .filter(|o| o.intersects(r))
-                        .map(|o| {
-                            let o = o.expand(2.0);
-                            let px = |v: f32| (v * ppp).round() as i32;
-                            [px(o.left() - r.left()), px(o.top() - r.top()), px(o.right() - r.left()), px(o.bottom() - r.top())]
-                        })
-                        .collect();
-                    let size = [(r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32];
-                    // Set again when the holes or the page's size change.
-                    if holes != page.holes.0 || size != page.holes.1 {
-                        cut(view, size, (page.radius * ppp).round() as i32, &holes);
-                        page.holes = (holes, size);
-                    }
-                    let _ = view.set_visible(true);
-                    page.place = place;
-                }
-                _ => page.put_away(place),
-            }
-            if pressed && let Some(view) = &page.view {
-                let _ = view.focus_parent();
-            }
+            page.window.lay(ctx, place, rect, &over);
         }
     }
 
     #[cfg(not(windows))]
     pub fn sync(&mut self, _ctx: &egui::Context, _frame: &eframe::Frame, _covered: bool, _used: bool) {
         for page in &mut self.pages {
-            page.rect = None;
+            page.window.rect = None;
         }
     }
+}
+
+/// The window wry made to hold the page: the controller's parent.
+#[cfg(windows)]
+fn holder(view: &wry::WebView) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use wry::WebViewExtWindows;
+    let mut parent = Default::default();
+    // SAFETY: a COM call on the page's live controller, writing a window handle.
+    unsafe { view.controller().ParentWindow(&mut parent) }.ok()?;
+    Some(parent.0 as _)
+}
+
+/// A frame when the page takes the keyboard, for `keep_keyboard`: Pier sees nothing of a click in it.
+#[cfg(windows)]
+pub fn wake_on_focus(view: &wry::WebView, ctx: &egui::Context) {
+    use wry::WebViewExtWindows;
+    let ctx = ctx.clone();
+    let wake = webview2_com::FocusChangedEventHandler::create(Box::new(move |_, _| {
+        ctx.request_repaint();
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: a COM call on the page's live controller, which keeps the handler.
+    let _ = unsafe { view.controller().add_GotFocus(&wake, &mut token) };
 }
 
 /// Gives the page's window its shape: its card's rounded corners (`round`, pixels) and its whole `size`, less `holes`,
@@ -482,14 +552,7 @@ impl Browsers {
 #[cfg(windows)]
 fn cut(view: &wry::WebView, size: [i32; 2], round: i32, holes: &[[i32; 4]]) {
     use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
-    use wry::WebViewExtWindows;
-    // The window wry made to hold the page: the controller's parent.
-    let mut parent = Default::default();
-    // SAFETY: a COM call on the page's live controller, writing a window handle.
-    if unsafe { view.controller().ParentWindow(&mut parent) }.is_err() {
-        return;
-    }
-    let hwnd = parent.0 as _;
+    let Some(hwnd) = holder(view) else { return };
     // SAFETY: plain GDI calls; the region given to SetWindowRgn is the system's from then on, the others are deleted.
     unsafe {
         // The ellipse's size, and one past the edge: GDI leaves out the right and bottom ones.
@@ -519,15 +582,21 @@ fn data_folder() -> std::path::PathBuf {
     pier_folder().join(format!("Browser-{}", std::process::id()))
 }
 
+/// The one of the open files: a browser of their own, that no site and no debugging port reaches.
+#[cfg(windows)]
+pub fn files_folder() -> std::path::PathBuf {
+    pier_folder().join(format!("Browser-files-{}", std::process::id()))
+}
+
 /// Deletes the folders left by the windows closed since (WebView2 still holds a folder when its window closes).
 #[cfg(windows)]
-fn clear_old_folders() {
-    let mine = data_folder();
+pub fn clear_old_folders() {
+    let mine = [data_folder(), files_folder()];
     for entry in std::fs::read_dir(pier_folder()).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
-        let id = name.strip_prefix("Browser").map(|n| n.trim_start_matches('-').trim_end_matches(".old"));
+        let id = name.strip_prefix("Browser").map(|n| n.trim_start_matches("-files").trim_start_matches('-').trim_end_matches(".old"));
         let ours = id.is_some_and(|id| id.is_empty() || id.parse::<u32>().is_ok());
-        if !ours || path == mine {
+        if !ours || mine.contains(&path) {
             continue;
         }
         // Windows refuses to rename a folder whose files are in use: another window's is left alone, whole.
@@ -852,8 +921,8 @@ pub(super) fn show(page: &mut Page, ui: &mut egui::Ui, driver: Option<&str>, set
         ui.ctx().request_repaint();
     }
     ui.allocate_rect(room, egui::Sense::hover());
-    page.rect = settled.then(|| content.intersect(pane));
-    page.radius = f32::from(radius);
+    page.window.rect = settled.then(|| content.intersect(pane));
+    page.window.radius = f32::from(radius);
     if stop {
         Asked::Stop
     } else if tell {

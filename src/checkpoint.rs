@@ -81,7 +81,7 @@ fn pack_whole(git_dir: PathBuf, max_age: Duration) {
     {
         return;
     }
-    let repo = Repo { work: git_dir.clone(), git_dir };
+    let repo = Repo { work: git_dir.clone(), git_dir, index: None };
     // Two weeks: git's own margin, so nothing another window is saving just now is taken for a leftover.
     repo.cleanup(Some(max_age.as_secs() / (24 * 3600)), "--prune=2.weeks.ago");
     // After it: packing touches files `last_used` reads, and a folder no longer used would never grow old.
@@ -167,16 +167,86 @@ pub struct Saved {
     pub locked: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Repo {
     git_dir: PathBuf,
     work: PathBuf,
+    /// Git's list of the files in `work`, when it is not the folder's own (see `beside`).
+    index: Option<PathBuf>,
 }
 
 impl Repo {
     /// The shadow repository for `work`, under `root`; created on first use.
     pub fn new(root: &Path, work: &Path) -> Self {
         let key = std::fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf()).to_string_lossy().to_lowercase();
-        Self { git_dir: root.join(format!("{:016x}.git", fingerprint(key.as_bytes()))), work: work.to_path_buf() }
+        Self { git_dir: root.join(format!("{:016x}.git", fingerprint(key.as_bytes()))), work: work.to_path_buf(), index: None }
+    }
+
+    pub fn work(&self) -> &Path {
+        &self.work
+    }
+
+    /// The same checkpoints, to be taken out into the folder `work` rather than the project's.
+    pub fn beside(&self, work: &Path, index: PathBuf) -> Self {
+        Self { git_dir: self.git_dir.clone(), work: work.to_path_buf(), index: Some(index) }
+    }
+
+    /// Makes the files saved in `id` those of this folder, which must not be the project's: the rest goes, but for `keep`
+    /// (paths from the folder, or a name found anywhere).
+    pub fn check_out(&self, id: &str, keep: &[String]) -> Result<(), String> {
+        assert!(self.index.is_some(), "never over the user's files");
+        let keep: Vec<String> = keep.iter().map(|k| format!("--exclude={}", k.replace('\\', "\\\\").replace('[', "\\["))).collect();
+        let clean: Vec<&str> = ["clean", "-ffdxq"].into_iter().chain(keep.iter().map(String::as_str)).collect();
+        let mut tries = 0;
+        loop {
+            let done = self.git(&["read-tree", "--reset", "-u", id], None).and_then(|_| self.git(&clean, None));
+            // A program just ended may hold its files a moment more.
+            if done.is_ok() || tries == 10 {
+                return done.map(|_| ());
+            }
+            tries += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The folders of checkpoint `id`, the last one saved, that are git repositories of their own: it does not hold their files.
+    pub fn nested(&self, id: &str) -> Result<Vec<String>, String> {
+        let names = |out: Vec<u8>| -> Vec<String> {
+            out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
+        };
+        let saved = names(self.git(&["ls-tree", "-r", "-z", id], None)?);
+        let linked =
+            saved.iter().filter(|line| line.starts_with(GITLINK_MODE)).filter_map(|line| Some(line.split_once('\t')?.1.to_owned()));
+        // One without a commit yet cannot even be named in a checkpoint.
+        let left = names(self.git(&["ls-files", "-z", "--others", "--exclude-standard", "--directory"], None)?);
+        Ok(linked.chain(left.into_iter().filter(|p| p.ends_with('/') && self.work.join(p).join(".git").exists())).collect())
+    }
+
+    /// What git ignores in the folder: files, and whole folders with a `/` at the end.
+    pub fn ignored(&self) -> Result<Vec<String>, String> {
+        let out = self.git(&["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], None)?;
+        Ok(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+    }
+
+    /// What tells the files of each checkpoint from another's; nothing for one that is gone.
+    pub fn trees<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Result<HashMap<String, String>, String> {
+        let ids = ids.collect::<Vec<_>>().join("\n");
+        let out = self
+            .git(&["rev-list", "--no-walk", "--ignore-missing", "--no-commit-header", "--format=%H %T", "--stdin"], Some(ids.as_bytes()))?;
+        Ok(String::from_utf8_lossy(&out).lines().filter_map(|l| l.split_once(' ')).map(|(id, t)| (id.into(), t.into())).collect())
+    }
+
+    /// The files that changed from checkpoint `a` to `b`, with the lines added and removed (none counted in a binary one).
+    pub fn changes(&self, a: &str, b: &str) -> Result<Vec<(String, u64, u64)>, String> {
+        let out = self.git(&["diff", "--numstat", "-z", "--no-renames", a, b], None)?;
+        let read = |line: &[u8]| {
+            let line = String::from_utf8_lossy(line);
+            let mut parts = line.splitn(3, '\t');
+            let mut count = || parts.next().map(|n| n.parse().unwrap_or(0));
+            let (added, removed) = (count()?, count()?);
+            Some((parts.next()?.to_owned(), added, removed))
+        };
+        Ok(out.split(|b| *b == 0).filter_map(read).collect())
     }
 
     /// Identifies the folder: two spellings of one folder give the same value.
@@ -206,6 +276,9 @@ impl Repo {
             .stdin(if stdin.is_some() { process::Stdio::piped() } else { process::Stdio::null() })
             .stdout(process::Stdio::piped())
             .stderr(process::Stdio::piped());
+        if let Some(index) = &self.index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
         let mut child = cmd.spawn().map_err(|e| format!("cannot run git ({e}); is git installed?"))?;
         if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
             pipe.write_all(bytes).map_err(|e| e.to_string())?;
@@ -544,6 +617,7 @@ pub enum Done {
 /// One git thread per folder, shared by its tabs: jobs never overlap on one shadow repository and the window never
 /// freezes. Each answer goes back to the tab that asked; the thread ends with the last `Arc`.
 pub struct Worker {
+    pub repo: Repo,
     jobs: Sender<(Job, Sender<Done>)>,
 }
 
@@ -551,6 +625,7 @@ impl Worker {
     /// `wake`: called after each job, so the UI picks up the result.
     pub fn start(repo: Repo, wake: impl Fn() + Send + 'static) -> Arc<Self> {
         let (jobs, todo) = channel::<(Job, Sender<Done>)>();
+        let ours = repo.clone();
         std::thread::spawn(move || {
             let mut too_big_since: Option<Instant> = None;
             let mut snapshot = || {
@@ -587,7 +662,7 @@ impl Worker {
                 }
             }
         });
-        Arc::new(Self { jobs })
+        Arc::new(Self { repo: ours, jobs })
     }
 
     pub fn send(&self, job: Job, reply: &Sender<Done>) -> bool {

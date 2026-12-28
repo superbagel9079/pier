@@ -10,7 +10,7 @@ use crate::pi::protocol::{Command, ModelInfo, StreamingBehavior};
 use crate::presets::Preset;
 use crate::session::journal::{self, Journal, Record};
 use crate::session::state::State;
-use crate::session::transcript::{COMPACT, Kind, Transcript};
+use crate::session::transcript::{COMPACT, Entry, Kind, Transcript};
 use checkpoints::Checkpoints;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -85,6 +85,8 @@ pub struct Tab {
     pub changed: Option<std::time::SystemTime>,
     /// Saves and restores the folder's files, off the UI thread. `None` without a Pi.
     pub(super) checkpoints: Option<Checkpoints>,
+    /// The search for the message that broke the project, until it is closed.
+    pub finding: Option<crate::find::Search>,
     /// Another tab on the same folder is running or sending: restoring here would change files under its feet.
     pub folder_busy_elsewhere: bool,
     /// Messages waiting for their checkpoint; each goes to Pi once its files are saved.
@@ -205,6 +207,7 @@ impl Tab {
             unread: false,
             changed: None,
             checkpoints,
+            finding: None,
             folder_busy_elsewhere: false,
             waiting: VecDeque::new(),
             orphan_snapshots: 0,
@@ -747,6 +750,17 @@ impl Tab {
         self.send(Command::Abort);
     }
 
+    /// Restore points, for what tests and interface previews draw: ids, and the messages they were taken before.
+    pub fn with_points(mut self, points: &[(String, String)]) -> Self {
+        let saved = |(id, before): &(String, String)| Entry {
+            checkpoint: Some(id.clone()),
+            before: Some(before.clone()),
+            ..Entry::new(Kind::Checkpoint, BEFORE_MESSAGE)
+        };
+        self.t.entries.splice(0..0, points.iter().map(saved));
+        self
+    }
+
     /// A tab with no Pi behind it: what tests and interface previews draw.
     pub fn offline(folder: &str) -> Self {
         Self {
@@ -763,6 +777,7 @@ impl Tab {
             unread: false,
             changed: None,
             checkpoints: None,
+            finding: None,
             folder_busy_elsewhere: false,
             waiting: VecDeque::new(),
             orphan_snapshots: 0,

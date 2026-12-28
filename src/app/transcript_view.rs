@@ -59,6 +59,8 @@ pub(super) enum Go {
     Page(f32),
     /// The user's message above what is in sight, or the one below; after the last, the end.
     Asked { next: bool },
+    /// This one.
+    Entry(usize),
 }
 
 fn go_id(tab_id: u64) -> egui::Id {
@@ -442,6 +444,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             // A point too far: egui stops at the end itself, and sticks to it.
             let end = heights.scrolled_up.then_some(Goal { entry: usize::MAX, below: view - BOTTOM - 1.0 });
             heights.going = match to {
+                Go::Entry(entry) => Some(Goal { entry, below: TOP }),
                 Go::End => end,
                 Go::Page(pages) => {
                     // From the first entry in sight, drawn already: what is above it may not be as tall as guessed.
@@ -665,6 +668,7 @@ fn verb_now(tool: &str) -> &str {
     match tool {
         "read" => "Reading",
         "write" => "Writing",
+        "make_document" => "Making",
         "edit" => "Editing",
         "bash" | "powershell" => "Running",
         "grep" => "Searching",
@@ -1109,7 +1113,7 @@ fn run_end(entries: &[Entry], run: &Run) -> RunEnd {
     let mut end = RunEnd { user: run.user, ..Default::default() };
     for (i, e) in entries.iter().enumerate().take(run.end).skip(run.user + 1).filter(|(_, e)| e.kind == Kind::Tool && e.ok == Some(true)) {
         let (name, target) = e.tool_summary();
-        if matches!(name, "write" | "edit") && !target.is_empty() && !end.files.iter().any(|f| *f == target) {
+        if matches!(name, "write" | "edit" | "make_document") && !target.is_empty() && !end.files.iter().any(|f| *f == target) {
             end.files.push(target.into_owned());
         }
         if e.diff.is_some() {
@@ -1514,7 +1518,7 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
             let icon = match name {
                 "bash" | "powershell" => icons::TERMINAL,
                 "read" => icons::FILE_TEXT,
-                "write" | "edit" => icons::PENCIL,
+                "write" | "edit" | "make_document" => icons::PENCIL,
                 "grep" | "find" | "tool_search" => icons::SEARCH,
                 "ls" => icons::FOLDER,
                 _ => icons::ZAP,
