@@ -38,6 +38,8 @@ mod preview;
 mod projects_page;
 mod queue_view;
 mod review;
+mod review_view;
+mod schedule_view;
 mod search;
 mod settings_page;
 mod sheet_view;
@@ -424,6 +426,7 @@ pub struct PierApp {
     browser_due: Option<(u64, u64)>,
     /// The conversations started to compare two models.
     compared: Vec<compare::Pair>,
+    schedule: schedule_view::Schedule,
     keeping: Option<compare::Keeping>,
 }
 
@@ -495,6 +498,7 @@ impl PierApp {
             papers: Default::default(),
             browser_due: None,
             compared: Vec::new(),
+            schedule: schedule_view::Schedule::new(),
             keeping: None,
         }
     }
@@ -622,8 +626,14 @@ impl eframe::App for PierApp {
             self.come_forward(ctx);
         }
         self.start_made(ctx);
+        self.start_scheduled(ctx);
+        let pages = self.new_page.iter_mut().chain(&mut self.kept_page).map(|p| &mut p.preparing);
+        self.ws.tabs.iter_mut().map(|t| &mut t.preparing).chain(pages).for_each(|p| p.hush_unseen());
         self.compare_goes_on(ctx);
         self.ws.update(Instant::now());
+        if let Some(wait) = self.ws.rest(&self.layout().leaves(), Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
         if let Some(i) = self.ws.tabs.iter().position(|t| t.reopen) {
             self.ws.reopen(i, waker(ctx));
         }
@@ -818,6 +828,12 @@ impl PierApp {
         if let Some(folder) = git_view::take_open(ui.ctx()) {
             self.open_new_page(Some(folder));
         }
+        // The Git view's "Ask Pi to fix": what the review found, after what is written there.
+        if let Some((id, text)) = review_view::take_fix(ui.ctx())
+            && let Some(tab) = self.ws.tabs.iter_mut().find(|t| t.id == id && !t.input.contains(&text))
+        {
+            tab.input = format!("{}\n\n{text}", tab.input.trim_end()).trim_start().to_owned();
+        }
         // A conversation's copy discarded: out of the projects once its folder is gone. If it failed, the sidebar says why.
         if let Some(discarded) = git_view::take_discarded(ui.ctx()) {
             self.history.delete_error = discarded.error;
@@ -996,11 +1012,17 @@ impl PierApp {
 
     /// One conversation in `ui`: the composer, an approval, the transcript. `active`: of those side by side,
     /// the one the keys and what is pasted are for.
-    fn conversation(tab: &mut pier::workspace::Tab, ui: &mut egui::Ui, settings: &Settings, active: bool) {
+    fn conversation(
+        tab: &mut pier::workspace::Tab,
+        ui: &mut egui::Ui,
+        settings: &Settings,
+        active: bool,
+        schedule: &mut schedule_view::Schedule,
+    ) {
         let conversation = ui.available_rect_before_wrap();
         // Working, not waiting on you: the pointer says so over the conversation (everything still answers).
         let working = tab.t.state() == pier::session::state::State::Running;
-        composer::show(tab, ui, settings.send_with_ctrl_enter, active);
+        composer::show(tab, ui, settings.send_with_ctrl_enter, active, schedule);
         let wide = ui.ctx().content_rect().width() >= info::MIN_WINDOW;
         review::summary(tab, ui, active && info::shown(ui, wide));
         approvals::show(tab, ui, active);
@@ -1298,6 +1320,15 @@ impl PierApp {
             if focus.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.review = None;
             }
+            return;
+        }
+        // Escape gives up a dictation, and does not stop the run.
+        if free
+            && let Some(tab) = self.ws.active_tab()
+            && tab.preparing.talking()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            tab.preparing.drop_words();
             return;
         }
         // The search open: Escape closes it, wherever the focus is.

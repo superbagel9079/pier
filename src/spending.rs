@@ -1,5 +1,5 @@
 //! What Pi's conversations cost, by day, project, model and conversation: read from the files Pi keeps them in, so the
-//! past counts too and no model is asked. Nothing is written.
+//! past counts too and no model is asked. The reviews of changes are in no conversation: Pier writes down what they cost.
 
 use crate::document::sheet::{civil, date, serial};
 use serde_json::Value;
@@ -25,7 +25,7 @@ pub struct Sum {
 }
 
 impl Sum {
-    fn add(&mut self, other: Sum) {
+    pub(crate) fn add(&mut self, other: Sum) {
         self.cost += other.cost;
         self.tokens += other.tokens;
     }
@@ -72,6 +72,66 @@ struct Session {
 type Cache = HashMap<PathBuf, (SystemTime, u64, Arc<Session>)>;
 static READ: Mutex<Option<Cache>> = Mutex::new(None);
 
+/// A line of `reviews.jsonl`: a review of the changes in `folder`, on `day` ("2026-12-29").
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Reviewed {
+    day: String,
+    folder: PathBuf,
+    model: String,
+    cost: f64,
+    tokens: u64,
+}
+
+fn append(file: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new("")))?;
+    // In one write: another Pier or Pi may add a line at the same moment.
+    std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(format!("{line}\n").as_bytes())
+}
+
+/// Writes down what a review cost, for the page and for the limit of the day. `dir`: Pier's folder.
+pub(crate) fn reviewed(dir: &Path, folder: &Path, model: &str, sum: Sum) -> std::io::Result<()> {
+    let day = crate::diag::today();
+    append(&dir.join("spent").join(&day), &sum.cost.to_string())?;
+    let line = Reviewed { day, folder: folder.to_path_buf(), model: model.to_owned(), cost: sum.cost, tokens: sum.tokens };
+    append(&dir.join("reviews.jsonl"), &serde_json::to_string(&line)?)
+}
+
+/// The reviews, a session each with no file: they are no conversation.
+fn reviews(dir: &Path) -> Vec<Arc<Session>> {
+    let text = std::fs::read_to_string(dir.join("reviews.jsonl")).unwrap_or_default();
+    let read = |(n, line): (usize, &str)| {
+        let r: Reviewed = serde_json::from_str(line).ok()?;
+        let day = seconds(&format!("{}T00:00:00", r.day))?.div_euclid(86400) + EPOCH;
+        let mut h = std::hash::DefaultHasher::new();
+        ("review", n).hash(&mut h);
+        let paid = vec![Paid { id: h.finish(), day, model: r.model, sum: Sum { cost: r.cost, tokens: r.tokens } }];
+        let project = crate::projects::home_of(&r.folder).unwrap_or_else(|| r.folder.clone());
+        let is = Conversation { file: PathBuf::new(), folder: r.folder, title: String::new() };
+        Some(Arc::new(Session { started: String::new(), project, is, paid }))
+    };
+    text.lines().enumerate().filter_map(read).collect()
+}
+
+/// Why nothing more may be paid today, when the limit of a day is reached. What the user let Pi go on up to counts
+/// (`readDay` in the approval extension, which writes the same file).
+pub fn day_is_spent() -> Option<String> {
+    let dir = crate::files::data_dir();
+    let limit = crate::settings::load(&dir.join("settings.json")).0.day_limit;
+    let (spent, up_to) = spent_today(&dir);
+    (limit > 0.0 && spent >= limit.max(up_to))
+        .then(|| format!("Today has cost ${spent:.2} and your limit is ${limit:.2}. Raise it in Settings, on the Spending page."))
+}
+
+fn spent_today(dir: &Path) -> (f64, f64) {
+    let text = std::fs::read_to_string(dir.join("spent").join(crate::diag::today())).unwrap_or_default();
+    let number = |s: &str| s.trim().parse::<f64>().unwrap_or(0.0);
+    text.lines().fold((0.0, 0.0), |(spent, up_to): (f64, f64), line| match line.strip_prefix("to ") {
+        Some(to) => (spent, up_to.max(number(to))),
+        None => (spent + number(line), up_to),
+    })
+}
+
 /// What `period` cost up to today. Reads files: not on the window's thread.
 pub fn report(period: Period) -> Report {
     let (today, clock) = (crate::diag::today(), crate::diag::clock());
@@ -79,7 +139,8 @@ pub fn report(period: Period) -> Report {
     // shortcut: today's distance from UTC for every day, an hour off across a change of season; ask Windows for each if it shows.
     let away = seconds(&format!("{today}T{clock}")).map_or(0, |local| ((local - now) as f64 / 900.0).round() as i64 * 900);
     let mut cache = READ.lock().unwrap_or_else(|e| e.into_inner());
-    let sessions = read(&crate::pi::config::agent_dir().join("sessions"), away, cache.get_or_insert_default());
+    let mut sessions = read(&crate::pi::config::agent_dir().join("sessions"), away, cache.get_or_insert_default());
+    sessions.extend(reviews(&crate::files::data_dir()));
     drop(cache);
     sum_up(&sessions, period, (now + away).div_euclid(86400) + EPOCH)
 }
@@ -155,7 +216,7 @@ fn session(file: &Path, away: i64) -> Option<Session> {
 }
 
 /// Pi's usage has its cost in parts, an agent's has the whole.
-fn sum_of(usage: &Value) -> Sum {
+pub(crate) fn sum_of(usage: &Value) -> Sum {
     let cost = usage["cost"]["total"].as_f64().or(usage["cost"].as_f64()).unwrap_or(0.0);
     let parts = ["input", "output", "cacheRead", "cacheWrite"].iter().filter_map(|k| usage[k].as_u64()).sum();
     Sum { cost, tokens: parts }
@@ -199,7 +260,9 @@ fn sum_up(sessions: &[Arc<Session>], period: Period, today: i64) -> Report {
             // Windows does not tell cases apart: one project.
             let key = s.project.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
             projects.entry(key).or_insert_with(|| (s.project.clone(), Sum::default())).1.add(own);
-            report.conversations.push((s.is.clone(), own));
+            if s.is.file != Path::new("") {
+                report.conversations.push((s.is.clone(), own));
+            }
         }
     }
     report.projects = projects.into_values().collect();
@@ -216,6 +279,24 @@ fn sum_up(sessions: &[Arc<Session>], period: Period, today: i64) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_counts_in_the_totals_and_in_the_day_but_is_no_conversation() {
+        let dir = std::env::temp_dir().join(format!("pier-reviews-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        reviewed(&dir, Path::new("C:/work"), "p/big", Sum { cost: 0.5, tokens: 10 }).unwrap();
+        reviewed(&dir, Path::new("C:/work"), "p/big", Sum { cost: 0.5, tokens: 10 }).unwrap();
+        // The approval extension writes there too: what a conversation cost, and how far the user let it go.
+        append(&dir.join("spent").join(crate::diag::today()), "1.25\nto 4").unwrap();
+        assert_eq!(spent_today(&dir), (2.25, 4.0));
+
+        let today = seconds(&format!("{}T00:00:00", crate::diag::today())).unwrap() / 86400 + EPOCH;
+        let week = sum_up(&reviews(&dir), Period::Week, today);
+        let both = Sum { cost: 1.0, tokens: 20 };
+        assert_eq!((week.total, week.bars[6].1, &week.models[..]), (both, both, &[("p/big".to_owned(), both)][..]));
+        assert!(week.projects.len() == 1 && week.conversations.is_empty(), "nothing to open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_fork_an_agent_and_midnight_are_counted_once_where_they_belong() {

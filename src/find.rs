@@ -306,6 +306,7 @@ impl Run {
 /// Set for a command nobody attends to.
 pub(crate) fn unattended(cmd: &mut std::process::Command) -> &mut std::process::Command {
     // Set, or a test program goes on watching the files; but not "true", which makes some builds fail for a warning.
+    crate::pi::process::python_speaks_utf8(cmd);
     cmd.env("CI", "false").env("NO_COLOR", "1")
 }
 

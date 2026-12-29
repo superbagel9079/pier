@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use pier::settings::Settings;
+use std::path::Path;
 use std::sync::Arc;
 
 /// The family for semibold text (titles, Markdown's **strong**); it always exists, falling back to the regular fonts.
@@ -101,6 +102,13 @@ pub fn fonts_set(ctx: &egui::Context) -> u64 {
     ctx.data(|d| d.get_temp(fonts_set_id())).unwrap_or_default()
 }
 
+/// A font's file as Windows shares it between programs, not a copy of Pier's own (15 MB, the emoji mostly).
+fn mapped(file: &Path) -> Option<FontData> {
+    let open = std::fs::File::open(file).ok()?;
+    // SAFETY: Windows lets no program shorten or write over a file while it is mapped.
+    Some(FontData::from_blob(Arc::new(unsafe { memmap2::Mmap::map(&open) }.ok()?), 0))
+}
+
 /// The interface and code fonts the settings name, when Windows has them (Segoe UI and Cascadia Mono otherwise);
 /// egui's fonts stay as fallbacks.
 pub fn fonts(s: &Settings) -> FontDefinitions {
@@ -118,9 +126,9 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
         ("code", if code.0 == SAME_AS_UI { ui.1 } else { code.1 }, FontFamily::Monospace),
     ] {
         if !fonts.font_data.contains_key(name)
-            && let Ok(bytes) = std::fs::read(font_file(file))
+            && let Some(font) = mapped(&font_file(file))
         {
-            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes).tweak(crisp())));
+            fonts.font_data.insert(name.into(), Arc::new(font.tweak(crisp())));
         }
         if fonts.font_data.contains_key(name) {
             fonts.families.entry(family).or_default().insert(0, name.into());
@@ -133,9 +141,9 @@ pub fn fonts(s: &Settings) -> FontDefinitions {
     #[cfg(not(windows))]
     drop(files);
     // Colour emoji from Windows' own font, a little smaller than the text.
-    if let Ok(bytes) = std::fs::read(windows.join("seguiemj.ttf")) {
+    if let Some(font) = mapped(&windows.join("seguiemj.ttf")) {
         let tweak = egui::epaint::text::FontTweak { scale: EMOJI_SCALE, ..Default::default() };
-        fonts.font_data.insert("emoji".into(), Arc::new(FontData::from_owned(bytes).tweak(tweak)));
+        fonts.font_data.insert("emoji".into(), Arc::new(font.tweak(tweak)));
         for family in [FontFamily::Proportional, FontFamily::Monospace, bold()] {
             fonts.families.entry(family).or_default().push("emoji".into());
         }

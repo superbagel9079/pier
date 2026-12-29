@@ -37,7 +37,7 @@ pub(super) fn show(ui: &mut egui::Ui) -> Option<(PathBuf, PathBuf)> {
     });
     ui.add_space(12.0);
     chart(ui, &report);
-    if report.conversations.is_empty() {
+    if report.models.is_empty() {
         ui.add_space(12.0);
         ui.label(RichText::new("Nothing yet: what Pi's next answers cost shows here.").small().weak());
         return None;

@@ -13,6 +13,7 @@ egui_extras = { version = "0.37", default-features = false, features = ["svg", "
 # Pier's icons drawn for the size they are shown at (app/icons.rs); the same resvg egui_extras builds.
 resvg = { version = "0.45", default-features = false }
 # Reads the backdrop picture (the wallpaper or the user's); already built for the previews.
+memmap2 = "0.9" # a font's file shared with Windows, not copied; already built for epaint
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp"] }
 # Markdown parsing for Pi's answers; Pier draws them itself (app/markdown.rs).
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -34,7 +35,7 @@ windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Graphics_Ca
 # Prints a page to a PDF (src/document/pdf.rs), and searches one (app/paper.rs), in the WebView2 that wry opens.
 webview2-com = "0.38"
 windows-core = "0.61" # the one webview2-com is built with, to reach its newer interfaces
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation","Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation","Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # Draws Pier's screens off screen into PNG files (the ignored `preview` test), so checking the interface never drives the desktop.

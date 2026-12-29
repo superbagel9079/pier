@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -39,13 +40,41 @@ pub fn bundled_node() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("pi-node/current/node.exe")).filter(|node| node.is_file())
 }
 
+/// What Pi's launcher starts, to start it as the launcher does but without it: it stays there doing nothing, with 20 MB,
+/// for as long as Pi runs. `None` when the launcher is not the one known here, or something is missing.
+fn behind_launcher(agent: &Path) -> Option<PathBuf> {
+    let launcher = std::fs::read_to_string(agent.join("bin/pi-launcher.js")).ok()?;
+    let known = [
+        "spawnSync(process.execPath, [cliPath, ...process.argv.slice(2)], {",
+        "env: { ...process.env, PI_MANAGED_INSTALL_ROOT: installRoot },",
+        "path.join(releaseDir, \"node_modules\", ...packageName.split(\"/\"))",
+    ];
+    if !known.iter().all(|line| launcher.contains(line)) {
+        return None;
+    }
+    let version = std::fs::read_to_string(agent.join("install/current-version")).ok()?;
+    let version = version.trim();
+    if version.is_empty() || version.contains(['/', '\\', ':']) || version.starts_with('.') {
+        return None;
+    }
+    let package = agent.join("install/releases").join(version).join("node_modules/@earendil-works/pi-coding-agent");
+    let about: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let bin = about["bin"].as_str().or_else(|| about["bin"]["pi"].as_str())?;
+    Some(package.join(bin)).filter(|cli| !bin.contains("..") && Path::new(bin).is_relative() && cli.is_file())
+}
+
 /// `pi` on Windows is a .ps1/.cmd shim: run node and the launcher directly so no cmd.exe sits in between.
 // shortcut: paths are the default managed-install ones, add a setting when another install layout shows up.
 fn pi_command() -> process::Command {
     let home = super::sessions::home();
-    let launcher = home.join(".pi/agent/bin/pi-launcher.js");
     let mut cmd = quiet_command(bundled_node().unwrap_or_else(|| PathBuf::from("node")));
-    cmd.arg(launcher);
+    let agent = home.join(".pi/agent");
+    if let Some(cli) = behind_launcher(&agent) {
+        // Node keeps up to 48 MB for what is just made; Pi idles in 95 MB instead of 117 with less, as fast to start.
+        cmd.arg("--max-semi-space-size=2").arg(cli).env("PI_MANAGED_INSTALL_ROOT", agent.join("install"));
+    } else {
+        cmd.arg(agent.join("bin/pi-launcher.js"));
+    }
     if let Some(endpoint) = BROWSER.get() {
         cmd.env("PIER_BROWSER", endpoint);
     }
@@ -81,9 +110,30 @@ pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<process::Output> {
 }
 
 /// As `run`, ended with all it started once `stop` is set.
-pub fn run_until(args: &[&str], cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> std::io::Result<process::Output> {
+pub fn run_until(args: &[&str], cwd: &Path, stop: &AtomicBool) -> std::io::Result<process::Output> {
     let mut cmd = pi_command();
-    cmd.args(args).current_dir(cwd).stdin(process::Stdio::null()).stdout(process::Stdio::piped()).stderr(process::Stdio::piped());
+    cmd.args(args).current_dir(cwd);
+    until(cmd, "", stop)
+}
+
+/// `pi <args>` given `input`, away from any project, with Pier's accounts and roles.
+pub fn answer(args: &[&str], input: &str, stop: &AtomicBool) -> std::io::Result<process::Output> {
+    let mut cmd = pi_command();
+    cmd.arg("-e").arg(models_extension()?).args(args).current_dir(super::sessions::home());
+    until(cmd, input, stop)
+}
+
+/// Python writes to a program that reads it in Windows' old encoding, which has no `✓`, and fails. In a terminal it does
+/// not: only what it says and reads there is set, not how it opens files, which would differ from the user's own runs.
+pub(crate) fn python_speaks_utf8(cmd: &mut std::process::Command) {
+    if std::env::var_os("PYTHONIOENCODING").is_none() {
+        cmd.env("PYTHONIOENCODING", "utf-8");
+    }
+}
+
+/// Runs `cmd` with `input` to its end, or until `stop` is set.
+pub(crate) fn until(mut cmd: process::Command, input: &str, stop: &AtomicBool) -> std::io::Result<process::Output> {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     let mut job = Some(Job::new()?);
     let mut child = cmd.spawn()?;
@@ -91,7 +141,17 @@ pub fn run_until(args: &[&str], cwd: &Path, stop: &std::sync::atomic::AtomicBool
     if let Some(job) = &job {
         job.assign(&child)?;
     }
-    // shortcut: read once it ended, so what it says must fit in a pipe (some 4 KB); read it on a thread for one that says more.
+    // All three at once: a pipe holds some 4 KB, and the program would wait for ever on a full one.
+    let (mut stdin, input) = (child.stdin.take().expect("piped stdin"), input.as_bytes().to_owned());
+    std::thread::spawn(move || stdin.write_all(&input)); // fails if the program ended: what it said tells why
+    fn all(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = from.read_to_end(&mut out);
+            out
+        })
+    }
+    let (stdout, stderr) = (all(child.stdout.take().expect("piped stdout")), all(child.stderr.take().expect("piped stderr")));
     while child.try_wait()?.is_none() {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             #[cfg(windows)]
@@ -101,7 +161,8 @@ pub fn run_until(args: &[&str], cwd: &Path, stop: &std::sync::atomic::AtomicBool
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    child.wait_with_output()
+    let status = child.wait()?;
+    Ok(process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
 }
 
 pub(crate) const APPROVALS_EXTENSION: &str = include_str!("../../extension/pier-approvals.ts");
@@ -228,6 +289,7 @@ impl Process {
             cmd.env("PIER_EXE", exe);
         }
         cmd.envs(git_hardening_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()));
+        python_speaks_utf8(&mut cmd);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -350,6 +412,14 @@ impl Process {
         self.child.id()
     }
 
+    /// Something a command of Pi's started still runs, a web server for instance: it would end with this Pi.
+    pub fn left_something(&self) -> bool {
+        #[cfg(windows)]
+        return self._job.as_ref().is_none_or(|job| job.strays(self.child.id()));
+        #[cfg(not(windows))]
+        true
+    }
+
     /// Closes Pi's stdin, its orderly shutdown; `Drop` then waits for the exit.
     fn begin_shutdown(&mut self) {
         self.writer.take();
@@ -378,10 +448,13 @@ pub(crate) use job::Job;
 #[cfg(windows)]
 mod job {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     };
 
     /// A Windows Job Object that kills every process in it when its last handle closes (on drop, or when Pier dies).
@@ -414,6 +487,48 @@ mod job {
             }
         }
 
+        /// Whether the job holds more than `root` and what it started itself (its MCP servers): a program whose own starter
+        /// has ended, as what a shell leaves behind, or a shell. Yes when Windows does not say.
+        pub fn strays(&self, root: u32) -> bool {
+            // Two counts of 32 bits, then the numbers.
+            let mut list = [0usize; 1025];
+            let mut all: Vec<(u32, u32, String)> = Vec::new();
+            // SAFETY: `list` is as long as said and aligned for what is written there; `entry` says its size, as asked;
+            // the snapshot's handle is checked, and closed once.
+            unsafe {
+                let size = size_of_val(&list) as u32;
+                if QueryInformationJobObject(self.0, JobObjectBasicProcessIdList, list.as_mut_ptr().cast(), size, std::ptr::null_mut()) == 0
+                {
+                    return true;
+                }
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snapshot == INVALID_HANDLE_VALUE {
+                    return true;
+                }
+                let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+                let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+                while more {
+                    let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+                    all.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+                    more = Process32NextW(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+            }
+            let listed = list[0] >> 32;
+            let mut others: Vec<&(u32, u32, String)> =
+                all.iter().filter(|p| p.0 != root && list[1..].iter().take(listed).any(|id| *id == p.0 as usize)).collect();
+            if others.iter().any(|p| ["bash.exe", "sh.exe", "powershell.exe", "pwsh.exe"].contains(&p.2.as_str())) {
+                return true;
+            }
+            // Those started by `root`, then by these, and so on: what is left has lost its starter.
+            let mut known = vec![root];
+            while let Some(i) = others.iter().position(|p| known.contains(&p.1)) {
+                known.push(others.swap_remove(i).0);
+            }
+            !others.is_empty()
+        }
+
         /// Puts the process in the job; the processes it starts afterwards join it too.
         pub fn assign(&self, child: &std::process::Child) -> std::io::Result<()> {
             // SAFETY: both handles are valid for the duration of the call.
@@ -435,6 +550,23 @@ mod job {
     mod tests {
         use super::*;
         use std::time::{Duration, Instant};
+
+        /// What Pi started itself does not keep it awake; what a command left behind does.
+        #[test]
+        fn a_program_whose_starter_is_gone_is_seen() {
+            let ping = |args: &[&str]| std::process::Command::new("cmd").args(args).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let mut root = ping(&["/c", "ping -n 60 127.0.0.1 >nul"]);
+            let job = Job::new().unwrap();
+            job.assign(&root).unwrap();
+            std::thread::sleep(Duration::from_millis(500)); // let cmd start ping
+            assert!(!job.strays(root.id()), "itself and its ping");
+            // Started by this test, which is not in the job: as good as a starter gone.
+            let mut left = ping(&["/c", "ping -n 60 127.0.0.1 >nul"]);
+            job.assign(&left).unwrap();
+            assert!(job.strays(root.id()));
+            drop(job);
+            let _ = (root.wait(), left.wait());
+        }
 
         /// A grandchild (started by the child, like Pi started by its launcher) dies with the job.
         #[test]
@@ -474,6 +606,31 @@ pub fn parse_line<T: DeserializeOwned>(raw: &[u8]) -> Option<serde_json::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pi is started as its launcher does; anything unknown there, and the launcher is used.
+    #[test]
+    fn pi_starts_without_its_launcher_when_that_one_is_known() {
+        let agent = std::env::temp_dir().join(format!("pier-launcher-{}", std::process::id()));
+        let package = agent.join("install/releases/1.2.3/node_modules/@earendil-works/pi-coding-agent");
+        std::fs::create_dir_all(package.join("dist")).unwrap();
+        std::fs::create_dir_all(agent.join("bin")).unwrap();
+        let write = |file: &str, text: &str| std::fs::write(agent.join(file), text).unwrap();
+        let known = r#"const packageDir = path.join(releaseDir, "node_modules", ...packageName.split("/"));
+            spawnSync(process.execPath, [cliPath, ...process.argv.slice(2)], {
+            env: { ...process.env, PI_MANAGED_INSTALL_ROOT: installRoot },"#;
+        write("bin/pi-launcher.js", known);
+        write("install/current-version", "1.2.3\n");
+        std::fs::write(package.join("package.json"), r#"{"bin":{"pi":"dist/cli.js"}}"#).unwrap();
+        assert_eq!(behind_launcher(&agent), None, "its script is missing");
+        std::fs::write(package.join("dist/cli.js"), "").unwrap();
+        assert_eq!(behind_launcher(&agent), Some(package.join("dist/cli.js")));
+        write("install/current-version", "../releases/1.2.3");
+        assert_eq!(behind_launcher(&agent), None, "not a version");
+        write("install/current-version", "1.2.3");
+        write("bin/pi-launcher.js", "another launcher");
+        assert_eq!(behind_launcher(&agent), None);
+        std::fs::remove_dir_all(&agent).unwrap();
+    }
 
     #[test]
     fn extension_file_name_follows_its_content() {

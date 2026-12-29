@@ -54,6 +54,11 @@ fn main() -> eframe::Result {
             setup.device_descriptor = std::sync::Arc::new(move |adapter| {
                 let mut device = egui_device(adapter);
                 device.required_features |= adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING;
+                // Reserved in blocks of a few MB, not of hundreds: Pier went from 420 MB to 200, its frames as fast.
+                device.memory_hints = wgpu::MemoryHints::MemoryUsage;
+                // Room for this many pictures and buffers at once, taken from the start: 80 MB for wgpu's million. Pier has
+                // a few hundreds.
+                device.required_limits.max_non_sampler_bindings = 20_000;
                 device
             });
         }

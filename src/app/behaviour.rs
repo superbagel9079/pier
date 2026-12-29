@@ -2047,7 +2047,11 @@ fn words_are_never_drawn_over_others_in_a_narrow_window() {
         }),
     ));
     for (key, ..) in super::settings_page::PAGES {
-        screens.push((format!("settings {key}"), Box::new(|app| app.settings_open = true)));
+        let setup: Setup = Box::new(|app| {
+            app.settings_open = true;
+            app.schedule.tasks = super::schedule_view::samples();
+        });
+        screens.push((format!("settings {key}"), setup));
     }
     screens.push(("a project".into(), Box::new(|app| app.settings_open = true)));
     screens.push(("palette".into(), Box::new(|app| app.ws.tabs = vec![sample_tab(false)])));
@@ -2325,6 +2329,157 @@ pub(super) fn compared(app: &mut PierApp, name: &str) -> std::path::PathBuf {
     app.compared.push(super::compare::Pair { ids, copies: true });
     app.panes = Some(super::panes::Preset::Columns.build(&ids));
     root
+}
+
+/// What was dictated goes where the caret is, apart from the words around, and nothing is sent.
+#[test]
+fn words_dictated_go_where_the_caret_is() {
+    use pier::voice::{Talking, Voice};
+    let (mut h, app) = window([1100.0, 700.0], |app| {
+        let mut tab = ready_tab();
+        tab.input = "Fix now.".into();
+        app.ws.tabs = vec![tab];
+    });
+    h.run_steps(3);
+    let editor = super::composer::editor_id(app.borrow().ws.tabs[0].id);
+    h.ctx.memory_mut(|m| m.request_focus(editor));
+    h.run_steps(2);
+    press(&mut h, Modifiers::NONE, Key::Home);
+    for _ in 0.."Fix".len() {
+        press(&mut h, Modifiers::NONE, Key::ArrowRight);
+    }
+    app.borrow_mut().ws.tabs[0].preparing.voice = Some(Voice::Talking(Talking::by(|end, _, _| {
+        while !end.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok("l'été dernier".into())
+    })));
+    h.run_steps(3);
+    assert_eq!(app.borrow().ws.tabs[0].input, "Fix now.", "still listening");
+    h.get_by_label("Stop, and write it").click();
+    wait(&mut h, |_| !app.borrow().ws.tabs[0].preparing.talking());
+    assert_eq!(app.borrow().ws.tabs[0].input, "Fix l'été dernier now.");
+    h.event(egui::Event::Text("!".into()));
+    h.run_steps(2);
+    assert_eq!(app.borrow().ws.tabs[0].input, "Fix l'été dernier! now.", "typing goes on after them");
+    assert!(app.borrow().ws.tabs[0].t.entries().iter().all(|e| e.kind != pier::session::transcript::Kind::User), "not sent");
+
+    // Escape gives one up; one whose box is no longer on screen ends by itself.
+    let listen = || {
+        Voice::Talking(Talking::by(|_, _, _| {
+            loop {
+                std::thread::park()
+            }
+        }))
+    };
+    app.borrow_mut().ws.tabs[0].preparing.voice = Some(listen());
+    h.run_steps(2);
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(app.borrow().ws.tabs[0].preparing.voice.is_none());
+    let mut preparing = pier::attach::Preparing::default();
+    (preparing.voice, preparing.seen) = (Some(listen()), true);
+    let listening = |p: &pier::attach::Preparing| matches!(&p.voice, Some(Voice::Talking(t)) if t.listening());
+    preparing.hush_unseen();
+    assert!(listening(&preparing), "seen at the last frame");
+    preparing.hush_unseen();
+    assert!(!listening(&preparing) && preparing.talking(), "not seen since: it ends, and is written");
+}
+
+/// A request written now and started later: kept as the page had it, then listed, paused and deleted in the settings.
+#[test]
+fn a_request_is_scheduled_paused_and_deleted() {
+    use pier::schedule::{self, Every};
+    let root = std::env::temp_dir().join(format!("pier-later-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("schedule.json");
+    let (mut h, app) = window([1200.0, 860.0], |app| {
+        app.schedule.file = Some(file.clone());
+        app.new_page = Some(super::new_page::NewPage {
+            folder: Some(root.clone()),
+            text: "Look for new versions".into(),
+            model: Some("a/b".into()),
+            mode: Some("plan"),
+            ..Default::default()
+        });
+    });
+    h.run_steps(5);
+    h.get_by_label("Do it later").click();
+    h.run_steps(5);
+    h.get_by_label("Every day").click();
+    h.run_steps(5);
+    h.get_by_label("Schedule").click();
+    h.run_steps(5);
+    let kept = schedule::load(&file).unwrap();
+    let [task] = &kept[..] else { panic!("{kept:?}") };
+    assert_eq!((task.text.as_str(), task.model.as_deref(), task.mode.as_deref()), ("Look for new versions", Some("a/b"), Some("plan")));
+    assert!(task.every == Every::Day && task.next.unwrap() > schedule::now() && task.next.unwrap() % 1440 == 540);
+    assert!(app.borrow().new_page.as_ref().unwrap().text.is_empty(), "the box is free again");
+    // It waits for its hour: no conversation has started.
+    assert!(app.borrow().ws.tabs.is_empty());
+
+    wait(&mut h, |h| h.query_by_label_contains("Explain").is_some());
+    let top = |label| h.get_by_label_contains(label).rect().top();
+    assert!(top("1 scheduled request") < top("Explain"), "what comes later does not move it");
+    h.get_by_label("1 scheduled request").click();
+    wait(&mut h, |h| h.query_by_label("Pause").is_some());
+    h.get_by_label("Pause").click();
+    wait(&mut h, |h| h.query_by_label("Go on").is_some());
+    assert!(schedule::load(&file).unwrap()[0].paused);
+    h.get_by_label("Delete").click();
+    wait(&mut h, |h| h.query_by_label_contains("Nothing scheduled").is_some());
+    assert!(schedule::load(&file).unwrap().is_empty());
+
+    // From a conversation: as it is set, its box free again, and nothing sent in it.
+    {
+        let mut app = app.borrow_mut();
+        app.settings_open = false;
+        app.new_page = None;
+        let mut tab = ready_tab();
+        tab.input = "Run the tests".into();
+        app.ws.tabs = vec![tab];
+    }
+    h.run_steps(5);
+    h.get_by_label("Do it later").click();
+    h.run_steps(5);
+    h.get_by_label("Schedule").click();
+    h.run_steps(5);
+    let kept = schedule::load(&file).unwrap();
+    let app = app.borrow();
+    let tab = &app.ws.tabs[0];
+    assert_eq!((kept.len(), kept[0].text.as_str(), &kept[0].folder), (1, "Run the tests", &tab.folder));
+    assert_eq!(kept[0].mode.as_deref(), Some("supervised"));
+    assert!(tab.input.is_empty() && tab.t.entries().iter().all(|e| e.kind != pier::session::transcript::Kind::User));
+    drop(app);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A review said beside the changes: each remark opens its line, and Pi gets them through the message box, to be read first.
+#[test]
+fn a_reviews_remarks_go_to_the_message_box() {
+    let mut root = Default::default();
+    let (mut h, app) = window([1300.0, 900.0], |app| root = compared(app, "review"));
+    let copy = std::fs::canonicalize(root.join("pier/worktrees/shop/add-a-cart-2")).unwrap();
+    app.borrow_mut().ws.tabs.remove(0);
+    app.borrow_mut().ws.tabs[0].input = "And add a test.".into();
+    h.run_steps(5);
+    h.get_by_label("Git").click();
+    wait(&mut h, |h| h.query_by_label("Review").is_some());
+    let at = pier::git::read(&copy).unwrap().unwrap().root;
+    let remark = pier::review::Remark { at: Some(("other.txt".into(), Some(1))), text: "It says nothing.".into() };
+    let review = pier::review::Review { remarks: vec![remark], model: "a/b".into(), cost: 0.01, unread: vec![] };
+    super::review_view::ended(&at, Ok(review));
+    h.run_steps(5);
+    h.get_by_label("Ask Pi to fix").click();
+    h.run_steps(5);
+    let input = app.borrow().ws.tabs[0].input.clone();
+    assert!(input.starts_with("And add a test.\n\nA review") && input.contains("- other.txt:1: It says nothing."), "{input}");
+    h.get_by_label("other.txt:1").click();
+    h.run_steps(5);
+    assert!(app.borrow().files.iter().any(|f| f.path.ends_with("other.txt")));
+    super::review_view::forget(&at);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

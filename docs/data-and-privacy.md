@@ -38,9 +38,11 @@ Pi sends each request to the provider of the model in use. A request holds the c
 | The commands Pi runs and what they print | During a run |
 | Pages and screenshots of Pier's browser | When Pi looks at them |
 | Your instructions files, the skills' names and descriptions, the tools' descriptions | With each request |
+| Which of the usual programs are on your PC (Python, Node, Git, Docker…), by name only, so that Pi does not try one that is missing | With each request |
 | The answers to approvals | That it was refused, that you did not answer in time, or that **Plan** only allows reading |
 | What an agent answers, 50 KB at most | When the agent ends, to the model that called it |
 | The name of the model and of the account it is reached through | Only with **Auto** or a role's model: the model is told which one it is |
+| What is not committed, without the files whose name says they hold passwords or keys, and your last message in the conversation | When you click **Review** in the **Git** tab |
 
 Each agent Pi calls is a Pi of its own and sends its own requests, to the model of its role. See [Models and agents](models-and-agents.md).
 
@@ -74,9 +76,10 @@ Requests Pier makes, or starts a program to make:
 | The state of your code host accounts | GitHub, GitLab or your Forgejo server, through `gh`, `glab`, `tea` | Every 20 seconds while the **Accounts** page shows, or the **Git** tab of a project hosted on one of them; and during a sign-in |
 | The code hosts' tools | winget | When you click **Install** |
 | **Find models** | The address you typed, `http://` only. A key typed there is sent with it, not encrypted; `$VARIABLE` and `!command` are not. Use it for a server you know. | When you click it. It gives up after 3 seconds without a connection, or 5 without an answer. |
+| What [dictation](message-box.md#dictate) needs | `github.com`, 492 MB in two files, each checked against its known SHA-256 | Once, when you click **Download** under the microphone |
 | Pier's browser | The pages you or Pi open. What you type that is not an address is searched on `duckduckgo.com`. | When a page opens |
 
-The catalogs and the checks of Pi and of the browser server are read with Windows' `curl`, over https only. The request gives `Pier` as its program name. It takes 20 seconds and 8 MB at most.
+The catalogs and the checks of Pi and of the browser server are read with Windows' `curl`, over https only. The request gives `Pier` as its program name. It takes 20 seconds and 8 MB at most. The download for dictation goes the same way, without these limits.
 
 Pier listens on `127.0.0.1`, so that Pi can drive its browser: one port from the start, and one of WebView2's while a page is open. Other computers cannot reach them. A program that runs on your PC could.
 
@@ -112,6 +115,8 @@ Paste a path into the address bar of the Explorer to open it.
 | `recent.json` | The last folders opened: 40 kept, 10 shown | The oldest leave the list |
 | `archived.json` | Which conversations are archived | Never |
 | `roles.json` | The models of each role, and the names of your extra accounts (no key) | Never |
+| `reviews.jsonl` | What each [review of your changes](git.md#review-the-changes-first) cost: the day, the folder, the model, the price. Not what it said. | Never |
+| `schedule.json` | The [requests to start later](conversations.md#do-it-later): their words, folder, model and time. Created with the first one. `schedule.lock`, beside it, is empty. | When you delete them in **Scheduled**, or once they started for those that start once |
 | `presets.json` | [Presets](models-and-agents.md#presets). Created when you first open it. | Never |
 | `spent\` | What today's conversations cost, in dollars: amounts, and nothing else. For the [day's limit](models-and-agents.md#set-a-limit). | The next day |
 | `sites.json` | [Allowed sites](browser.md#allowed-sites) of the browser. Created when you first allow a site for good. | Never |
@@ -136,6 +141,7 @@ Paste a path into the address bar of the Explorer to open it.
 | `find\` | The copies made by "Find what broke it", with the files git ignores, such as `.env` | At the end of the search. Leftovers go at the next start. |
 | `Browser-<number>\` | The working folder of the browser. Its profile is private: cookies and history are not kept. | The next time a Pier window opens the browser |
 | `Browser-files-<number>\` | The same, for the window that shows Word files and PDFs. It is apart from the browser: no site reaches it. | The same |
+| `voice\` | What [dictation](message-box.md#dictate) needs, 700 MB. What you say is a file there while it is turned into words. | Never: delete the folder to get the room back, and Pier asks again at the next dictation. Your voice is deleted once the words are written. |
 | `fonts\` | JetBrains Mono, if your PC does not have it | Never |
 | `frames.csv` | One line per frame drawn, written 120 at a time, only if you start Pier with `PIER_FRAMES` | Never: it grows until you delete it |
 

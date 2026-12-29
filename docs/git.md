@@ -6,6 +6,7 @@ git keeps the history of a project as a series of commits, on one or several bra
 - [Start a repository](#start-a-repository)
 - [See what is not committed](#see-what-is-not-committed)
 - [Commit](#commit)
+- [Review the changes first](#review-the-changes-first)
 - [Push, pull and publish](#push-pull-and-publish)
 - [Branches](#branches)
 - [History](#history)
@@ -70,6 +71,24 @@ git config --global user.email "you@example.com"
 ```
 
 Everyone who can read the project's history sees this name and this address.
+
+## Review the changes first
+
+A model can read what is not committed and tell you what looks wrong, before you commit.
+
+1. In the **Git** tab, under the commit message, click **Review**. Point at the button to see which model reads.
+2. Each remark names a file and a line: click it to open the file there.
+3. **Ask Pi to fix** writes the remarks in the message box. Take out those you do not want, then send. Pi checks each one before it changes anything, with the usual approvals.
+4. Click **Again** to review the new state, or commit. **Review** changes no file and never holds a commit back.
+
+Good to know:
+
+- The model is the first of the **Reviewer** role in **Settings** > **Models** that can answer, else the one of the conversation. A cheaper or a different model than the one that wrote the code is a good reviewer.
+- It is one request, without tools. The model sees the changed lines and 12 lines around them, not the rest of the project: it can miss a mistake, or be wrong about one.
+- Its cost shows under the remarks and counts in the totals of **Settings** > **Spending**. It is not part of a conversation. Once the limit of the day is reached, no review starts.
+- Files that may hold passwords or keys, by their name (`.env`, `.pem`, `credentials.json`…), are not sent. The review says that you are about to commit them. A key written in another file is sent with that file, as when Pi reads it.
+- Pictures, files written by a program (`package-lock.json`, `.min.js`…), files of more than 60,000 characters and what is over 150,000 characters in all are not read. "not read" names them.
+- A model that comes from an extension of Pi cannot review.
 
 ## Push, pull and publish
 

@@ -510,7 +510,7 @@ const UNIT: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 
 impl PierApp {
     /// The panes as they are: the one chosen, else the active conversation alone.
-    fn layout(&self) -> Node {
+    pub(super) fn layout(&self) -> Node {
         let active = self.ws.tabs.get(self.ws.active).map_or(0, |t| t.id);
         self.panes.clone().unwrap_or(Node::Leaf(active))
     }
@@ -851,7 +851,7 @@ impl PierApp {
                     if let Some(pick) = super::compare::bar(ui, &self.compared, &self.ws, &self.files, *id, |id| self.in_pane(id)) {
                         compared = Some(pick);
                     }
-                    PierApp::conversation(&mut self.ws.tabs[i], ui, &self.settings, i == self.ws.active);
+                    PierApp::conversation(&mut self.ws.tabs[i], ui, &self.settings, i == self.ws.active, &mut self.schedule);
                 } else if let Some(j) = self.file_index(*id) {
                     // Pi's changes to it, from a conversation in its folder (the active one first).
                     let folder = self.files[j].folder.clone();

@@ -278,6 +278,7 @@ pub(super) fn harness_app<'a>(
         browsers: Default::default(),
         browser_due: None,
         compared: Vec::new(),
+        schedule: Default::default(),
         keeping: None,
         papers: Default::default(),
     };
@@ -438,6 +439,39 @@ fn preview_compare() {
         save(&mut h, &format!("{name}-keep"));
         drop(h);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A request to start later: the button under the box, its menu, and the settings' page, in the smallest window too.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_scheduled() {
+    let _gpu = gpu();
+    let new = |app: &mut PierApp| {
+        app.schedule.tasks = super::schedule_view::samples();
+        app.new_page = Some(super::new_page::NewPage {
+            folder: Some(env!("CARGO_MANIFEST_DIR").into()),
+            text: "Look for new versions of the packages".into(),
+            ..Default::default()
+        });
+    };
+    for (name, size) in [("later", egui::vec2(1200.0, 860.0)), ("later-small", egui::vec2(640.0, 760.0))] {
+        let mut h = harness(size, true, |_| {}, new);
+        h.run_steps(5);
+        save(&mut h, name);
+        h.get_by_label("Do it later").click();
+        h.run_steps(30);
+        h.get_by_label("Every week").click();
+        h.run_steps(30);
+        save(&mut h, &format!("{name}-menu"));
+    }
+    for (name, size) in [("scheduled", egui::vec2(1200.0, 760.0)), ("scheduled-narrow", egui::vec2(640.0, 760.0))] {
+        let mut h = harness(size, true, page("scheduled"), |app| {
+            app.settings_open = true;
+            app.schedule.tasks = super::schedule_view::samples();
+        });
+        h.run_steps(30);
+        save(&mut h, name);
     }
 }
 
@@ -1462,6 +1496,51 @@ fn preview_git_copy() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The review of what is not committed: before, with remarks, with none, failed; then in the smallest window.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_changes_review() {
+    use pier::review::{Remark, Review};
+    let _gpu = gpu();
+    let root = std::env::temp_dir().join(format!("pier-preview-review-{}", std::process::id()));
+    let project = agents_worktree_tab(&root).folder.clone();
+    std::fs::write(project.join("notes.md"), "notes\n").unwrap();
+    let folder = project.to_string_lossy().into_owned();
+    let (mut h, _app) =
+        harness_app(Harness::builder(), 1.0, egui::vec2(1300.0, 760.0), true, |_| {}, |app| app.ws.tabs = vec![Tab::offline(&folder)]);
+    h.get_by_label("Git").click();
+    wait_for(&mut h, "Review");
+    save(&mut h, "review-before");
+    let at = pier::git::read(&project).unwrap().unwrap().root;
+    let on = |path: &str, line, text: &str| Remark { at: Some((path.into(), line)), text: text.into() };
+    let mut review = Review {
+        remarks: vec![
+            on(
+                "src/cart.rs",
+                Some(42),
+                "`somme = 1` fausse chaque total de 1, m\u{ea}me pour une liste vide. Pars de `somme = 0`, ou `return sum(prix)`.",
+            ),
+            on("src/a-folder-with-a-long-name/discounts.rs", Some(7), "A code used twice counts twice. Check it before adding it."),
+            on(".env", None, "Its name says it may hold passwords or keys, and it would be committed. The model did not read it."),
+        ],
+        model: "anthropic/claude-haiku-5-5".into(),
+        cost: 0.012,
+        unread: vec!["Cargo.lock".into()],
+    };
+    super::review_view::ended(&at, Ok(review.clone()));
+    h.run_steps(20);
+    save(&mut h, "review-remarks");
+    review.remarks.clear();
+    super::review_view::ended(&at, Ok(review));
+    h.run_steps(20);
+    save(&mut h, "review-none");
+    super::review_view::ended(&at, Err("Your credit balance is too low to access the API.".into()));
+    h.run_steps(20);
+    save(&mut h, "review-failed");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Files to commit: the line under them, then with its message.
 #[test]
 #[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
@@ -1875,6 +1954,38 @@ fn preview_features() {
             ..Default::default()
         });
     });
+    // A dictation, from the download to the words; the last ones in the smallest window.
+    use pier::voice::{Talking, Voice};
+    type Shot = (&'static str, f32, fn() -> Voice);
+    let voices: [Shot; 6] = [
+        ("ask", 1100.0, || Voice::Ask),
+        ("listening", 1100.0, || Voice::Talking(heard(false))),
+        ("writing", 1100.0, || Voice::Talking(heard(true))),
+        ("ask-small", 640.0, || Voice::Ask),
+        ("listening-small", 640.0, || Voice::Talking(heard(false))),
+        ("failed-small", 640.0, || {
+            Voice::Failed("The microphone gave only silence. Check it in Windows' settings: Sound, then Privacy, Microphone.".into())
+        }),
+    ];
+    fn heard(writing: bool) -> Talking {
+        let talking = Talking::by(|_, _, level| {
+            level.store(300, std::sync::atomic::Ordering::Relaxed);
+            loop {
+                std::thread::park();
+            }
+        });
+        if writing {
+            talking.finish();
+        }
+        talking
+    }
+    for (name, width, voice) in voices {
+        shoot(&format!("dictation-{name}"), egui::vec2(width, 700.0), true, move |app| {
+            tabs(true)(app);
+            app.ws.active = 1;
+            app.ws.tabs[1].preparing.voice = Some(voice());
+        });
+    }
     // A window being filmed, over the editor; then its pictures.
     shoot("composer-filming", egui::vec2(1100.0, 700.0), true, |app| {
         tabs(true)(app);

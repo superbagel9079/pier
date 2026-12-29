@@ -11,7 +11,7 @@ use crate::pi::protocol::{Command, ModelInfo, StreamingBehavior};
 use crate::presets::Preset;
 use crate::session::journal::{self, Journal, Record};
 use crate::session::state::State;
-use crate::session::transcript::{COMPACT, Entry, Kind, Transcript};
+use crate::session::transcript::{COMPACT, Entry, Kind, MODES, Transcript};
 use checkpoints::Checkpoints;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -123,6 +123,12 @@ pub struct Tab {
     pub start_mode: Option<String>,
     /// Pi has quit and the user wants it back: `Workspace::reopen` takes it from here.
     pub reopen: bool,
+    /// When it was last on screen, or at work.
+    pub used: Instant,
+    /// Its Pi was stopped to free its memory, or is about to be: nothing else changes. `wake_up` starts another.
+    asleep: Option<std::thread::JoinHandle<()>>,
+    /// What there was to tell Pi meanwhile (a new name).
+    pub(super) late: Vec<Command>,
     /// An Edit waiting for Pi's list of messages.
     edit_pending: Option<Edit>,
     /// Images on their way to the next message.
@@ -235,6 +241,9 @@ impl Tab {
             send_when_ready: false,
             start_mode: None,
             reopen: false,
+            used: Instant::now(),
+            asleep: None,
+            late: vec![],
             edit_pending: None,
             preparing: Default::default(),
             stopping: None,
@@ -257,6 +266,55 @@ impl Tab {
     pub(super) fn let_go(&mut self) {
         self.proc = None;
         self.held = None;
+    }
+
+    /// Its Pi is stopped, to free its memory, when that loses nothing: idle, its conversation saved in a file of its own,
+    /// nothing under way nor left running by a command. The conversation stays as it is on screen.
+    pub(super) fn sleep(&mut self) {
+        // A preset gave its Pi instructions the conversation's file does not have.
+        let saved = self.canonical_file().is_some() && self.held.is_some() && self.label.is_none();
+        let quiet = !self.t.awaiting_history && self.t.approvals.is_empty() && self.t.queued.is_empty() && self.t.queue_draft.is_none();
+        let still = !self.busy() && !self.checking() && self.finding.is_none() && self.edit_pending.is_none() && !self.send_when_ready;
+        let Some(mode) = self.mode().and_then(|label| MODES.iter().find(|m| m.1 == label)).map(|m| m.0) else { return };
+        let gone = self.t.state == State::Crashed || self.proc.as_ref().is_none_or(Process::left_something);
+        if !(saved && quiet && still && self.start_mode.is_none()) || gone {
+            return;
+        }
+        // The next Pi starts supervised, as any: the mode is set again once it says so.
+        self.start_mode = Some(mode.to_owned()).filter(|m| m != MODES[0].0);
+        self.t.status.clear();
+        let proc = self.proc.take();
+        crate::diag::info(crate::diag::Source::Pier, format!("Pi stopped to free its memory: {} is not in use", self.folder.display()));
+        self.asleep = Some(std::thread::spawn(move || drop(proc)));
+    }
+
+    /// Starts a Pi again for a conversation put to sleep, once the last one has let go of its file.
+    pub(super) fn wake_up(&mut self, pi_args: &[String]) {
+        let Some(file) = self.t.session_file.clone() else { return };
+        if self.asleep.take_if(|stopping| stopping.is_finished()).is_none() {
+            return;
+        }
+        let mut args: Vec<OsString> = pi_args.iter().map(OsString::from).collect();
+        args.extend(["--session".into(), file.into_os_string()]);
+        let wake = Arc::clone(&self.wake);
+        match Process::spawn_in(&args, Some(&self.folder), move || super::lock(&wake)()) {
+            Ok(proc) => self.proc = Some(proc),
+            Err(e) => {
+                self.t.error(format!("Cannot start Pi: {e}"));
+                self.t.state = State::Crashed;
+                return;
+            }
+        }
+        for cmd in [Command::GetState, Command::GetAvailableThinkingLevels, Command::GetSessionStats, Command::GetCommands] {
+            self.send(cmd);
+        }
+        for cmd in std::mem::take(&mut self.late) {
+            self.send(cmd);
+        }
+    }
+
+    pub fn asleep(&self) -> bool {
+        self.asleep.is_some()
     }
 
     /// Takes the place of `old`, a tab whose Pi has quit: its panes, and what was being written there. Its restore points
@@ -388,6 +446,10 @@ impl Tab {
     }
 
     fn send(&mut self, cmd: Command) {
+        if self.asleep.is_some() {
+            self.late.push(cmd);
+            return;
+        }
         self.send_as(cmd, true);
     }
 
@@ -530,6 +592,10 @@ impl Tab {
         }
         if self.t.summarising {
             self.t.error("Not sent yet: Pi is making a summary. Send again when it is done.");
+            return;
+        }
+        if self.preparing.talking() {
+            self.t.error("Not sent yet: a dictation is going on. Click the microphone to end it.");
             return;
         }
         if self.preparing.left() > 0 {
@@ -838,6 +904,9 @@ impl Tab {
             send_when_ready: false,
             start_mode: None,
             reopen: false,
+            used: Instant::now(),
+            asleep: None,
+            late: vec![],
             edit_pending: None,
             preparing: Default::default(),
             stopping: None,

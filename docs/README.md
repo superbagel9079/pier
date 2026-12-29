@@ -26,7 +26,7 @@ When something goes wrong, go to [Troubleshooting](troubleshooting.md#where-to-l
 | --- | --- |
 | [Getting started](getting-started.md) | What Pier needs, how to build and start it, the first conversation, the parts of the window |
 | [Conversations](conversations.md) | Starting, reading, searching, stopping, forking and closing conversations; tabs, panes and the left column |
-| [The message box](message-box.md) | Writing to Pi, adding files, images, a film or a browser page, choosing the mode and the model |
+| [The message box](message-box.md) | Writing to Pi, dictating, adding files, images, a film or a browser page, choosing the mode and the model |
 | [Keyboard and mouse](keyboard.md) | Every shortcut and every mouse gesture |
 
 **Your files**
@@ -67,6 +67,7 @@ When something goes wrong, go to [Troubleshooting](troubleshooting.md#where-to-l
 | Ask something without giving a folder | [Talk without a project](projects.md#talk-without-a-project) |
 | Show Pi an image, a file or a folder | [The + menu](message-box.md#the--menu) |
 | Show Pi something that moves or blinks | [Film a window](message-box.md#film-a-window) |
+| Speak instead of typing | [Dictate](message-box.md#dictate) |
 | Correct Pi while it works | [Write while Pi works](message-box.md#write-while-pi-works) |
 | Stop Pi | [Stop a run](conversations.md#stop-a-run) |
 | Stop being asked about a command I trust | [Allowed commands](approvals.md#allowed-commands) |
@@ -89,6 +90,8 @@ When something goes wrong, go to [Troubleshooting](troubleshooting.md#where-to-l
 | Know what a conversation costs, and spend less | [Cost](models-and-agents.md#cost) |
 | See where the money went, by project and by model | [See where it goes](models-and-agents.md#see-where-it-goes) |
 | Have Pi ask before it spends too much | [Set a limit](models-and-agents.md#set-a-limit) |
+| Have a model look for mistakes before a commit | [Review the changes first](git.md#review-the-changes-first) |
+| Start a request later, or every day | [Do it later](conversations.md#do-it-later) |
 | Give the same request to two models, and keep the best | [Compare two models](models-and-agents.md#compare-two-models) |
 | Go on with another model when one runs out | [Backup models](models-and-agents.md#backup-models-when-a-model-runs-out) |
 | Change the theme, the font or the text size | [Appearance](settings.md#appearance) |

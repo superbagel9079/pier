@@ -3,6 +3,7 @@
 
 import { execFile } from "node:child_process";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { readdir, readlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -845,6 +846,57 @@ function sessionCost(ctx: any): number {
 	return sum;
 }
 
+// What Pi reaches for the most. Those of the second list are named only when they are there.
+const USUAL = ["python", "node", "npm", "git", "cargo", "dotnet", "java", "go", "gcc", "make", "cmake", "docker", "php", "ruby", "ffmpeg", "jq"];
+const OTHERS =
+	"py uv pip pnpm yarn bun deno rustup javac mvn gradle kotlin g++ clang cl ninja nuget composer perl Rscript julia lua zig swift flutter dart gh glab kubectl helm terraform az aws gcloud psql mysql sqlite3 redis-cli mongosh magick pandoc typst pdflatex tesseract yt-dlp 7z curl winget code adb".split(" ");
+
+/** The programs found in `path`, in one line for the model: it does not lose a turn, and tokens, trying one that is not there. */
+export async function programs(path: string): Promise<string> {
+	const dirs = [...new Set(path.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean))];
+	const files = await Promise.all(dirs.map((dir) => readdir(dir).catch(() => [] as string[])));
+	// By name, the first folder that has it: the one that runs.
+	const first = new Map<string, string>();
+	files.forEach((names, i) => {
+		for (const file of names) {
+			const name = file.toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
+			if (!first.has(name)) first.set(name, join(dirs[i], file));
+		}
+	});
+	// Windows puts a `python` and a `python3` there that only open the Store.
+	const real = async (name: string) => {
+		const file = first.get(name.toLowerCase());
+		return !!file && !/PythonRedirector/i.test(await readlink(file).catch(() => ""));
+	};
+	const here = new Set<string>();
+	await Promise.all([...USUAL, ...OTHERS, "python3"].map(async (name) => (await real(name)) && here.add(name)));
+	const python = here.has("python") || here.has("python3") || here.has("py");
+	const say = (name: string) => (name === "python" && !here.has("python3") ? "python (not python3)" : name);
+	const found = [...USUAL, ...(here.has("python") ? [] : ["python3"]), ...OTHERS].filter((name) => here.has(name)).map(say);
+	const missing = USUAL.filter((name) => !here.has(name) && !(name === "python" && python));
+	return [
+		`Programs on this PC: ${found.join(", ") || "none of the usual ones"}.`,
+		missing.length ? `Not found: ${missing.join(", ")}.` : "",
+		"If the task needs one that is missing, say which and why; install nothing unless the user asks.",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
+function registerPrograms(pi: any) {
+	if (process.platform !== "win32") return;
+	// Looked for once: the same words at each request, so what the provider keeps of them stays good. Waited for 2 s, once: a
+	// folder of PATH may be on a drive that does not answer. Later than that, it goes with the next message.
+	let said = "";
+	const looked = programs(process.env.PATH ?? "").then((line) => void (said = line), () => {});
+	let waited = false;
+	pi.on("before_agent_start", async (event: any) => {
+		if (!said && !waited) await Promise.race([looked, new Promise<void>((done) => setTimeout(done, 2000).unref())]);
+		waited = true;
+		if (said && event.systemPromptOptions?.sections) event.systemPromptOptions.sections["pier-programs"] = said;
+	});
+}
+
 const dollars = (n: number) => `$${n.toFixed(2)}`;
 
 function registerLimits(pi: any) {
@@ -924,6 +976,7 @@ function tellPier(ctx: any, decision: "allowed" | "denied", tool: string, what: 
 
 export default function (pi: any) {
 	registerConnect(pi);
+	registerPrograms(pi);
 	registerLimits(pi);
 	// The documents made in this session, as they were then: making one again is asked no more than editing a file, unless
 	// the user changed it since.

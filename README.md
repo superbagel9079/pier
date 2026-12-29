@@ -4,11 +4,11 @@ Pier is a desktop cockpit for the [Pi](https://www.npmjs.com/package/@earendil-w
 several Pi sessions in tabs, each driven live (stream, steer, Stop), and **supervised by default**: every tool that
 writes or runs waits for your approval.
 
-Written in Rust with egui, Pier stays light: about 215 MB of RAM at idle with its default renderer, wgpu on DirectX 12
-(measured with `tools/measure-ram.ps1`).
+Written in Rust with egui, Pier stays light: about 100 MB of RAM at idle with its default renderer, wgpu on DirectX 12
+(measured with `tools/measure-ram.ps1`). Each conversation in use adds its Pi, about 100 MB; one left for 10 minutes gives that back.
 
 Renderers: wgpu on DirectX 12 first. If it cannot start, on old graphics, Pier falls back to
-egui's own OpenGL renderer (OpenGL 2.0 and up). That one uses about 90 MB; choose OpenGL under Settings > System >
+egui's own OpenGL renderer (OpenGL 2.0 and up). Choose OpenGL under Settings > System >
 Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default because it froze a whole PC on window resize with an Intel Arc GPU.
 
 **[Read the documentation](docs/README.md)**: every screen, setting and key, and what to do when something fails.
@@ -62,6 +62,8 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
 - **Presets**: model, thinking level, tools, folder and instructions under one name, picked over the models on the New
   conversation page.
 - **Model and thinking level** switchable inside a tab, **context gauge** and the cost of the conversation, with a limit at which Pi asks before it goes on.
+- **Do it later**: a request starts by itself at the hour you choose, once, every day or every week, while Pier is open.
+- **Review before a commit**: a model reads what changed and says what looks wrong, line by line; Pi fixes it if you ask.
 - **Compare two models** on the same request, side by side, each in its own copy of the project, with cost and time: keep one.
 - **Spending**: what Pi cost by day, project, model and conversation, counted from the conversations on your computer.
 - **`/` palette** of Pi's commands, prompt templates and skills.
@@ -77,6 +79,8 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
   files and is done; if it fails, Pi gets what it printed and fixes it, twice at most. Off until you write a command.
 - **Film a window** (in +): for a problem a still picture cannot show. Pick a window, show the problem there and come
   back: Pi gets up to six pictures of the last five seconds, where something changed, with their times.
+- **Dictation** (the microphone in the message box): click, speak, click, and the words are written where the cursor is, in
+  25 languages. It runs on the PC with Parakeet v3, downloaded once when you agree (492 MB): your voice is not sent anywhere.
 - **Journal**: one JSONL file per tab: tab opened, runs, every approval requested and decided.
 - The taskbar flashes when Pi waits for an answer or has finished and you are not looking, with a Windows notification
   when Pier is not in front. Windows does not sleep while Pi works; it may while Pi only
@@ -207,3 +211,6 @@ Rule: all logic goes into the core, with a test; `app/` only draws.
 ## License
 
 MIT, see `LICENSE`.
+
+Dictation downloads two things Pier does not include: the engine [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache 2.0) and
+NVIDIA's model [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (CC BY 4.0).

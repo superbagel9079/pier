@@ -233,7 +233,7 @@ function unstarted(agent: string, task: string, step: number | undefined, status
 function piInvocation(args: string[]): { command: string; args: string[] } {
 	const script = process.argv[1];
 	const virtual = script !== undefined && (script.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(script));
-	if (script && !virtual && fs.existsSync(script)) return { command: process.execPath, args: [script, ...args] };
+	if (script && !virtual && fs.existsSync(script)) return { command: process.execPath, args: [...process.execArgv, script, ...args] };
 	const exe = path.basename(process.execPath).toLowerCase();
 	if (!/^(node|bun)(\.exe)?$/.test(exe)) return { command: process.execPath, args };
 	return { command: "pi", args };

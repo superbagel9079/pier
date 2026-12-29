@@ -495,6 +495,7 @@ impl PierApp {
         let box_or_nothing = [None, Some(egui::Id::NULL.with("new conversation text"))];
         let (focus, menu_open) = style::keys_before(ui.ctx());
         let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape)) && box_or_nothing.contains(&focus) && !menu_open;
+        let escaped = escaped && !self.new_page.as_mut().is_some_and(|p| p.preparing.drop_words());
         let (mut act, mut edit_id) = (None, None);
         let ctrl_enter = self.settings.send_with_ctrl_enter;
         if self.new_page.is_none() {
@@ -548,6 +549,7 @@ impl PierApp {
                                 Err(e) => page.problem = Some(e),
                             }
                         }
+                        super::composer::take_words(ui, &mut page.preparing, &mut page.text, box_id);
                         super::composer::look_again(ui, &page.preparing);
                         style::card(ui).inner_margin(super::composer::CARD).show(ui, |ui| {
                             super::composer::pending_row(ui, &mut page.images, &mut page.attached, &mut page.preparing);
@@ -606,9 +608,12 @@ impl PierApp {
                                 menu::under(ui, button, |ui| page.mode = super::status_bar::mode_rows(ui, key).or(page.mode));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let missing = page.not_comparable();
-                                    let ready = page.folder.is_some() && page.making.is_none() && missing.is_none();
+                                    let ready =
+                                        page.folder.is_some() && page.making.is_none() && missing.is_none() && !page.preparing.talking();
                                     let hint = if page.making.is_some() {
                                         "Making the worktree".to_owned()
+                                    } else if page.preparing.talking() {
+                                        "Click the microphone to end the dictation first".to_owned()
                                     } else if ready {
                                         format!("Start ({send_key})")
                                     } else if let (Some(missing), true) = (missing, page.folder.is_some()) {
@@ -618,6 +623,31 @@ impl PierApp {
                                     };
                                     let now = if ready { super::composer::Slot::Send } else { super::composer::Slot::Idle };
                                     start |= (super::composer::slot(ui, now, &hint) || enter) && ready;
+                                    super::composer::mic_button(ui, &mut page.preparing);
+                                    // shortcut: words only; pictures, files and copies would have to be kept until then.
+                                    let not = if page.text.trim().is_empty() {
+                                        Some("Do it later: write something first")
+                                    } else if page.folder.is_none() {
+                                        Some("Do it later: choose a folder first")
+                                    } else if page.against.is_some() {
+                                        Some("Do it later: not while comparing")
+                                    } else if page.has_additions() || page.worktree.is_some() {
+                                        Some("Only words can wait: take out the files or the copy")
+                                    } else {
+                                        None
+                                    };
+                                    let task = || pier::schedule::Task {
+                                        text: page.text.trim().to_owned(),
+                                        folder: page.folder.clone().unwrap_or_default(),
+                                        model: page.model.clone(),
+                                        thinking: page.thinking.clone(),
+                                        preset: page.preset.clone(),
+                                        mode: page.mode.map(str::to_owned),
+                                        ..Default::default()
+                                    };
+                                    if shape.clock && super::schedule_view::clock(ui, not, &mut self.schedule, task).is_some() {
+                                        page.text.clear();
+                                    }
                                     ui.add_space(4.0);
                                     if let (Some((name, l)), Some(to)) = (&against, &mut page.against) {
                                         let button = super::composer::model_button(ui, name, l.as_deref(), shape);
@@ -661,6 +691,14 @@ impl PierApp {
                             if last_time > 1 {
                                 let icon = |ui: &egui::Ui, spot| style::paint_icon(ui, icons::MESSAGE_SQUARE, spot, 14.0, t.dim);
                                 again = suggestion(ui, icon, &format!("Open the {last_time} conversations from last time"), "").clicked();
+                            }
+                            // Above the suggestions: these come a moment later, and would push it from under the pointer.
+                            if let Some((count, when)) = super::schedule_view::coming(&self.schedule) {
+                                let icon = |ui: &egui::Ui, spot| style::paint_icon(ui, icons::CLOCK, spot, 14.0, t.dim);
+                                let words = pier::text::count(count, "scheduled request");
+                                if suggestion(ui, icon, &words, &format!("next {when}")).clicked() {
+                                    super::settings_page::open_at(ui.ctx(), "scheduled");
+                                }
                             }
                             act = suggestions(ui, page.folder.as_deref(), &folders, last);
                             if again {
@@ -747,7 +785,7 @@ impl PierApp {
     }
 
     /// The conversation `page` describes, opened and in front; its message goes once Pi is up.
-    fn open_page(&mut self, page: NewPage, ctx: &egui::Context) {
+    pub(super) fn open_page(&mut self, page: NewPage, ctx: &egui::Context) {
         let Some(folder) = page.folder.clone() else { return };
         // The folder on the page is the one: the preset's own was put there, and may have been changed since.
         let preset = page.preset.clone().map(|p| pier::presets::Preset {

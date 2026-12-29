@@ -96,12 +96,16 @@ pub struct Preparing {
     film: Option<crate::film::Filming>,
     /// The pictures of the last film, given one by one.
     filmed: std::collections::VecDeque<Result<Image, String>>,
+    /// The words being dictated.
+    pub voice: Option<crate::voice::Voice>,
+    /// The message box they go to was on screen at the last frame.
+    pub seen: bool,
 }
 
 impl Default for Preparing {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { left: 0, tx, rx, film: None, filmed: Default::default() }
+        Self { left: 0, tx, rx, film: None, filmed: Default::default(), voice: None, seen: false }
     }
 }
 
@@ -134,9 +138,9 @@ impl Preparing {
         Some(image)
     }
 
-    /// How many are still being made ready, a film for one.
+    /// How many are still being made ready, a film for one, a dictation too.
     pub fn left(&self) -> usize {
-        self.left + self.filmed.len() + usize::from(self.film.is_some())
+        self.left + self.filmed.len() + usize::from(self.film.is_some()) + usize::from(self.talking())
     }
 
     /// Its pictures come once `film` ends; the film under way, if any, is given up.
@@ -147,6 +151,24 @@ impl Preparing {
     /// The film under way, until it was asked to end.
     pub fn filming(&self) -> Option<&crate::film::Filming> {
         self.film.as_ref().filter(|f| !f.stopping())
+    }
+
+    /// Words are being dictated or written.
+    pub fn talking(&self) -> bool {
+        self.voice.as_ref().is_some_and(crate::voice::Voice::talking)
+    }
+
+    /// Before each frame: a microphone listens only while its message box is on screen. What was said is written.
+    pub fn hush_unseen(&mut self) {
+        if let Some(crate::voice::Voice::Talking(t)) = self.voice.as_ref().filter(|_| !self.seen) {
+            t.finish();
+        }
+        self.seen = false;
+    }
+
+    /// Gives up the dictation under way. Says whether there was one.
+    pub fn drop_words(&mut self) -> bool {
+        self.talking() && self.voice.take().is_some()
     }
 
     /// Gives the film up: none of its pictures come.

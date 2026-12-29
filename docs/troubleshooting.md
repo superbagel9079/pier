@@ -6,7 +6,7 @@ This page helps when something does not work: where to look first, how to report
 - [Health](#health)
 - [Diagnostics](#diagnostics)
 - [Send a bug report](#send-a-bug-report)
-- Messages, by moment: [starting Pi](#starting-pi), [sending a message](#sending-a-message), [answers and models](#answers-and-models), [agents](#agents), [approvals](#approvals), [restore points](#restore-points), [find what broke it](#find-what-broke-it), [files](#files), [git](#git), [accounts](#accounts), [browser](#browser), [film](#film), [add-ons](#add-ons), [servers and models](#servers-and-models), [presets](#presets), [updates](#updates), [settings and Pier's files](#settings-and-piers-files)
+- Messages, by moment: [starting Pi](#starting-pi), [sending a message](#sending-a-message), [answers and models](#answers-and-models), [agents](#agents), [approvals](#approvals), [restore points](#restore-points), [find what broke it](#find-what-broke-it), [files](#files), [git](#git), [accounts](#accounts), [browser](#browser), [film](#film), [dictation](#dictation), [add-ons](#add-ons), [servers and models](#servers-and-models), [presets](#presets), [updates](#updates), [settings and Pier's files](#settings-and-piers-files)
 - [Performance and memory](#performance-and-memory)
 - [Known limits](#known-limits)
 
@@ -272,6 +272,21 @@ When git itself refuses, Pier shows git's own first error line. Messages about p
 
 A film ends by itself after 1 minute and keeps the last 5 seconds, in 6 pictures at most.
 
+## Dictation
+
+| Message | What to do |
+|---|---|
+| "No microphone found" | Plug one in, or turn it on in Windows' **Settings** > **System** > **Sound**. |
+| "The microphone gave only silence. …" | Check that it is not muted. In Windows' **Settings** > **Privacy & security** > **Microphone**, let desktop apps use it. |
+| "Another program is using the microphone" | Close the call or the recorder that has it. |
+| "Windows does not give the microphone (error …). …" | Look at the same privacy page. |
+| "Too short: click, speak, then click again" | It is not a button to hold: one click starts, another ends. |
+| "No words heard" | Speak closer, or choose another microphone in Windows' sound settings. |
+| "The download failed: …" | Click the microphone, then **Download**: it goes on from where it was. |
+| "What was downloaded is not the expected file: it was deleted. Try again." | Try again. If it comes back, something on your network changes downloads. |
+| "The dictation's engine needs Microsoft's Visual C++ Redistributable (x64), …" | Install it from Microsoft's site. |
+| "The dictation's engine failed: …" | Read the line in Diagnostics. Delete `%LOCALAPPDATA%\pier\voice` to download it again. |
+
 ## Add-ons
 
 | Message | What to do |
@@ -345,8 +360,8 @@ When you close Pier with a file not saved, or with a message that could not be k
 
 ## Performance and memory
 
-- **Which memory is Pier's.** In the Task Manager, each open conversation also has a Pi (Node), and the browser has its own WebView2 processes. The project's README gives about 215 MB for Pier alone at rest with DirectX 12, and about 90 MB with OpenGL. Each conversation's Pi comes on top.
-- **To use less**, close the conversations you do not use: each one stops its Pi and its MCP servers. Close the browser tabs. **Renderer: OpenGL** also uses less, but froze one PC when its window was resized.
+- **Which memory is Pier's.** In the Task Manager, each open conversation also has a Pi (Node), and the browser has its own WebView2 processes. Pier alone takes about 100 MB at rest with DirectX 12, most of it for the graphics driver. Each conversation's Pi comes on top, about 100 MB, and [goes after 10 minutes without use](conversations.md#conversations-at-rest).
+- **To use less**, close the conversations started with a preset and the programs Pi left running: these do not go to rest. Close the browser tabs. **Renderer: OpenGL** also uses less, but froze one PC when its window was resized.
 - **If scrolling is not smooth**, turn on **Settings** > **System** > **Diagnostics** > **Frame meter** and look at the number while you scroll. Then, in **Appearance**, turn off **Drift**, choose the backdrop style **Off**, or set **Animations** to **Off**. A frame that takes more than 50 ms is written in the log, source `frames`.
 - **If the window is blank, flickers or freezes**, start Pier once with OpenGL. In PowerShell, in the folder of `pier.exe`:
 
@@ -358,6 +373,8 @@ When you close Pier with a file not saved, or with a message that could not be k
 - **"DirectX 12 did not start (…): OpenGL instead"** in the log: Pier changed by itself. Update the graphics driver.
 - **If sending takes long**, "Saving a restore point before sending…" shows. A big folder without a `.gitignore` is slow to save.
 - **If the letters look grey or soft**, see **Sharp text** in [Settings](settings.md#text).
+
+- **A program you have just installed is not seen by Pi.** Windows gives its place to programs started afterwards: close Pier and open it again.
 
 ## Known limits
 

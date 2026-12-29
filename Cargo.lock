@@ -3369,6 +3369,7 @@ dependencies = [
  "egui_kittest",
  "flate2",
  "image",
+ "memmap2",
  "png 0.18.1",
  "pulldown-cmark",
  "raw-window-handle",

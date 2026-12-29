@@ -964,6 +964,31 @@ for (const answer of [true, false]) {
 }
 check((await agents(scout("ask"))).content[0].text === "answered false", "an agent's request nobody can see is refused");
 
+// The programs of this PC, said to the model: those there, those not, and not the Store's false `python3`.
+{
+  const root = mkdtempSync(join(tmpdir(), "pier-programs-"));
+  const [tools, store] = ["tools", "store"].map((d) => join(root, d));
+  for (const d of [tools, store]) mkdirSync(d);
+  for (const f of ["node.exe", "npm.cmd", "Cargo.exe", "uv.exe"]) writeFileSync(join(tools, f), "");
+  const redirector = join(store, "AppInstallerPythonRedirector.exe");
+  mkdirSync(redirector);
+  for (const f of ["python.exe", "python3.exe"]) symlinkSync(redirector, join(store, f), "junction");
+  const none = await mod.programs(`${store};${tools};${join(root, "nowhere")}`);
+  check(none.startsWith("Programs on this PC: node, npm, cargo, uv. Not found: python, git, "), "programs: what is there, and not the Store's python");
+  writeFileSync(join(tools, "python.exe"), "");
+  const some = await mod.programs(`"${tools}";${store}`);
+  check(some.startsWith("Programs on this PC: python (not python3), node,") && !some.includes("Not found: python"), "programs: python, by the name that runs");
+  if (process.platform === "win32") {
+    const event = { systemPromptOptions: { sections: {} } };
+    // On a busy PC it comes later than Pi waits: with a message after.
+    for (const start = Date.now(); !event.systemPromptOptions.sections["pier-programs"] && Date.now() - start < 60_000; await new Promise((r) => setTimeout(r, 50)))
+      for (const fn of every.before_agent_start) await fn(event, {});
+    check(event.systemPromptOptions.sections["pier-programs"]?.includes("node"), "programs: said to the model");
+    console.log(event.systemPromptOptions.sections["pier-programs"]);
+  }
+  rmSync(root, { recursive: true, force: true });
+}
+
 // The spending limits: Pi asks before the request that comes after, the agents ask through it, and a day counts them all.
 {
   const paid = (cost) => ({ type: "message", message: { role: "assistant", usage: { cost: { total: cost } } } });

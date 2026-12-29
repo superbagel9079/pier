@@ -14,9 +14,10 @@ use pier::settings::{
 
 /// Every page: key, title, icon, and a line on what it is when its title is not enough. Those that share an entry of the
 /// menu (`NAV`) are its tabs, or parts of one page.
-pub(super) const PAGES: [(&str, &str, icons::Icon, &str); 17] = [
+pub(super) const PAGES: [(&str, &str, icons::Icon, &str); 18] = [
     ("appearance", "Appearance", icons::PALETTE, ""),
     ("conversations", "Conversations", icons::MESSAGE_SQUARE, ""),
+    ("scheduled", "Scheduled", icons::CLOCK, ""),
     ("notifications", "Notifications", icons::BELL, ""),
     ("restore", "Restore points", icons::HISTORY, ""),
     ("approvals", "Approvals", icons::SHIELD, ""),
@@ -39,9 +40,10 @@ pub(super) const PAGES: [(&str, &str, icons::Icon, &str); 17] = [
     ("advanced", "Advanced", icons::SETTINGS, ""),
 ];
 /// The menu: title, icon, the pages under it (the first is where it opens); an empty title is a gap.
-const NAV: [(&str, icons::Icon, &[&str]); 11] = [
+const NAV: [(&str, icons::Icon, &[&str]); 12] = [
     ("Appearance", icons::PALETTE, &["appearance"]),
     ("Conversations", icons::MESSAGE_SQUARE, &["conversations"]),
+    ("Scheduled", icons::CLOCK, &["scheduled"]),
     ("Approvals", icons::SHIELD, &["approvals"]),
     ("", icons::X, &[]),
     ("Projects", icons::FOLDER, &["projects", "everywhere"]),
@@ -196,11 +198,12 @@ impl PierApp {
         let waiting = self.ws.tabs.iter().position(|t| !t.t.approvals().is_empty());
         let mut go_to_it = false;
         let error_shown = self.settings_error.clone();
-        let PierApp { settings: s, settings_error: error, ws, history, .. } = self;
+        let PierApp { settings: s, settings_error: error, ws, history, schedule, .. } = self;
         let projects = history.projects.get_or_insert_with(|| pier::projects::Projects::load_folded(pier::projects::path()));
         let mut action = None;
         let mut go = None;
         let mut reopen = None;
+        let mut run = None;
         let folders = super::projects_page::listed(ws, projects);
         egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 32, right: 32, top: 26, bottom: 0 })).show(ui, |ui| {
             super::motion::section(ui, page_id().with("waiting"), waiting.is_some(), false, |ui| {
@@ -254,6 +257,7 @@ impl PierApp {
                             },
                             "health" => go = super::health_page::show(ui, ws).or(go),
                             "accounts" => super::accounts_page::show(ui),
+                            "scheduled" => run = super::schedule_view::show(ui, schedule),
                             "spending" => {
                                 reopen = super::spending_page::show(ui);
                                 style::section(ui, "Limits", true);
@@ -314,6 +318,12 @@ impl PierApp {
 
         if let Some((folder, file)) = reopen {
             self.ws.open(&folder, pier::workspace::Launch::Resume(&file), super::waker(ui.ctx()));
+            self.show_tab(self.ws.active);
+            close = true;
+        }
+
+        if let Some(task) = run {
+            self.start_task(task, ui.ctx());
             self.show_tab(self.ws.active);
             close = true;
         }

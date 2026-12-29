@@ -127,11 +127,11 @@ One rule: **all logic goes into the core, with a test; `src/app` only draws and 
 | `src/pi/` | Talking to Pi. `process.rs`: starting it, its threads, its end. `protocol.rs`: the messages. `sessions.rs`: conversations on disk. `config.rs`, `models.rs`: Pi's own files. |
 | `src/session/` | The model of a conversation. `transcript/`: what Pi says, and `approvals.rs`, the queue of requests. `state.rs`, `agents.rs`, `journal.rs`, `diff.rs`. |
 | `src/workspace/` | The open conversations. `tab/`: one Pi, its restore points and the project's check (`check.rs`). `browser.rs`: the list of saved conversations and their search (not the web browser). |
-| `src/checkpoint.rs`, `src/find.rs` | Restore points; the search for the message that broke the project |
+| `src/checkpoint.rs`, `src/find.rs`, `src/review.rs` | Restore points; the search for the message that broke the project; the review before a commit |
 | `src/git.rs`, `src/forge.rs` | The project's repository and copies; the accounts on forges |
-| `src/addons.rs`, `src/roles.rs`, `src/presets.rs`, `src/allowlist.rs` | Skills, servers and packages; roles; presets; allowed commands |
+| `src/addons.rs`, `src/roles.rs`, `src/presets.rs`, `src/allowlist.rs`, `src/schedule.rs` | Skills, servers and packages; roles; presets; allowed commands; requests to start later |
 | `src/settings.rs`, `src/projects.rs`, `src/recent.rs`, `src/archive.rs`, `src/left.rs` | What the user chose or left, each in its file |
-| `src/attach.rs`, `src/film.rs`, `src/film/`, `src/complete.rs` | Pictures and files, films, completion after `/` and `@` |
+| `src/attach.rs`, `src/film.rs`, `src/film/`, `src/voice.rs`, `src/complete.rs` | Pictures and files, films, dictation, completion after `/` and `@` |
 | `src/spending.rs` | What the conversations cost, read from Pi's files |
 | `src/updates.rs`, `src/diag.rs`, `src/awake.rs` | Updates, logs, keeping the PC awake |
 | `src/document/` | Word, Excel, PowerPoint and PDF files, read as text and made from Markdown (`source.rs`): `word.rs`, `sheet.rs`, `slides.rs`, `pdf.rs`. The approvals extension uses it through `pier document`. `src/app/document_view.rs` shows these files in the window: Excel and PowerPoint are drawn by egui (`sheet_view.rs`, `slides_view.rs`), a PDF by Edge's reader and Word by WebView2 (`paper.rs`). For Word, `page.rs` turns the file into a web page, `page.js` lays it out in pages and takes the typing, and `page.rs` writes what changed back into the file. |
@@ -267,6 +267,7 @@ The reason for each is written beside it in `Cargo.toml`. A new one needs a reas
 | Crate | Use |
 |---|---|
 | `eframe`, `egui_extras` | The window and the interface (egui 0.37) |
+| `memmap2` | Windows' fonts, read where Windows has them instead of copied (15 MB). |
 | `wgpu` | Drawing with DirectX 12 only: each other backend would load its driver at start. OpenGL comes from eframe's `glow`. |
 | `resvg`, `image`, `png` | Icons, the backdrop picture, pictures pasted |
 | `pulldown-cmark` | Reads the Markdown of Pi's answers. Pier draws them itself. |

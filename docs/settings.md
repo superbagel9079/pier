@@ -5,6 +5,7 @@ This page lists every setting of Pier: what it does, its choices, its default, a
 - [Open, search and leave Settings](#open-search-and-leave-settings)
 - [Appearance](#appearance)
 - [Conversations](#conversations)
+- [Scheduled](#scheduled)
 - [Approvals](#approvals)
 - [Projects](#projects)
 - [Models](#models)
@@ -102,6 +103,10 @@ With **Wallpaper**, a grey picture gives no colour. Pier then keeps the theme's 
 | **When Pi finishes** | On, off | On | The taskbar button flashes. A Windows notification shows too when Pier is not in front. | `flashWhenDone` |
 | **When a request waits** | On, off | On | The same, when Pi needs an answer from you. | `flashWhenApproval` |
 | **Keep the PC awake while Pi works** | On, off | On | Windows does not go to sleep during a run. The screen may still turn off. When all the work waits for your answer, the PC may sleep; while another agent still works, it does not. | `keepAwake` |
+
+## Scheduled
+
+The requests that start by themselves at an hour you chose, with **Run now**, **Pause** and **Delete**. See [Do it later](conversations.md#do-it-later). They are kept in `schedule.json`, not in the settings file.
 
 ## Approvals
 

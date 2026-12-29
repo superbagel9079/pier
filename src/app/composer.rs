@@ -8,6 +8,7 @@ use eframe::egui::{self, RichText};
 use pier::attach::Image;
 use pier::complete::{self, SHOWN_MAX};
 use pier::session::state::State;
+use pier::voice::Voice;
 use pier::workspace::Tab;
 
 /// What a palette line puts in the editor.
@@ -80,11 +81,12 @@ pub(super) fn escape_list(ctx: &egui::Context, tab: &Tab) -> bool {
 }
 
 /// `ctrl_enter`: Ctrl+Enter sends and Enter makes a new line (setting). `active`: what is pasted or dropped is for it.
-pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
+pub(super) fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool, schedule: &mut super::schedule_view::Schedule) {
     if active {
         take_images(tab, ui);
     }
     let editor_id = editor_id(tab.id);
+    take_words(ui, &mut tab.preparing, &mut tab.input, editor_id);
 
     // One palette at a time: commands while the editor starts with `/`, files while it ends with `@partial`.
     let commands = complete::commands(tab.t.commands(), &tab.input);
@@ -201,6 +203,10 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool) {
                                 send |= slot(ui, if alive { Slot::Send } else { Slot::Idle }, &hint);
                             } else {
                                 send |= slot(ui, if alive && !empty { Slot::Send } else { Slot::Idle }, &format!("Send ({send_key})"));
+                            }
+                            mic_button(ui, &mut tab.preparing);
+                            if shape.clock {
+                                do_later(tab, ui, schedule);
                             }
                             ui.add_space(4.0);
                             if shape.ring {
@@ -320,10 +326,11 @@ pub(super) fn controls(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// What the controls keep in the room they have: as it narrows go the context ring, the carets, the thinking level,
-/// then the mode's word (a shield stays). The model's name never goes.
+/// then the clock and the mode's word (a shield stays). The model's name never goes.
 #[derive(Clone, Copy)]
 pub(super) struct Shape {
     pub(super) ring: bool,
+    pub(super) clock: bool,
     carets: bool,
     level: bool,
     words: bool,
@@ -352,10 +359,10 @@ pub(super) fn shape(ui: &egui::Ui, words: [&str; 3], queue: bool) -> Shape {
 
 fn fitting(room: f32, mode: f32, model: f32, level: f32, queue: f32) -> Shape {
     let shape = |n: u8| {
-        let mut s = Shape { ring: n < 1, carets: n < 2, level: n < 3, words: n < 4, model: 0.0 };
+        let mut s = Shape { ring: n < 1, carets: n < 2, level: n < 3, clock: n < 4, words: n < 4, model: 0.0 };
         let caret = if s.carets { CARET } else { 0.0 };
-        // The + and the send button, their gaps, and each button's padding.
-        let others = 28.0 + 28.0 + 14.0 + queue + if s.ring { 24.0 } else { 0.0 };
+        // The +, the send button and the microphone, their gaps, and each button's padding.
+        let others = 28.0 + 28.0 + 38.0 + 14.0 + queue + if s.ring { 24.0 } else { 0.0 } + if s.clock { 30.0 } else { 0.0 };
         let mode = if s.words { mode + 16.0 + caret } else { 28.0 };
         s.model = (room - others - mode - 16.0 - caret).max(0.0);
         s
@@ -460,7 +467,7 @@ fn take_images(tab: &mut Tab, ui: &egui::Ui) {
 /// window being filmed, a game perhaps, which needs the graphics card more. Coming back shows it at once.
 pub(super) fn look_again(ui: &egui::Ui, preparing: &pier::attach::Preparing) {
     let away = preparing.filming().is_some() && !ui.input(|i| i.focused);
-    if preparing.left() > 0 {
+    if preparing.left() > 0 || preparing.voice.as_ref().is_some_and(Voice::moves) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if away { 1000 } else { 50 }));
     }
 }
@@ -474,7 +481,8 @@ pub(super) fn pending_row(
     preparing: &mut pier::attach::Preparing,
 ) {
     film_line(ui, preparing);
-    let waiting = preparing.left() > usize::from(preparing.filming().is_some());
+    voice_line(ui, preparing);
+    let waiting = preparing.left() > usize::from(preparing.filming().is_some()) + usize::from(preparing.talking());
     if images.is_empty() && attached.is_empty() && !waiting {
         return;
     }
@@ -517,6 +525,127 @@ pub(super) fn pending_row(
     });
     if let Some(i) = remove {
         images.remove(i);
+    }
+    ui.add_space(4.0);
+}
+
+/// The clock: what is written starts at its hour, in a new conversation set as this one.
+fn do_later(tab: &mut Tab, ui: &mut egui::Ui, schedule: &mut super::schedule_view::Schedule) {
+    let not = if tab.input.trim().is_empty() {
+        Some("Do it later: write something first")
+    } else if tab.has_additions() {
+        Some("Only words can wait: take out the files")
+    } else if tab.mode().is_none() {
+        Some("Do it later: wait for Pi to be ready")
+    } else {
+        None
+    };
+    let mode = |label: &str| pier::session::transcript::MODES.iter().find(|m| m.1 == label).map(|m| m.0.to_owned());
+    let task = || pier::schedule::Task {
+        text: tab.input.trim().to_owned(),
+        folder: tab.folder.clone(),
+        model: tab.t.model().filter(|m| m.id != "unknown").map(|m| m.key()),
+        thinking: tab.t.thinking().map(str::to_owned),
+        mode: tab.mode().and_then(mode),
+        ..Default::default()
+    };
+    if let Some(when) = super::schedule_view::clock(ui, not, schedule, task) {
+        tab.input.clear();
+        tab.t.notice(format!("Starts {when}, in a new conversation. See Settings, Scheduled."));
+    }
+}
+
+/// The microphone: a click listens, another ends it and writes what was said.
+pub(super) fn mic_button(ui: &mut egui::Ui, preparing: &mut pier::attach::Preparing) {
+    ui.add_space(8.0); // apart from the send button: a click beside one is not for the other
+    let listening = matches!(&preparing.voice, Some(Voice::Talking(t)) if t.listening());
+    let tip = if listening { "Stop, and write it" } else { "Dictate" };
+    if style::icon_button(ui, icons::MIC, tip, listening).clicked() {
+        match &preparing.voice {
+            Some(Voice::Talking(t)) => t.finish(),
+            Some(Voice::Getting(_)) => {}
+            _ => preparing.voice = Some(Voice::start()),
+        }
+    }
+}
+
+/// The words dictated, once written, go in `input` where the caret is (at its end if it never had one).
+pub(super) fn take_words(ui: &egui::Ui, preparing: &mut pier::attach::Preparing, input: &mut String, editor: egui::Id) {
+    preparing.seen = true;
+    let Some(words) = preparing.voice.as_mut().and_then(Voice::step) else { return };
+    preparing.voice = None;
+    let state = egui::TextEdit::load_state(ui.ctx(), editor);
+    let all = input.chars().count();
+    let caret = state.as_ref().and_then(|s| s.cursor.char_range()).map_or(all, |r| r.primary.index.0.min(all));
+    let (at, end) = put_words(input, caret, &words);
+    let mut state = state.unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at + end))));
+    state.store(ui.ctx(), editor);
+    ui.memory_mut(|m| m.request_focus(editor));
+}
+
+/// Puts `words` in `input` at the character `caret`, apart from what is around: where they start, and their length.
+fn put_words(input: &mut String, caret: usize, words: &str) -> (usize, usize) {
+    let at = input.char_indices().nth(caret).map_or(input.len(), |(i, _)| i);
+    let apart = |c: Option<char>| if c.is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
+    let put = format!("{}{words}{}", apart(input[..at].chars().next_back()), apart(input[at..].chars().next()));
+    input.insert_str(at, &put);
+    (caret, put.chars().count())
+}
+
+/// Where the dictation is: the download to agree to, what the microphone hears, the writing, or why it did not work.
+fn voice_line(ui: &mut egui::Ui, preparing: &mut pier::attach::Preparing) {
+    let Some(voice) = &preparing.voice else { return };
+    let t = style::theme(ui);
+    let size = pier::text::size(pier::voice::SIZE);
+    let (words, wrong) = match voice {
+        Voice::Ask => {
+            (format!("Dictation works on this PC: nothing you say is sent. It needs a download, once: {size}, 700 MB on the disk."), false)
+        }
+        Voice::Getting(g) if g.share() < 1.0 => (format!("Downloading {size} · {:.0} %", g.share() * 100.0), false),
+        Voice::Getting(_) => ("Unpacking, about a minute…".to_owned(), false),
+        Voice::Ready => ("Ready: click the microphone, and speak".to_owned(), false),
+        Voice::Talking(l) if l.listening() => (format!("Listening · {} s", l.since.elapsed().as_secs()), false),
+        Voice::Talking(_) => ("Writing…".to_owned(), false),
+        Voice::Failed(why) => (why.clone(), true),
+    };
+    let level = match voice {
+        Voice::Talking(l) if l.listening() => Some(l.level()),
+        _ => None,
+    };
+    let (ask, busy) = (matches!(voice, Voice::Ask), voice.moves() && level.is_none());
+    let (mut gone, mut get) = (false, false);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let right = if ask { 28.0 + 8.0 + 90.0 } else { 28.0 };
+        let (spot, _) = ui.allocate_exact_size(egui::vec2(16.0, 28.0), egui::Sense::hover());
+        if busy {
+            style::spinner(ui, spot, 14.0, t.dim);
+        } else {
+            style::paint_icon(ui, icons::MIC, spot, 16.0, if wrong { t.red } else { t.accent });
+        }
+        // What it hears moves: a microphone that is off is seen at once.
+        if let Some(level) = level {
+            let (bar, _) = ui.allocate_exact_size(egui::vec2(48.0, 28.0), egui::Sense::hover());
+            let bar = egui::Rect::from_center_size(bar.center(), egui::vec2(48.0, 4.0));
+            ui.painter().rect_filled(bar, 2, t.wash(0.12));
+            let heard = egui::Rect::from_min_size(bar.min, egui::vec2(48.0 * level.sqrt().min(1.0), 4.0));
+            ui.painter().rect_filled(heard, 2, t.accent);
+        }
+        let room = (ui.available_width() - right - 8.0).max(40.0);
+        ui.allocate_ui(egui::vec2(room, 28.0), |ui| {
+            ui.set_width(room);
+            ui.add(egui::Label::new(RichText::new(words).color(if wrong { t.red } else { t.fg })).wrap());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            gone = style::icon_button(ui, icons::X, if busy || level.is_some() { "Give up" } else { "Close" }, false).clicked();
+            get = ask && ui.add(style::button(ui, "Download")).clicked();
+        });
+    });
+    if get {
+        preparing.voice = Some(Voice::Getting(pier::voice::Getting::start()));
+    } else if gone {
+        preparing.voice = None;
     }
     ui.add_space(4.0);
 }
@@ -796,6 +925,6 @@ mod tests {
             left = kept;
         }
         assert_eq!(at(0.0), [false; 4]);
-        assert_eq!(at(245.0), [false, false, false, true], "the mode's word is the last to go");
+        assert_eq!(at(313.0), [false, false, false, true], "the mode's word is the last to go");
     }
 }

@@ -1,6 +1,6 @@
 # The message box
 
-This page covers the box where you write to Pi: sending, writing while Pi works, adding files, images, a film of a window or a browser page, and choosing the mode and the model.
+This page covers the box where you write to Pi: sending, writing while Pi works, dictating, adding files, images, a film of a window or a browser page, and choosing the mode and the model.
 
 - [Write and send](#write-and-send)
 - [Write while Pi works](#write-while-pi-works)
@@ -11,6 +11,8 @@ This page covers the box where you write to Pi: sending, writing while Pi works,
 - [Images](#images)
 - [Files and folders](#files-and-folders)
 - [Film a window](#film-a-window)
+- [Dictate](#dictate)
+- [Do it later](#do-it-later)
 - [Add a browser page](#add-a-browser-page)
 - [Mode](#mode)
 - [Model and thinking](#model-and-thinking)
@@ -156,6 +158,30 @@ Limits:
 
 The model must read images, as for any image.
 
+## Dictate
+
+1. Click the microphone, beside the arrow that sends. The line above your text says **Listening**, and its bar moves with your voice.
+2. Speak.
+3. Click the microphone again. After a few seconds, the words are in the box, where your cursor was. Nothing is sent: read them, correct them, then send.
+
+Escape, or × (**Give up**), throws the dictation away.
+
+The first time, Pier asks before it downloads what it needs: 492 MB, then 700 MB on the disk. Click **Download**, and go on working in the meantime. If you stop the download, the next one starts where it was.
+
+Good to know:
+
+- Your voice stays on your PC. It is turned into words there, by a model named Parakeet v3, and costs nothing. The sound is deleted right after.
+- It finds the language by itself, among 25 of Europe, English and French included. The commas and the capitals come with the words.
+- A dictation ends by itself after 2 minutes, and also when you go to another conversation or page, or minimize Pier. What you said is written.
+- The writing takes 3 seconds for a sentence and about 13 for 2 minutes on a recent PC. It uses 1 to 2 GB of memory during that time, and none the rest of the time.
+- The microphone is the one chosen in Windows' sound settings.
+
+If a message shows instead of your words, see [Dictation](troubleshooting.md#dictation).
+
+## Do it later
+
+The clock beside the microphone starts what you wrote at an hour you choose, in a new conversation. See [Do it later](conversations.md#do-it-later). In a very narrow box it is hidden.
+
 ## Add a browser page
 
 When a page is open in Pier's browser, click **Add this page to the message** in its bar (the paper clip). Its address and its size go in the box of the active conversation, after what you had written. Write your remark after them. The crosshair beside it adds one part of the page, that you click. See [Show a page to Pi](browser.md#show-a-page-to-pi).
@@ -215,6 +241,7 @@ Pier keeps your message in the box and says why:
 |---|---|
 | **Not sent: Pi is not ready yet.** | Wait until **Starting Pi…** is gone |
 | **Not sent yet: an image is still being prepared. Send again in a moment.** | Wait, or stop the film in progress |
+| **Not sent yet: a dictation is going on. Click the microphone to end it.** | End it, read what was written, then send |
 | **Not sent yet: Pi is making a summary. Send again when it is done.** | Wait for the notice "Summary made" |
 | **Not sent yet: Pi is still stopping. Send again in a moment.** | Send again. This lasts 10 seconds at most after Stop |
 | **Not sent:** and a model, **does not read images. Remove them or pick another model.** | Do one or the other, or set a **Vision** role and use [Auto](models-and-agents.md#roles-and-auto) |
@@ -231,5 +258,5 @@ If the model or its provider fails after the message was sent, see [Errors, and 
 
 - 10 MB for each image. There is no limit in Pier on how many you add, but your model has one.
 - Images that wait to be sent are lost if you close Pier. It asks first.
-- There is no dictation and no history of your past messages in the box. To take a message again, use [Fork from here](conversations.md#fork-a-conversation).
+- There is no history of your past messages in the box. To take a message again, use [Fork from here](conversations.md#fork-a-conversation).
 - In a narrow window, the box hides first the ring, then the small arrows of its buttons, the thinking level, and the word of the mode: a shield stays in its place.

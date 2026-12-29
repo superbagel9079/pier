@@ -216,7 +216,7 @@ fn width_key(ui: &egui::Ui) -> egui::Id {
 }
 
 /// A row says how wide it would like the menu (without the card's margin).
-fn want_width(ui: &egui::Ui, width: f32) {
+pub fn want_width(ui: &egui::Ui, width: f32) {
     let key = width_key(ui);
     ui.data_mut(|d| {
         let w = d.get_temp_mut_or_default::<Width>(key);

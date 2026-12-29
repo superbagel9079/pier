@@ -3,6 +3,8 @@
 This page covers a conversation from its start to its end: starting one, reading it, finding it again, and setting it aside. What you write and how you send it is in [The message box](message-box.md).
 
 - [The New conversation page](#the-new-conversation-page)
+- [Do it later](#do-it-later)
+- [Conversations at rest](#conversations-at-rest)
 - [Tabs](#tabs)
 - [Panes: several conversations at once](#panes-several-conversations-at-once)
 - [The left column](#the-left-column)
@@ -85,12 +87,44 @@ While the box is empty, Pier proposes what makes sense at that moment:
 | **Review what is not committed** | The project has files not committed | Writes a message to that effect in the box |
 | **Explain the last commit** | Everything is committed | The same |
 | **Explain how this project is organised** | The folder has no saved conversation | The same |
+| **N scheduled requests** | [Requests wait for their hour](#do-it-later) | Opens their list |
 
 An idea that writes a message does not send it: you can change it first.
 
 ### Leave the page
 
 Press Escape, press Ctrl+W, or click another tab. The page closes only if a conversation is open to go back to. What you wrote and what you chose come back the next time you open the page. After a restart of Pier, only the text and the folder do.
+
+## Do it later
+
+A request can start by itself at an hour you choose, once or again and again.
+
+1. Write the request, on the New conversation page or in an open conversation.
+2. Click the clock beside the microphone (**Do it later**).
+3. Write the time (`18:00`, `18h30` or `9`) and pick **Once**, **Every day**, **Monday to Friday** or **Every week**. For **Once** and **Every week**, pick the day too.
+4. Click **Schedule**. The menu says when it starts first.
+
+**Settings** > **Scheduled** lists them. There you can start one now, pause it or delete it. To change one, delete it and schedule it again.
+
+When the time comes, Pier starts a new conversation behind the one you read, with the folder, the model and the mode of the box you wrote in. You are called back when it ends, as for any other.
+
+Good to know:
+
+- **Pier must be open and the PC on.** Pier does not wake the PC. A request up to an hour late still starts; later than that, it does not, and **Scheduled** says so. One that repeats goes on at its next time.
+- Each start is a request paid as if you had sent it. A [spending limit](models-and-agents.md#set-a-limit) holds there too.
+- The mode you chose applies. In **Supervised**, what needs your approval waits for you: for work while you are away, **Plan** reads without changing anything.
+- Only words can wait: not pictures, added files or a new worktree.
+- The time is the one on your PC's clock: 9:00 stays 9:00 when summer time comes.
+
+## Conversations at rest
+
+A conversation you have not looked at for 10 minutes, and where Pi has nothing to do, gives back the memory of its Pi: about 100 MB, more with MCP servers. Nothing changes on screen. When you come back to it, Pi starts again in about a second, with the same model, mode and history. You can write meanwhile.
+
+Pier leaves Pi running when stopping it would lose something:
+
+- it works, waits for an answer from you, or a check or a search is under way;
+- a program that a command started still runs, a web server for instance;
+- the conversation is not saved yet, or was started with a [preset](models-and-agents.md#presets).
 
 ## Tabs
 

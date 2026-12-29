@@ -319,6 +319,7 @@ pub(super) fn view(ui: &mut egui::Ui, ws: &Workspace, files: &[FilePage], tab: &
         if n > 0 {
             ui.add_space(6.0);
             commit_line(ui, folder, &repo, busy, enabled);
+            super::review_view::part(ui, tab, &repo, busy);
         }
     });
 
@@ -476,6 +477,7 @@ fn commit_line(ui: &mut egui::Ui, folder: &Path, repo: &Repo, busy: bool, free: 
         let (ctx, root, message) = (ui.ctx().clone(), repo.root.clone(), message.trim().to_owned());
         start(ui.ctx(), folder, "Commit", move || {
             let done = git::commit_all(&root, &message)?;
+            super::review_view::forget(&root);
             ctx.data_mut(|d| d.remove::<String>(id));
             Ok(done)
         });

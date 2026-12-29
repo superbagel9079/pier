@@ -1,7 +1,7 @@
 //! Session presets: a name plus Pi launch options, read from `%APPDATA%\pier\presets.json`.
 
 use crate::pi::config::THINKING;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Written on first "Edit presets…", so the file has a shape to copy.
@@ -19,7 +19,7 @@ const STARTER: &str = r#"[
 ]
 "#;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Preset {
     pub name: String,

@@ -456,6 +456,7 @@ Open **Settings**, then **Spending**. Or click the ring, then **See what everyth
 
 Good to know:
 
+- The reviews of your changes are in the totals, the projects and the models, not in the list of conversations.
 - Pier counts from the conversations Pi keeps on your computer: those from before are there too, and no model is asked. A conversation you deleted is no longer counted.
 - A fork holds a copy of the conversation it comes from. That part is counted once, for the first one.
 - What agents cost is counted for the conversation that called them, and for the model each one used.
@@ -478,6 +479,7 @@ The change holds at once, in the conversations already open too.
 
 Good to know:
 
+- A [review of your changes](git.md#review-the-changes-first) counts in the day, and does not start once the day's limit is reached. The limit of a conversation does not see it.
 - The request under way always ends, so the cost can go a little past the limit. With several agents at work, each may end its own.
 - The agents' cost counts, and they wait too. One card asks for all of them.
 - The day is your computer's, from midnight. It counts what Pi's conversations in Pier cost, not Pi in a terminal.

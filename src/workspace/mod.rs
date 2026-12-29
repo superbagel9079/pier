@@ -17,7 +17,10 @@ use crate::session::state::{Attention, State};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long a conversation is left before its Pi is stopped.
+const REST: Duration = Duration::from_secs(600);
 
 /// All open tabs, the active one, and the recent project folders.
 pub struct Workspace {
@@ -274,6 +277,33 @@ impl Workspace {
             tab.step_check(crate::projects::check_of);
         }
         self.browser.poll();
+    }
+
+    /// Conversations not on screen (`shown`: those that are, by id) for `REST` give back the memory of their Pi, about
+    /// 100 MB each and more with MCP servers; it starts again when they are shown, or have something to tell it. Returns
+    /// when to look again.
+    pub fn rest(&mut self, shown: &[u64], now: Instant) -> Option<Duration> {
+        let mut again = None;
+        for tab in &mut self.tabs {
+            let on = shown.contains(&tab.id);
+            if on || tab.busy() {
+                tab.used = now;
+            }
+            if tab.asleep() {
+                if on || !tab.late.is_empty() {
+                    tab.wake_up(&self.pi_args);
+                    if tab.asleep() {
+                        again = Some(Duration::from_millis(50)); // its last Pi is still stopping
+                    }
+                }
+            } else if now.saturating_duration_since(tab.used) >= REST {
+                tab.used = now; // not possible now: looked at again later
+                tab.sleep();
+            } else if !on {
+                again = again.or(Some(REST / 10));
+            }
+        }
+        again
     }
 
     /// Tab `i`'s message as it is written now, kept for when its conversation is opened again.
@@ -729,5 +759,57 @@ mod tests {
         std::fs::remove_dir_all(sessions::dir_for(&root)).unwrap();
         std::fs::remove_dir_all(sessions::dir_for(&other)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Left for a while, a conversation gives its Pi's memory back; shown again, it goes on as it was. A real Pi and a
+    /// pretend model: nothing is paid.
+    #[test]
+    #[ignore = "needs Pi, a pretend model server and folders of its own: PI_CODING_AGENT_DIR, APPDATA, PIER_WORK"]
+    fn a_real_pi_sleeps_and_wakes() {
+        crate::diag::memory_only();
+        let work = PathBuf::from(std::env::var_os("PIER_WORK").unwrap());
+        let mut w = Workspace::new(vec!["--model".into(), "fake/fake-1".into()], work.join("../recent.json"));
+        w.open(&work, Launch::New, || {});
+        let until = |w: &mut Workspace, what: &str, ok: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !ok(&w.tabs[0]) {
+                assert!(start.elapsed().as_secs() < 20, "{what}: {:?}", w.tabs[0].t.entries().last().map(|e| &e.text));
+                w.update(Instant::now());
+                w.flush();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let later = || Instant::now() + REST + Duration::from_secs(1);
+        until(&mut w, "ready", &|t| t.mode() == Some("Supervised"));
+        assert!(w.rest(&[], later()).is_none() && !w.tabs[0].asleep(), "nothing saved yet: it stays");
+        w.tabs[0].set_mode("plan");
+        until(&mut w, "plan", &|t| t.mode() == Some("Plan"));
+        w.tabs[0].input = "hello".into();
+        w.tabs[0].submit();
+        until(&mut w, "first answer", &|t| t.t.state() == State::Completed && t.canonical_file().is_some() && !t.checking());
+        let (said, file) = (w.tabs[0].t.entries().len(), w.tabs[0].canonical_file().cloned());
+
+        let id = w.tabs[0].id;
+        w.rest(&[id], later());
+        assert!(!w.tabs[0].asleep(), "on screen");
+        w.tabs[0].used = Instant::now();
+        w.rest(&[], later());
+        assert!(w.tabs[0].asleep());
+        assert_eq!(w.tabs[0].t.entries().len(), said, "it stays as it is on screen");
+        // A name given from the list wakes it.
+        w.tabs[0].rename("A new name");
+        let start = Instant::now();
+        while w.tabs[0].asleep() {
+            w.rest(&[], Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        until(&mut w, "awake", &|t| t.mode() == Some("Plan") && t.title() == "A new name");
+        println!("awake in {:?}", start.elapsed());
+        assert_eq!((w.tabs[0].t.entries().len(), w.tabs[0].canonical_file().cloned()), (said, file));
+        assert_eq!(w.tabs[0].t.model().map(|m| m.key()).as_deref(), Some("fake/fake-1"));
+        w.tabs[0].input = "again".into();
+        w.tabs[0].submit();
+        until(&mut w, "second answer", &|t| t.t.state() == State::Completed && t.t.entries().len() > said + 1);
+        assert!(w.tabs[0].t.entries().iter().all(|e| e.kind != crate::session::transcript::Kind::Error));
     }
 }
