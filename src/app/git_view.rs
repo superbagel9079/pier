@@ -83,9 +83,10 @@ pub(super) fn state(ctx: &egui::Context, folder: &Path) -> Option<(usize, Option
 }
 
 /// The branches a new worktree of `folder` can start from, the current one first: none when it is not a repository or has
-/// no commit. `None`: not read yet.
+/// no commit, or git cannot read it. `None`: not read yet.
 pub(super) fn starts(ctx: &egui::Context, folder: &Path) -> Option<Vec<String>> {
-    let Some(repo) = repo(ctx, folder).0? else { return Some(Vec::new()) };
+    let (read, error) = repo(ctx, folder);
+    let Some(repo) = read.or(error.map(|_| None))? else { return Some(Vec::new()) };
     let (current, others): (Vec<_>, Vec<_>) = repo.branches.iter().partition(|b| b.current);
     Some(current.into_iter().chain(others).map(|b| b.name.clone()).collect())
 }
@@ -155,8 +156,37 @@ fn start(ctx: &egui::Context, folder: &Path, label: &str, work: impl FnOnce() ->
     });
 }
 
-fn job(folder: &Path) -> Option<String> {
+pub(super) fn job(folder: &Path) -> Option<String> {
     with(folder, |e| e.job.clone())
+}
+
+/// Why the last action in `folder` failed.
+pub(super) fn failed(folder: &Path) -> Option<String> {
+    with(folder, |e| e.said.clone()).filter(|(ok, _)| !ok).map(|(_, why)| why)
+}
+
+/// The copy of a project `folder` is in, once read: `Err` when it is none, or no longer one Pier can merge or delete.
+pub(super) fn copy_of(ctx: &egui::Context, folder: &Path) -> Option<Result<ProjectCopy, String>> {
+    let (read, error) = repo(ctx, folder);
+    let none = || format!("{} is no longer on the branch Pier made", pier::text::file_name(folder));
+    error.map(Err).or_else(|| Some(read?.and_then(|r| r.copy.clone()).ok_or_else(none)))
+}
+
+/// Brings the work of `copy`, where `folder` is, into its project.
+pub(super) fn merge(ctx: &egui::Context, folder: &Path, copy: &ProjectCopy, message: String) {
+    let tree = copy.tree.clone();
+    start(ctx, folder, "Merge", move || git::merge_copy(&tree, &message));
+}
+
+/// What was not sent or saved in `copy`, which discarding it would lose.
+pub(super) fn unfinished(ws: &Workspace, files: &[FilePage], copy: &Path) -> Option<&'static str> {
+    if tabs_in(ws, copy).any(|(_, t)| t.has_additions() || !t.unsent().trim().is_empty()) {
+        Some("A message is written and not sent")
+    } else if super::files_view::unsaved_in(files, copy) {
+        Some("A file of the copy is edited and not saved")
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------------------------------------------------------- the right column
@@ -305,28 +335,29 @@ fn copy_part(ui: &mut egui::Ui, ws: &Workspace, files: &[FilePage], tab: &Tab, c
     let t = style::theme(ui);
     let asked_id = egui::Id::NULL.with(("discard copy", &tab.folder));
     let mut asked = ui.data(|d| d.get_temp::<bool>(asked_id)).unwrap_or(false);
-    let unfinished = if tabs_in(ws, &copy.tree.path).any(|(_, t)| t.has_additions() || !t.unsent().trim().is_empty()) {
-        Some("A message is written and not sent")
-    } else if super::files_view::unsaved_in(files, &copy.tree.path) {
-        Some("A file of the copy is edited and not saved")
-    } else {
-        None
-    };
+    let unfinished = unfinished(ws, files, &copy.tree.path);
     let merging_under_pi = tabs_in(ws, &copy.tree.repo).any(|(_, t)| t.busy());
     let mut discard = false;
-    super::info::section(ui, &format!("A copy of {}", super::folder_name(&copy.tree.repo)), "", |ui| {
+    let into = copy.into.as_deref().map(|into| pier::text::shorten(into, 18));
+    let merged = into.as_ref().filter(|_| !copy.ahead).map(|into| format!("all in {into}"));
+    let title = format!("A copy of {}", super::folder_name(&copy.tree.repo));
+    super::info::section(ui, &title, merged.as_deref().unwrap_or_default(), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if let Some(into) = &copy.into {
+            let merges = into.filter(|_| copy.ahead);
+            // Alone, it is a button as the others; beside Merge, a quieter one.
+            let mut button = style::button(ui, "Discard copy…");
+            if merges.is_some() {
+                button = egui::Button::new(RichText::new("Discard copy…").color(t.dim)).frame_when_inactive(false);
+            }
+            if let Some(into) = merges {
                 let wait = busy || merging_under_pi;
-                let button = style::button(ui, format!("Merge into {}", pier::text::shorten(into, 18)));
+                let button = style::button(ui, format!("Merge into {into}"));
                 let tip = if wait { "Wait until Pi is done" } else { "Commits the files left, then merges it all. The copy stays." };
                 if ui.add_enabled(free && !wait, button.min_size(egui::vec2(0.0, style::CONTROL_H))).tip(tip).clicked() {
-                    let (tree, message) = (copy.tree.clone(), tab.title());
-                    start(ui.ctx(), &tab.folder, "Merge", move || git::merge_copy(&tree, &message));
+                    merge(ui.ctx(), &tab.folder, copy, tab.title());
                 }
             }
-            let button = egui::Button::new(RichText::new("Discard copy…").color(t.dim)).frame_when_inactive(false);
             if ui
                 .add_enabled(free && !busy, button.min_size(egui::vec2(0.0, style::CONTROL_H)))
                 .tip(if busy { "Wait until Pi is done" } else { "Says what is lost, and asks" })
@@ -351,6 +382,14 @@ fn copy_part(ui: &mut egui::Ui, ws: &Workspace, files: &[FilePage], tab: &Tab, c
 
 /// What discarding a copy loses, with `open` conversations in it.
 fn lost_words(only: &OnlyHere, open: usize) -> String {
+    format!(
+        "{} {}",
+        lost(only),
+        if open == 1 { "This conversation closes.".to_owned() } else { format!("Its {open} conversations close.") }
+    )
+}
+
+pub(super) fn lost(only: &OnlyHere) -> String {
     let count = |n: usize, one: &str, many: &str| (n > 0).then(|| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") });
     let lost: Vec<String> = [
         count(only.files, "file not committed", "files not committed"),
@@ -361,8 +400,7 @@ fn lost_words(only: &OnlyHere, open: usize) -> String {
     .into_iter()
     .flatten()
     .collect();
-    let lost = if lost.is_empty() { "Nothing is lost.".to_owned() } else { format!("Lost for good: {}.", lost.join(", ")) };
-    format!("{lost} {}", if open == 1 { "This conversation closes.".to_owned() } else { format!("Its {open} conversations close.") })
+    if lost.is_empty() { "Nothing is lost.".to_owned() } else { format!("Lost for good: {}.", lost.join(", ")) }
 }
 
 fn discarded_id() -> egui::Id {
@@ -695,7 +733,10 @@ fn branch_items(ui: &mut egui::Ui, folder: &Path, repo: &Repo, free: bool) {
     super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(most), [false, true], |ui| {
         for b in &repo.branches {
             let item = menu::Item::new(&b.name).chosen(b.current);
-            if item.show(ui).clicked() {
+            if let Some(at) = &b.elsewhere {
+                let why = format!("Open in {}\nGit opens a branch in one folder at a time.", at.display());
+                ui.add_enabled_ui(false, |ui| item.note("in use").show(ui)).inner.tip(why);
+            } else if item.show(ui).clicked() {
                 if !b.current && free {
                     act(ui.ctx(), folder, &format!("Switch to {}", b.name), vec!["switch".into(), b.name.clone()]);
                 }

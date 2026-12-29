@@ -9,6 +9,8 @@ use pier::session::transcript::MODES;
 use pier::workspace::Launch;
 use std::path::PathBuf;
 
+type Making = std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>;
+
 #[derive(Default)]
 pub struct NewPage {
     pub folder: Option<PathBuf>,
@@ -29,8 +31,12 @@ pub struct NewPage {
     pub attached: Vec<pier::attach::Attached>,
     /// Work in a new git worktree of the folder, started from this branch; `None`: in the folder itself.
     pub worktree: Option<String>,
-    /// The worktree on its way, and the folder it is a copy of: the conversation starts in it once made.
-    pub making: Option<(PathBuf, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    /// A second model gets the same request, to compare: its model and thinking level, as `model` and `thinking`.
+    pub against: Option<(Option<String>, Option<String>)>,
+    /// The second model's worktree, once made.
+    pub twin_folder: Option<PathBuf>,
+    /// The worktree on its way (two to compare), and the folder it is a copy of: the conversation starts in it once made.
+    pub making: Option<(PathBuf, Making)>,
     /// Why a picture could not be added, or the worktree not made.
     pub problem: Option<String>,
 }
@@ -82,15 +88,13 @@ impl NewPage {
         let Some(made) = self.making.as_ref().and_then(|(_, made)| made.try_recv().ok()) else { return false };
         let from = self.making.take().map(|(from, _)| from).unwrap_or_default();
         match made {
-            Ok(folder) => {
-                // The files named to Pi are its copy's, when it has them.
-                for a in &mut self.attached {
-                    let copy = folder.join(a.within(&from).name);
-                    if copy.exists() {
-                        *a = pier::attach::Attached::whole(&copy, a.folder);
-                    }
+            Ok(folders) => {
+                let mut folders = folders.into_iter();
+                let folder = folders.next();
+                if let Some(folder) = &folder {
+                    self.attached = in_copy(&self.attached, &from, folder);
                 }
-                (self.folder, self.worktree) = (Some(folder), None);
+                (self.folder, self.worktree, self.twin_folder) = (folder, None, folders.next());
                 true
             }
             Err(e) => {
@@ -100,11 +104,64 @@ impl NewPage {
         }
     }
 
+    /// The page of the second model, when two are compared: the same request, in its own copy. Without one, both work in
+    /// the same folder, so neither may change it.
+    fn twin(&mut self) -> Option<NewPage> {
+        let (model, thinking) = self.against.take()?;
+        let folder = self.twin_folder.take();
+        if folder.is_none() {
+            self.mode = Some(READ_ONLY);
+        }
+        let attached = match (&self.folder, &folder) {
+            (Some(from), Some(to)) => in_copy(&self.attached, from, to),
+            _ => self.attached.clone(),
+        };
+        Some(NewPage {
+            folder: folder.or(self.folder.clone()),
+            text: self.text.clone(),
+            model,
+            thinking,
+            preset: self.preset.clone(),
+            mode: self.mode,
+            images: self.images.clone(),
+            attached,
+            ..Default::default()
+        })
+    }
+
+    /// What is missing before two models can be compared, in words.
+    fn not_comparable(&self) -> Option<&'static str> {
+        let against = self.against.as_ref()?;
+        if (&self.model, &self.thinking) == (&against.0, &against.1) {
+            Some("Choose two different models, or thinking levels")
+        } else if self.blank() {
+            Some("Write what both should do")
+        } else if self.preparing.left() > 0 {
+            Some("A picture is on its way")
+        } else if self.worktree.is_none() && self.mode != Some(READ_ONLY) {
+            Some("Reading the folder")
+        } else {
+            None
+        }
+    }
+
     /// What was written and added, in `tab`'s message box.
     fn give(self, tab: &mut pier::workspace::Tab) {
         tab.attached = self.attached.iter().map(|a| a.within(&tab.folder)).collect();
         (tab.input, tab.images, tab.preparing) = (self.text, self.images, self.preparing);
     }
+}
+
+/// The mode in which Pi changes nothing.
+const READ_ONLY: &str = MODES[2].0;
+
+/// The files named to Pi, as they are in the copy `to` of `from`, when it has them.
+fn in_copy(attached: &[pier::attach::Attached], from: &std::path::Path, to: &std::path::Path) -> Vec<pier::attach::Attached> {
+    let moved = |a: &pier::attach::Attached| {
+        let copy = to.join(a.within(from).name);
+        if copy.exists() { pier::attach::Attached::whole(&copy, a.folder) } else { a.clone() }
+    };
+    attached.iter().map(moved).collect()
 }
 
 /// The folder picker's button: tinted as the settings' dropdowns are, a project's mark (once one is chosen), its name
@@ -241,13 +298,24 @@ fn suggestion(ui: &mut egui::Ui, mark: impl FnOnce(&egui::Ui, egui::Rect), words
 }
 
 /// Where Pi works: the folder as it is, or a copy of it on a branch of its own, and the branch that one starts from.
-/// Nothing for a folder git does not follow.
-fn place_buttons(ui: &mut egui::Ui, page: &mut NewPage) {
+/// Nothing for a folder git does not follow: true then.
+fn place_buttons(ui: &mut egui::Ui, page: &mut NewPage) -> bool {
     let folder = page.folder.as_deref().filter(|f| !pier::recent::is_no_folder(f));
-    let Some(starts) = folder.map_or(Some(Vec::new()), |f| super::git_view::starts(ui.ctx(), f)) else { return };
+    let Some(starts) = folder.map_or(Some(Vec::new()), |f| super::git_view::starts(ui.ctx(), f)) else { return false };
     if starts.is_empty() {
         page.worktree = None;
-        return;
+        // Two models in one folder: neither may change it.
+        if page.against.is_some() {
+            page.mode = Some(READ_ONLY);
+        }
+        return true;
+    }
+    if page.against.is_some() {
+        if page.mode == Some(READ_ONLY) {
+            page.worktree = None;
+            return false;
+        }
+        page.worktree.get_or_insert_with(|| starts[0].clone());
     }
     // Another folder chosen since: its own branch.
     if page.worktree.as_ref().is_some_and(|b| !starts.contains(b)) {
@@ -256,20 +324,22 @@ fn place_buttons(ui: &mut egui::Ui, page: &mut NewPage) {
     let icon = |icon| move |ui: &egui::Ui, spot| style::paint_icon(ui, icon, spot, 14.0, style::theme(ui).dim);
     let apart = page.worktree.is_some();
     let (name, mark) = if apart { ("New worktree", icons::GIT_BRANCH) } else { ("This folder", icons::FOLDER) };
-    let button = place_button(ui, name, Some(icon(mark)));
-    menu::under(ui, button, |ui| {
-        let here = menu::Item::new("This folder").icon(icons::FOLDER).chosen(!apart).detail("Pi works right in your files");
-        if here.show(ui).clicked() {
-            page.worktree = None;
-            ui.close();
-        }
-        let tree = menu::Item::new("New worktree").icon(icons::GIT_BRANCH).chosen(apart);
-        if tree.detail("A copy of the last commit, on its own branch").show(ui).clicked() {
-            page.worktree = page.worktree.take().or(Some(starts[0].clone()));
-            ui.close();
-        }
-    });
-    let Some(from) = page.worktree.clone() else { return };
+    if page.against.is_none() {
+        let button = place_button(ui, name, Some(icon(mark)));
+        menu::under(ui, button, |ui| {
+            let here = menu::Item::new("This folder").icon(icons::FOLDER).chosen(!apart).detail("Pi works right in your files");
+            if here.show(ui).clicked() {
+                page.worktree = None;
+                ui.close();
+            }
+            let tree = menu::Item::new("New worktree").icon(icons::GIT_BRANCH).chosen(apart);
+            if tree.detail("A copy of the last commit, on its own branch").show(ui).clicked() {
+                page.worktree = page.worktree.take().or(Some(starts[0].clone()));
+                ui.close();
+            }
+        });
+    }
+    let Some(from) = page.worktree.clone() else { return false };
     let button = place_button(ui, &format!("from {from}"), None::<fn(&egui::Ui, egui::Rect)>);
     let picked = menu::under(ui, button, |ui| {
         let filter_id = egui::Id::NULL.with("new worktree branch filter");
@@ -307,6 +377,39 @@ fn place_buttons(ui: &mut egui::Ui, page: &mut NewPage) {
     if let Some(Some(branch)) = picked.1 {
         page.worktree = Some(branch);
     }
+    false
+}
+
+/// Has a second model do the same, or no longer. `one_place`: both would be in one folder, so Plan was set, and goes.
+fn compare_button(ui: &mut egui::Ui, page: &mut NewPage, one_place: bool) {
+    let t = style::theme(ui);
+    let on = page.against.is_some();
+    let ink = if on { t.fg } else { t.dim };
+    let icon = style::image(icons::COLUMNS_2, 14.0).tint(ink);
+    let mut b = egui::Button::image_and_text(icon, RichText::new("Compare").color(ink)).min_size(egui::vec2(0.0, 32.0));
+    b = if on { b.fill(t.tint(t.accent, 0.10)) } else { b.frame_when_inactive(false) };
+    let r = ui.add(b).tip(if on { "One model again" } else { "Two models do the same, side by side; you keep one" });
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Compare"));
+    if r.clicked() {
+        (page.against, page.worktree) = (if on { None } else { Some(Default::default()) }, None);
+        if on && one_place {
+            page.mode = None;
+        }
+    }
+}
+
+/// What comparing does with the project, said under the box.
+fn compare_words(ctx: &egui::Context, page: &NewPage) -> String {
+    if page.worktree.is_none() {
+        return "Both only read and answer (Plan). You then keep one.".to_owned();
+    }
+    let left = page.folder.as_deref().and_then(|f| super::git_view::state(ctx, f)).map_or(0, |s| s.0);
+    let left = match left {
+        0 => String::new(),
+        1 => ", without the file not committed".to_owned(),
+        n => format!(", without the {n} files not committed"),
+    };
+    format!("Each gets a copy of the last commit{left}. You then keep one.")
 }
 
 /// The folder: a tinted button with its mark, its name and a chevron; the menu offers the others.
@@ -423,7 +526,8 @@ impl PierApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                             ui.scope(|ui| folder_menu(ui, page, &folders));
-                            place_buttons(ui, page);
+                            let one_place = place_buttons(ui, page);
+                            compare_button(ui, page, one_place);
                         });
                         ui.add_space(6.0);
 
@@ -448,7 +552,15 @@ impl PierApp {
                         style::card(ui).inner_margin(super::composer::CARD).show(ui, |ui| {
                             super::composer::pending_row(ui, &mut page.images, &mut page.attached, &mut page.preparing);
                             if page.making.is_some() {
-                                ui.label(RichText::new("Making the worktree…").small().weak());
+                                ui.label(
+                                    RichText::new(if page.against.is_some() {
+                                        "Making the two copies…"
+                                    } else {
+                                        "Making the worktree…"
+                                    })
+                                    .small()
+                                    .weak(),
+                                );
                             }
                             if let Some(problem) = &page.problem {
                                 ui.label(RichText::new(problem).small().color(t.red));
@@ -477,24 +589,45 @@ impl PierApp {
                                 let level = page.thinking.as_deref().map(super::catalog::level_name);
                                 let key = page.mode.unwrap_or(MODES[0].0);
                                 let mode = MODES.iter().find(|m| m.0 == key).map_or(MODES[0].1, |m| m.1);
-                                let shape = super::composer::shape(ui, [mode, &model, level.as_deref().unwrap_or_default()], false);
+                                let against = page.against.as_ref().map(|(model, level)| {
+                                    let model = model.as_deref().map(super::catalog::model_label);
+                                    (model.unwrap_or_else(|| "Default model".to_owned()), level.as_deref().map(super::catalog::level_name))
+                                });
+                                let mut shape = super::composer::shape(ui, [mode, &model, level.as_deref().unwrap_or_default()], false);
+                                if let Some((other, l)) = &against {
+                                    let both = [&model, other].map(|m| format!("{m}  "));
+                                    let levels = format!("{}{}", level.as_deref().unwrap_or_default(), l.as_deref().unwrap_or_default());
+                                    shape = super::composer::shape(ui, [mode, &both.join("        "), &levels], false).halved();
+                                }
                                 let (files, folder) =
                                     super::composer::plus_menu(ui, page.folder.as_deref(), new_line, &mut page.preparing, |_| {});
                                 page.attach(files.into_iter().chain(folder));
                                 let button = super::composer::mode_button(ui, mode, shape);
                                 menu::under(ui, button, |ui| page.mode = super::status_bar::mode_rows(ui, key).or(page.mode));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let ready = page.folder.is_some() && page.making.is_none();
+                                    let missing = page.not_comparable();
+                                    let ready = page.folder.is_some() && page.making.is_none() && missing.is_none();
                                     let hint = if page.making.is_some() {
                                         "Making the worktree".to_owned()
                                     } else if ready {
                                         format!("Start ({send_key})")
+                                    } else if let (Some(missing), true) = (missing, page.folder.is_some()) {
+                                        missing.to_owned()
                                     } else {
                                         "Choose a folder first".to_owned()
                                     };
                                     let now = if ready { super::composer::Slot::Send } else { super::composer::Slot::Idle };
                                     start |= (super::composer::slot(ui, now, &hint) || enter) && ready;
                                     ui.add_space(4.0);
+                                    if let (Some((name, l)), Some(to)) = (&against, &mut page.against) {
+                                        let button = super::composer::model_button(ui, name, l.as_deref(), shape);
+                                        let id = egui::Id::NULL.with("new_model against");
+                                        let (picked, thinking) =
+                                            super::catalog::model_and_thinking(ui, button, to.0.as_deref(), to.1.as_deref(), id, |_| {});
+                                        to.0 = picked.unwrap_or(to.0.take());
+                                        to.1 = thinking.unwrap_or(to.1.take());
+                                        ui.label(RichText::new("or").small().weak());
+                                    }
                                     let button = super::composer::model_button(ui, &model, level.as_deref(), shape);
                                     let id = egui::Id::NULL.with("new_model");
                                     if button.clicked() {
@@ -519,8 +652,10 @@ impl PierApp {
                         cancel |= can_cancel && escaped;
                         ui.add_space(8.0);
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        if page.against.is_some() {
+                            ui.label(RichText::new(compare_words(ui.ctx(), page)).small().weak());
                         // Only while nothing is written.
-                        if page.text.is_empty() {
+                        } else if page.text.is_empty() {
                             // One alone: "Go on with" offers it in its folder.
                             let mut again = false;
                             if last_time > 1 {
@@ -568,10 +703,8 @@ impl PierApp {
             // Its Pi has not let go of it yet: opened now, it would be said to be open in another window.
             Some(Act::GoOn(last)) if std::fs::canonicalize(&last.file).is_ok_and(|f| self.ws.open_files().contains(&f)) => {}
             Some(Act::GoOn(last)) => {
-                if let Some(folder) = page.folder.clone() {
-                    self.ws.open(&folder, Launch::Resume(&last.file), waker(ui.ctx()));
-                    self.leave_new_page();
-                }
+                self.ws.open(&last.folder, Launch::Resume(&last.file), waker(ui.ctx()));
+                self.leave_new_page();
                 return;
             }
             None => {}
@@ -590,17 +723,31 @@ impl PierApp {
         let (Some(folder), Some(from)) = (page.folder.clone(), page.worktree.clone()) else { return self.start(page, ctx) };
         // Off the window's thread: a large project takes seconds to copy.
         let (tx, rx) = std::sync::mpsc::channel();
-        let (what, wake) = (page.text.clone(), waker(ctx));
+        let (what, wake, count) = (page.text.clone(), waker(ctx), 1 + usize::from(page.against.is_some()));
         (page.making, page.problem) = (Some((folder.clone(), rx)), None);
         self.new_page = Some(page);
         std::thread::spawn(move || {
-            let _ = tx.send(pier::git::new_worktree(&pier::git::worktrees_dir(), &folder, &what, &from));
+            let _ = tx.send(pier::git::new_worktrees(&pier::git::worktrees_dir(), &folder, &what, &from, count));
             wake();
         });
     }
 
+    /// Opens what `page` describes: a conversation, or two to compare.
+    fn start(&mut self, mut page: NewPage, ctx: &egui::Context) {
+        let copies = page.twin_folder.is_some();
+        let twin = page.twin();
+        self.open_page(page, ctx);
+        let Some(twin) = twin else { return };
+        let first = self.ws.active;
+        self.open_page(twin, ctx);
+        let ids = [self.ws.tabs[first].id, self.ws.tabs[self.ws.active].id];
+        self.ws.active = first;
+        self.panes = Some(super::panes::Preset::Columns.build(&ids));
+        self.compared.push(super::compare::Pair { ids, copies });
+    }
+
     /// The conversation `page` describes, opened and in front; its message goes once Pi is up.
-    fn start(&mut self, page: NewPage, ctx: &egui::Context) {
+    fn open_page(&mut self, page: NewPage, ctx: &egui::Context) {
         let Some(folder) = page.folder.clone() else { return };
         // The folder on the page is the one: the preset's own was put there, and may have been changed since.
         let preset = page.preset.clone().map(|p| pier::presets::Preset {
@@ -629,9 +776,9 @@ impl PierApp {
             self.start(page, ctx);
         }
         if let Some(page) = self.kept_page.take_if(|p| p.made()) {
-            let active = self.ws.active;
+            let (active, panes) = (self.ws.active, self.panes.clone());
             self.start(page, ctx);
-            self.ws.active = active;
+            (self.ws.active, self.panes) = (active, panes);
         }
     }
 
@@ -640,7 +787,7 @@ impl PierApp {
     pub(super) fn open_new_page(&mut self, folder: Option<PathBuf>) {
         let mut page = self.new_page.take().or(self.kept_page.take()).unwrap_or_default();
         if folder.is_some() || page.blank() {
-            page.folder = folder.or_else(|| self.ws.active_folder());
+            page.folder = folder.or_else(|| self.ws.active_project());
         }
         self.new_page = Some(page);
     }
@@ -684,12 +831,30 @@ mod tests {
             ..Default::default()
         };
         assert!(!page.made(), "still on its way");
-        tx.send(Ok(copy.clone())).unwrap();
+        tx.send(Ok(vec![copy.clone()])).unwrap();
         assert!(page.made());
         assert_eq!((page.folder.as_deref(), page.worktree.as_ref()), (Some(copy.as_path()), None));
         assert_eq!(page.attached[0].within(&copy).name, "a.md");
         assert!(!page.made(), "once");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn two_models_get_the_same_request_each_in_its_copy_or_both_only_read() {
+        let other = Some((Some("p/small".to_owned()), None));
+        let page = || NewPage { folder: Some("C:/one".into()), text: "Fix it".into(), against: other.clone(), ..Default::default() };
+        let mut copies = NewPage { twin_folder: Some("C:/two".into()), ..page() };
+        let twin = copies.twin().unwrap();
+        assert_eq!((twin.folder, twin.text.as_str(), twin.model.as_deref()), (Some("C:/two".into()), "Fix it", Some("p/small")));
+        assert_eq!((copies.mode, twin.mode), (None, None));
+        let mut one = page();
+        let twin = one.twin().unwrap();
+        assert_eq!((twin.folder, twin.mode, one.mode), (Some("C:/one".into()), Some("plan"), Some("plan")), "one folder: neither writes");
+        assert!(one.twin().is_none(), "once");
+
+        assert_eq!(page().not_comparable(), Some("Reading the folder"), "never two in a folder that may be written to");
+        assert!(NewPage { worktree: Some("main".into()), ..page() }.not_comparable().is_none());
+        assert!(NewPage { model: Some("p/small".into()), mode: Some("plan"), ..page() }.not_comparable().is_some(), "twice the same");
     }
 
     #[test]

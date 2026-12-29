@@ -3,6 +3,7 @@
 //! the few actions the user starts from Pier: switch, create a branch, commit, pull, push, fetch.
 
 use crate::session::agents::Worktree;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// How many commits the history shows.
@@ -36,6 +37,8 @@ pub struct ProjectCopy {
     pub tree: Worktree,
     /// The branch the project itself is on. `None` when detached.
     pub into: Option<String>,
+    /// It has work the project does not: something to merge.
+    pub ahead: bool,
     pub only_here: OnlyHere,
 }
 
@@ -56,6 +59,8 @@ pub struct OnlyHere {
 pub struct Branch {
     pub name: String,
     pub current: bool,
+    /// The other folder it is open in (the project, a copy): git keeps a branch in one place at a time.
+    pub elsewhere: Option<PathBuf>,
     pub upstream: Option<String>,
 }
 
@@ -131,7 +136,8 @@ fn project_copy(repo: &Repo) -> Option<ProjectCopy> {
         return None;
     }
     let only_here = only_here(&tree).ok()?;
-    Some(ProjectCopy { tree, into, only_here })
+    let ahead = only_here.files > 0 || git(&repo.root, &["rev-parse", "HEAD"]).ok()?.trim() != tree.base;
+    Some(ProjectCopy { tree, into, ahead, only_here })
 }
 
 fn only_here(w: &Worktree) -> Result<OnlyHere, String> {
@@ -268,6 +274,31 @@ pub fn worktrees_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pier").join("worktrees")
 }
 
+/// The copy of a project (`…/pier/worktrees/<project>/<copy>`) that `folder` is or is in, by its path alone.
+pub fn copy_root(folder: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = folder.components().collect();
+    let is = |n: usize, name: &str| parts[n].as_os_str().eq_ignore_ascii_case(name);
+    let at = (0..parts.len().saturating_sub(3)).find(|&n| is(n, "pier") && is(n + 1, "worktrees"))?;
+    Some(parts[..at + 4].iter().collect())
+}
+
+/// The project `folder` belongs to: for a copy Pi works in apart, the folder it is a copy of; any other, itself.
+pub fn project_of(folder: &Path) -> PathBuf {
+    // Asked at each frame, for each conversation: git's files are read once per copy.
+    // shortcut: a copy made again under the same name for another project of that name is seen after a restart.
+    static HOMES: std::sync::Mutex<BTreeMap<PathBuf, PathBuf>> = std::sync::Mutex::new(BTreeMap::new());
+    let Some(copy) = copy_root(folder) else { return folder.to_path_buf() };
+    let mut homes = HOMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(home) = homes.get(folder) {
+        return home.clone();
+    }
+    let inside = folder.strip_prefix(&copy).unwrap_or(Path::new(""));
+    let home = crate::projects::home_of(&copy).map(|home| if inside.as_os_str().is_empty() { home } else { home.join(inside) });
+    let Some(home) = home.filter(|h| h.is_dir()) else { return folder.to_path_buf() };
+    homes.insert(folder.to_path_buf(), home.clone());
+    home
+}
+
 /// A copy of the project at `folder` to work in apart: a worktree of its repository under `root`, on a new branch
 /// `pier/<what>` that starts from the branch `from`. Returns the folder in it that is `folder`'s.
 pub fn new_worktree(root: &Path, folder: &Path, what: &str, from: &str) -> Result<PathBuf, String> {
@@ -286,6 +317,24 @@ pub fn new_worktree(root: &Path, folder: &Path, what: &str, from: &str) -> Resul
     let at = path.join(inside.trim_end_matches('/'));
     std::fs::create_dir_all(&at).map_err(|e| format!("cannot make {}: {e}", at.display()))?; // not committed yet
     Ok(at)
+}
+
+/// `count` copies from the same commit, all or none.
+pub fn new_worktrees(root: &Path, folder: &Path, what: &str, from: &str, count: usize) -> Result<Vec<PathBuf>, String> {
+    let mut made: Vec<PathBuf> = Vec::new();
+    for _ in 0..count {
+        match new_worktree(root, folder, what, from) {
+            Ok(at) => made.push(at),
+            Err(e) => {
+                // Made a moment ago: nothing was done in them yet.
+                for copy in made.iter().filter_map(|at| read(at).ok()??.copy) {
+                    let _ = discard_agent(&copy.tree);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(made)
 }
 
 /// A folder and branch name from the first words of a message: "Fix the login page!" is `fix-the-login-page`.
@@ -334,14 +383,16 @@ pub fn read(folder: &Path) -> Result<Option<Repo>, String> {
     let root = PathBuf::from(root.trim());
     let mut repo = Repo { root: root.clone(), ..Repo::default() };
     status(&mut repo, &git(&root, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])?);
-    let refs = git(&root, &["for-each-ref", "--format=%(refname:short)%09%(upstream:short)%09%(HEAD)", "refs/heads"])?;
+    let refs = git(&root, &["for-each-ref", "--format=%(refname:short)%09%(upstream:short)%09%(HEAD)%09%(worktreepath)", "refs/heads"])?;
     repo.branches = refs
         .lines()
         .filter_map(|l| {
             let mut p = l.split('\t');
             let name = p.next()?.to_owned();
             let upstream = p.next().filter(|u| !u.is_empty()).map(str::to_owned);
-            Some(Branch { name, upstream, current: p.next() == Some("*") })
+            let current = p.next() == Some("*");
+            let elsewhere = p.next().filter(|at| !current && !at.is_empty()).map(|at| crate::recent::native(Path::new(at)));
+            Some(Branch { name, upstream, current, elsewhere })
         })
         .collect();
     // A repository with no commit yet has no log.
@@ -806,6 +857,45 @@ error: failed to push some refs"
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Pier's logs make the folder `Pier`: git then names the copies under it so, whatever Pier asked for.
+    #[test]
+    #[cfg(windows)]
+    fn a_copy_is_known_whatever_the_case_of_its_folder() {
+        let (root, _) = repo_with_agents("case");
+        std::fs::create_dir_all(root.join("Case/Pier")).unwrap();
+        let copy = new_worktree(&root.join("Case/pier/worktrees"), &root.join("repo"), "try it out", "main").unwrap();
+        assert!(read(&copy).unwrap().unwrap().copy.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_belongs_to_its_project() {
+        let (root, _) = repo_with_agents("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        let trees = root.join("pier/worktrees");
+        let (copy, web) =
+            (new_worktree(&trees, &repo, "try it out", "main"), new_worktree(&trees, &repo.join("web"), "try it out", "main"));
+        let is = |folder: &Path, home: &Path| std::fs::canonicalize(project_of(folder)).unwrap() == std::fs::canonicalize(home).unwrap();
+        assert!(is(&copy.unwrap(), &repo) && is(&web.unwrap(), &repo.join("web")));
+        assert_eq!(project_of(&repo.join("web")), repo.join("web"), "any other folder is itself");
+        assert_eq!(project_of(&trees.join("repo/gone")), trees.join("repo/gone"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_copies_are_made_or_none() {
+        let (root, _) = repo_with_agents("two-copies");
+        let (repo, trees) = (root.join("repo"), root.join("pier").join("worktrees"));
+        assert_eq!(new_worktrees(&trees, &repo, "try it out", "main", 2).unwrap().len(), 2);
+        // The second name free for a folder, not for git: the first copy goes too.
+        git(&repo, &["branch", "pier/one-more-try-2/z"]).unwrap();
+        assert!(new_worktrees(&trees, &repo, "one more try", "main", 2).is_err());
+        assert!(!trees.join("repo/one-more-try").exists());
+        assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/pier/one-more-try"]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn all_is_committed_but_a_conflict() {
         let (root, _) = repo_with_agents("commit-all");
@@ -847,7 +937,12 @@ error: failed to push some refs"
         assert_eq!(read(&repo).unwrap().unwrap().copy, None, "the project itself");
         let at = new_worktree(&trees, &repo, "Fix the login", "main").unwrap();
         let copy = || read(&at).unwrap().unwrap().copy.expect("a copy");
-        assert_eq!((copy().into.as_deref(), copy().only_here), (Some("main"), OnlyHere::default()));
+        assert_eq!((copy().into.as_deref(), copy().ahead, copy().only_here), (Some("main"), false, OnlyHere::default()));
+        // Each branch says where else it is open: it cannot be opened here too.
+        let elsewhere =
+            |folder: &Path, name: &str| read(folder).unwrap().unwrap().branches.into_iter().find(|b| b.name == name).unwrap().elsewhere;
+        assert!(elsewhere(&at, "main").unwrap().ends_with("repo") && elsewhere(&at, "pier/fix-the-login").is_none());
+        assert!(elsewhere(&repo, "pier/fix-the-login").unwrap().ends_with("fix-the-login") && elsewhere(&repo, "main").is_none());
         assert!(merge_copy(&copy().tree, "x").unwrap_err().starts_with("Nothing to merge"));
 
         std::fs::write(at.join("b.txt"), "b\n").unwrap();
@@ -857,6 +952,7 @@ error: failed to push some refs"
         std::fs::write(at.join("new/d.txt"), "d\n").unwrap();
         std::fs::write(at.join("my.env"), "KEY=1\n").unwrap();
         assert_eq!(copy().only_here, OnlyHere { files: 2, commits: 1, ignored: true, ..OnlyHere::default() });
+        assert!(copy().ahead);
 
         // The same lines changed in the project: undone, and both stay as they were.
         std::fs::write(at.join("a.txt"), "copy\n").unwrap();
@@ -868,6 +964,7 @@ error: failed to push some refs"
         std::fs::write(at.join("a.txt"), "one\n").unwrap();
         assert_eq!(merge_copy(&copy().tree, "a as it was").unwrap(), "Merged into main");
         assert!(repo.join("new/c.txt").exists() && at.join("b.txt").exists(), "merged, and the copy stays");
+        assert!(!copy().ahead, "all in the project");
         assert_eq!(copy().only_here, OnlyHere { ignored: true, ..OnlyHere::default() });
 
         // Told of nothing, then a file more: kept.

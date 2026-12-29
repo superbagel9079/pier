@@ -57,7 +57,7 @@ fn list(ui: &mut egui::Ui, ws: &Workspace, folders: &[PathBuf]) -> Option<Action
         return action;
     }
     for folder in folders {
-        let open = ws.tabs.iter().filter(|tab| same(&tab.folder, folder)).count();
+        let open = ws.tabs_of(folder).len();
         let mut detail = folder.display().to_string();
         if open > 0 {
             detail.push_str(&format!(" · {open} open"));
@@ -203,7 +203,7 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
     instructions(ui, &files(folder), "this project");
 
     ui.add_space(26.0);
-    let open = ws.tabs.iter().filter(|tab| same(&tab.folder, folder)).count();
+    let open = ws.tabs_of(folder).len();
     // Armed only while the page stays in sight: leaving it (Back, another page, the settings closed) disarms it.
     let confirm_id = egui::Id::NULL.with(("remove project", folder));
     let frame = ui.ctx().cumulative_frame_nr();

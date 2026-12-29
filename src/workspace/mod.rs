@@ -10,6 +10,7 @@ pub use tab::{Launch, NAME_MAX, Tab};
 
 use crate::archive::Archive;
 use crate::checkpoint::{self, Repo, Worker};
+use crate::git::project_of;
 use crate::left::{Left, Open};
 use crate::recent;
 use crate::session::state::{Attention, State};
@@ -63,6 +64,16 @@ fn worker_for(workers: &mut HashMap<PathBuf, Weak<Worker>>, folder: &Path, wake:
     w
 }
 
+fn once_each(folders: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for folder in folders {
+        if !out.iter().any(|f| recent::same(f, &folder)) {
+            out.push(folder);
+        }
+    }
+    out
+}
+
 impl Workspace {
     /// Starts with no tab: the user picks the project folder first. Pier's other lists (archived sessions, messages not
     /// sent) live next to `recent_file`.
@@ -89,21 +100,30 @@ impl Workspace {
         }
     }
 
-    /// The projects: the open tabs' folders, then the recent ones, each once.
+    /// The projects: the open tabs', then the recent ones, each once. A copy Pi works in apart counts as its project.
     pub fn folders(&self) -> Vec<PathBuf> {
-        let mut folders: Vec<PathBuf> = Vec::new();
-        for folder in self.tabs.iter().map(|t| &t.folder).chain(&self.recent) {
-            if !folders.iter().any(|f| recent::same(f, folder)) {
-                folders.push(folder.clone());
-            }
-        }
-        folders
+        once_each(self.known().map(|f| project_of(f)))
+    }
+
+    /// Where `project`'s conversations work: its folder, then its copies.
+    pub fn places(&self, project: &Path) -> Vec<PathBuf> {
+        let copies = self.known().filter(|f| recent::same(&project_of(f), project)).cloned();
+        once_each(std::iter::once(project.to_path_buf()).chain(copies))
+    }
+
+    /// The open tabs of `project`, those in its copies too.
+    pub fn tabs_of(&self, project: &Path) -> Vec<usize> {
+        (0..self.tabs.len()).filter(|&i| recent::same(&project_of(&self.tabs[i].folder), project)).collect()
+    }
+
+    fn known(&self) -> impl Iterator<Item = &PathBuf> {
+        self.tabs.iter().map(|t| &t.folder).chain(&self.recent)
     }
 
     /// Lists the sessions saved for every project (the active one first, the open tabs', the recent ones), in the
     /// background; `wake` repaints as they come.
     pub fn load_sessions(&mut self, wake: impl Fn() + Send + 'static) {
-        let mut folders = self.folders();
+        let mut folders = once_each(self.known().cloned());
         if let Some(tab) = self.tabs.get(self.active) {
             folders.sort_by_key(|f| !recent::same(f, &tab.folder)); // stable: the others keep their order
         }
@@ -123,6 +143,11 @@ impl Workspace {
 
     pub fn active_folder(&self) -> Option<PathBuf> {
         self.tabs.get(self.active).map(|t| t.folder.clone())
+    }
+
+    /// The active conversation's project.
+    pub fn active_project(&self) -> Option<PathBuf> {
+        self.tabs.get(self.active).map(|t| project_of(&t.folder))
     }
 
     /// Opens a tab running Pi in `folder` and makes it active; the folder goes to the top of the recent list.

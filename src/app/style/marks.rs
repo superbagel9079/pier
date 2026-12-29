@@ -57,7 +57,7 @@ pub fn paint_project_mark(painter: &egui::Painter, rect: egui::Rect, name: &str,
 /// `folder`'s mark, as the user set it (its name, icon and colour), painted in `rect`.
 pub fn paint_folder_mark(painter: &egui::Painter, rect: egui::Rect, folder: &std::path::Path, corner: u8) {
     let name = folder_name(folder);
-    let look = pier::projects::look_of(folder);
+    let look = pier::projects::look_of(&pier::git::project_of(folder));
     let picture = look.as_ref().and_then(pier::projects::Look::picture_path);
     paint_project_mark_as(
         painter,

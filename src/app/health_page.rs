@@ -245,14 +245,26 @@ pub(super) fn show(ui: &mut egui::Ui, ws: &Workspace) -> Option<&'static str> {
                 // A slot for the icon, painted once the row's height is known: centred on both lines.
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
                 ui.add_space(4.0);
+                // The words wrap before the button, however long.
+                let beside = button.map_or(0.0, |b| {
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let words = ui.painter().layout_no_wrap(b.to_owned(), font, t.fg).size().x;
+                    words + 2.0 * ui.spacing().button_padding.x + 12.0
+                });
+                // Under them where they would have next to nothing.
+                let under = ui.available_width() - beside < 120.0;
                 ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width() - if under { 0.0 } else { beside });
                     ui.add_space(8.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(title);
                     ui.label(RichText::new(detail).small().weak());
+                    if let Some(b) = button.filter(|_| under) {
+                        clicked = ui.add(style::button(ui, b)).clicked();
+                    }
                     ui.add_space(8.0);
                 });
-                if let Some(b) = button {
+                if let Some(b) = button.filter(|_| !under) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| clicked = ui.add(style::button(ui, b)).clicked());
                 }
                 (icon, color, slot)

@@ -277,6 +277,8 @@ pub(super) fn harness_app<'a>(
         lift: None,
         browsers: Default::default(),
         browser_due: None,
+        compared: Vec::new(),
+        keeping: None,
         papers: Default::default(),
     };
     setup(&mut app);
@@ -398,6 +400,44 @@ fn preview_questions() {
         std::thread::sleep(pier::session::transcript::ARM_DELAY);
         h.run_steps(4);
         save(&mut h, name);
+    }
+}
+
+/// Two models compared: the page that starts them, then side by side, with the question of what is kept.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_compare() {
+    let _gpu = gpu();
+    for (name, folder) in [("compare-new", env!("CARGO_MANIFEST_DIR")), ("compare-new-plan", "C:/work/blog")] {
+        let setup = |app: &mut PierApp| {
+            app.new_page = Some(super::new_page::NewPage {
+                folder: Some(folder.into()),
+                text: "Move the cart to the new payment page.".into(),
+                model: Some("anthropic/claude-opus-5-5".into()),
+                against: Some((Some("anthropic/claude-haiku-5-5".into()), Some("high".into()))),
+                ..Default::default()
+            });
+        };
+        let mut h = harness(egui::vec2(1200.0, 820.0), true, |_| {}, setup);
+        for _ in 0..20 {
+            h.run_steps(2);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        save(&mut h, name);
+    }
+    for (name, size) in [("compare", egui::vec2(1400.0, 820.0)), ("compare-narrow", egui::vec2(760.0, 820.0))] {
+        let mut root = Default::default();
+        let mut h = harness(size, true, |_| {}, |app| root = super::behaviour::compared(app, name));
+        h.run_steps(5);
+        save(&mut h, name);
+        h.get_all_by_label("Keep this one").next().unwrap().click();
+        for _ in 0..20 {
+            h.run_steps(3);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        save(&mut h, &format!("{name}-keep"));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -1390,6 +1430,12 @@ fn preview_git_copy() {
     h.get_by_label("Git").click();
     wait_for(&mut h, "Discard copy…");
     save(&mut h, "git-copy");
+    let branch = h.get_all_by_label("pier/fix-the-login-page").last().unwrap().rect().center();
+    super::behaviour::click_at(&mut h, branch);
+    h.run_steps(20);
+    save(&mut h, "git-copy-branches");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(20);
     h.get_by_label("Discard copy…").click();
     h.run_steps(8);
     save(&mut h, "git-copy-discard");

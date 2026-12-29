@@ -121,7 +121,7 @@ fn items(app: &PierApp, query: &str) -> Vec<Item> {
             target: Target::Saved { folder: l.folder.clone(), file: s.path.clone(), by_words: excerpt.is_some() },
         });
     }
-    for folder in &ws.recent {
+    for folder in &ws.folders() {
         let name = folder_name(folder);
         if hit(&name) {
             out.push(Item {

@@ -62,6 +62,7 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
 - **Presets**: model, thinking level, tools, folder and instructions under one name, picked over the models on the New
   conversation page.
 - **Model and thinking level** switchable inside a tab, **context gauge** and the cost of the conversation, with a limit at which Pi asks before it goes on.
+- **Compare two models** on the same request, side by side, each in its own copy of the project, with cost and time: keep one.
 - **Spending**: what Pi cost by day, project, model and conversation, counted from the conversations on your computer.
 - **`/` palette** of Pi's commands, prompt templates and skills.
 - **`@` mentions** of the project's files (ignored files left out): as in Pi, only the path goes into the message.

@@ -34,7 +34,17 @@ pub fn load(file: &Path) -> Vec<PathBuf> {
 
 fn present(mut list: Vec<PathBuf>) -> Vec<PathBuf> {
     list.retain(|p| p.is_dir());
-    list.truncate(MAX);
+    bounded(list)
+}
+
+/// The first `MAX` projects. The copies Pi works in apart show under theirs: they take no place here.
+fn bounded(mut list: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut projects = 0;
+    list.retain(|p| {
+        let copy = crate::git::copy_root(p).is_some();
+        projects += usize::from(!copy);
+        copy || projects <= MAX
+    });
     list
 }
 
@@ -70,8 +80,7 @@ pub fn native(folder: &Path) -> PathBuf {
 /// Of `list`, what is shown now. The disk is not asked again: a network drive gone would hold the window each time.
 fn still(mut list: Vec<PathBuf>, shown: &[PathBuf]) -> Vec<PathBuf> {
     list.retain(|p| shown.iter().any(|s| same(s, p)));
-    list.truncate(MAX);
-    list
+    bounded(list)
 }
 
 /// Puts `folder` first, without duplicates, and saves. `shown`: the list as it was. Returns the new one, of at most
@@ -119,6 +128,10 @@ mod tests {
         assert_eq!(list[0], dirs[5], "reopened folder moves to the top");
         assert_eq!(list.iter().filter(|p| **p == dirs[5]).count(), 1);
         assert_eq!(list[1], dirs[11]);
+        let copy = root.join("pier/worktrees/p5/try");
+        std::fs::create_dir_all(&copy).unwrap();
+        assert_eq!(remember(&file, &copy, &load(&file)).unwrap().len(), MAX + 1, "a copy pushes no project out");
+        forget(&file, &copy, &load(&file)).unwrap();
 
         std::fs::remove_dir(&dirs[11]).unwrap();
         assert!(!load(&file).contains(&dirs[11]), "deleted folders are left out");

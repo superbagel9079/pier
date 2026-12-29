@@ -343,8 +343,8 @@ impl<'a> Item<'a> {
         let label = self.text.to_owned();
         let chosen = self.chosen;
         response.widget_info(|| match chosen {
-            Some(on) => egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &label),
-            None => egui::WidgetInfo::labeled(egui::Role::MenuItem, true, &label),
+            Some(on) => egui::WidgetInfo::selected(egui::Role::ListBoxOption, ui.is_enabled(), on, &label),
+            None => egui::WidgetInfo::labeled(egui::Role::MenuItem, ui.is_enabled(), &label),
         });
         if self.lit == Some(true) && ui.data(|d| d.get_temp(lit_moved())).unwrap_or(false) {
             ui.scroll_to_rect(rect, None);

@@ -331,6 +331,13 @@ pub(super) struct Shape {
     model: f32,
 }
 
+impl Shape {
+    /// The same for two models: each has half the room, less the word between them.
+    pub(super) fn halved(self) -> Self {
+        Self { model: ((self.model - 48.0) / 2.0).max(0.0), ..self }
+    }
+}
+
 /// A caret and the space before it, in a button.
 const CARET: f32 = 14.0;
 

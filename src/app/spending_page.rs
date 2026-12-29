@@ -157,7 +157,7 @@ fn amount(sum: Sum) -> String {
     format!("{}, {}", dollars(sum.cost), tokens(sum.tokens))
 }
 
-fn dollars(cost: f64) -> String {
+pub(super) fn dollars(cost: f64) -> String {
     match cost {
         c if c <= 0.0 => "$0".into(),
         c if c < 0.01 => "< $0.01".into(),

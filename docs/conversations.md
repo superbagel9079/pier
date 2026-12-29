@@ -57,6 +57,8 @@ When git follows the folder, a second button appears:
 
 With **New worktree**, a third button, **from** and a branch name, chooses the branch the copy starts from.
 
+**Compare**, at the end of the line, gives your message to two models, each in its own copy. See [Compare two models](models-and-agents.md#compare-two-models).
+
 - What you have not committed is not in the copy, nor what git ignores.
 - **Making the worktree…** shows meanwhile. You can leave the page: the conversation then starts by itself, without coming in front.
 - If git fails, the reason shows in red under your message, and nothing is started.

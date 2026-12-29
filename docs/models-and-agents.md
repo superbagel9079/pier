@@ -13,6 +13,7 @@ Pier does not come with a model. You need a key, a plan you sign in to, or a mod
 - [Roles and Auto](#roles-and-auto)
 - [Backup models: when a model runs out](#backup-models-when-a-model-runs-out)
 - [Presets](#presets)
+- [Compare two models](#compare-two-models)
 - [Agents](#agents)
 - [Your own agents](#your-own-agents)
 - [Cost](#cost)
@@ -297,6 +298,30 @@ In JSON, write each `\` of a path twice.
 If the file has a mistake, no preset loads and the menu says what is wrong. Mistakes are: text that is not valid JSON, an unknown key, an unknown thinking level, an empty name, a folder that is not a full path or does not exist.
 
 A preset is not a safety limit. To control what Pi may do, use the [modes](approvals.md#modes).
+
+## Compare two models
+
+Two models get the same request. You see both side by side, with what each cost, and keep one.
+
+1. On the New conversation page, choose the project and click **Compare**.
+2. Choose the two models, left and right of "or". The same model with two thinking levels works too.
+3. Write your message and send it. Two conversations open side by side.
+4. Over each one, a line gives its model, its cost and the time it worked. When both are done, click **Keep this one** over the one you prefer.
+
+What **Keep this one** does depends on how they worked:
+
+| They worked | When | Keep this one |
+| --- | --- | --- |
+| Each in its own copy | The project is a git repository with a commit | Pier says what is lost with the other, then asks. **Merge into** and the branch: the changes go into your project, as with [Merge a copy back](git.md#merge-a-copy-back). **Keep in its copy**: you go on there, and merge later. The other conversation closes and its copy is deleted. |
+| Both in your folder, in **Plan** | You chose Plan, or the folder has no git | The other conversation closes. It stays in the list. |
+
+Good to know:
+
+- You pay for two answers.
+- The copies hold the last commit. Changes you have not committed are not in them, nor the files git ignores. To ask about those changes, choose **Plan**: both then read your folder as it is.
+- You can write to both and go on before you choose. If one pane is closed, **Show both** brings the two back.
+- If the merge fails, both stay as they are, and the reason shows over the conversation.
+- If you close one of them, or Pier, the comparison ends. The conversations and their copies stay: merge or discard each in its [Git tab](git.md#work-in-a-separate-copy).
 
 ## Agents
 

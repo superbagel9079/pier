@@ -775,7 +775,7 @@ impl PierApp {
         let choices = self.choices(ui.visuals());
         super::search::keys_to(&ctx, if many { hovered.or(Some(active)) } else { None });
         let talks = self.layout().leaves().into_iter().filter(|&id| self.is_conversation(id)).count();
-        let (mut focus, mut close, mut choose, mut lift) = (None, None, None, None);
+        let (mut focus, mut close, mut choose, mut lift, mut compared) = (None, None, None, None, None);
         // The keyboard went on to another conversation's editor (Tab): what the keys do is that one's. Seen at the frame
         // after: egui moves the focus while it draws.
         let typing = ctx.memory(|m| m.focused()).and_then(|f| placed.iter().map(|p| p.0).find(|&id| super::composer::editor_id(id) == f));
@@ -848,6 +848,9 @@ impl PierApp {
                     }
                 }
                 if let Some(i) = talk {
+                    if let Some(pick) = super::compare::bar(ui, &self.compared, &self.ws, &self.files, *id, |id| self.in_pane(id)) {
+                        compared = Some(pick);
+                    }
                     PierApp::conversation(&mut self.ws.tabs[i], ui, &self.settings, i == self.ws.active);
                 } else if let Some(j) = self.file_index(*id) {
                     // Pi's changes to it, from a conversation in its folder (the active one first).
@@ -895,6 +898,9 @@ impl PierApp {
         }
         if let Some(id) = focus {
             self.focus_tab(id);
+        }
+        if let Some(pick) = compared {
+            self.compared(&ctx, pick);
         }
         if let Some((_, to)) = choose
             && cramped

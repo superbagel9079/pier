@@ -269,6 +269,11 @@ impl Transcript {
     pub fn run_time(&self, from: usize, to: usize) -> Option<std::time::Duration> {
         self.run_times.iter().find(|(end, _)| (from..=to).contains(end)).map(|(_, d)| *d)
     }
+    /// How long Pi has worked since the conversation was opened, the run under way included.
+    pub fn worked(&self) -> std::time::Duration {
+        self.run_times.iter().map(|(_, d)| *d).sum::<std::time::Duration>()
+            + self.run_started.filter(|_| self.state.is_running()).map_or_else(Default::default, |t| t.elapsed())
+    }
     /// Messages Pi has accepted but not yet read.
     pub fn queued(&self) -> &[QueueItem] {
         &self.queued

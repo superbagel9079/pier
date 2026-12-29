@@ -1973,6 +1973,11 @@ fn words_are_never_drawn_over_others_in_a_narrow_window() {
             app.show_file(0);
         })
     };
+    pier::diag::memory_only();
+    pier::diag::error(
+        pier::diag::Source::Pier,
+        "Git, Merge in C:/Users/someone/AppData/Local/pier/worktrees/shop/add-a-cart: files in the way",
+    );
     let talks = || vec![super::preview::working_tab(true), sample_tab(true), sample_tab(false)];
     let mut screens: Vec<(String, Setup)> = vec![
         ("file".into(), file(&text)),
@@ -2000,6 +2005,25 @@ fn words_are_never_drawn_over_others_in_a_narrow_window() {
             Box::new(|app| {
                 app.ws.tabs = vec![sample_tab(false), super::preview::working_tab(false)];
                 app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, app.ws.tabs[1].id]));
+            }),
+        ),
+        (
+            "two models compared".into(),
+            Box::new(|app| {
+                app.ws.tabs = vec![sample_tab(false), super::preview::working_tab(false)];
+                let ids = [app.ws.tabs[0].id, app.ws.tabs[1].id];
+                app.compared.push(super::compare::Pair { ids, copies: false });
+            }),
+        ),
+        (
+            "new page, two models".into(),
+            Box::new(|app| {
+                app.new_page = Some(super::new_page::NewPage {
+                    folder: Some("C:/work/a-project-with-a-rather-long-name".into()),
+                    model: Some("openrouter/deepseek/deepseek-v4.1-flash".into()),
+                    against: Some((Some("anthropic/claude-haiku-5-5".into()), Some("xhigh".into()))),
+                    ..Default::default()
+                });
             }),
         ),
         (
@@ -2146,7 +2170,9 @@ fn what_broke_it_can_be_undone_or_given_to_pi_once() {
 /// Steps until `done`, for what another thread reads.
 #[track_caller]
 fn wait(h: &mut Harness<'_>, done: impl Fn(&mut Harness<'_>) -> bool) {
-    for _ in 0..200 {
+    // By the clock: with every test at once, git takes seconds.
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs() < 40 {
         h.run_steps(2);
         if done(h) {
             return;
@@ -2245,4 +2271,122 @@ fn what_waits_is_listed_under_the_rails_icon() {
     h.get_all_by_label_contains("Click on shop.example").last().unwrap().click();
     h.run_steps(4);
     assert_eq!(app.borrow().ws.active, 1);
+}
+
+/// Two conversations compared, each in its copy of a project, the first one's having a file more. Gives the test's folder.
+pub(super) fn compared(app: &mut PierApp, name: &str) -> std::path::PathBuf {
+    use pier::git::git;
+    let root = std::env::temp_dir().join(format!("pier-compare-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "p"], &["config", "user.email", "p@p"]] {
+        git(&repo, args).unwrap();
+    }
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    pier::git::commit_all(&repo, "first").unwrap();
+    // As on a PC where Pier has logs: git gives this name back.
+    std::fs::create_dir_all(root.join("Pier")).unwrap();
+    let copies = pier::git::new_worktrees(&root.join("pier/worktrees"), &repo, "Add a cart", "main", 2).unwrap();
+    std::fs::write(copies[0].join("cart.txt"), "cart\n").unwrap();
+    std::fs::write(copies[1].join("other.txt"), "other\n").unwrap();
+    app.ws.tabs = copies.iter().map(|c| Tab::offline(&c.to_string_lossy())).collect();
+    for (tab, (model, cost, file)) in
+        app.ws.tabs.iter_mut().zip([("claude-opus-5-5", 0.42, "cart.txt"), ("claude-haiku-5-5", 0.03, "other.txt")])
+    {
+        for line in [
+            r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"pier-supervision","statusText":"Supervised"}"#
+                .to_owned(),
+            format!(
+                r#"{{"type":"response","command":"get_state","success":true,"data":{{"model":{{"id":"{model}","provider":"anthropic"}}}}}}"#
+            ),
+            format!(r#"{{"type":"response","command":"get_session_stats","success":true,"data":{{"cost":{cost}}}}}"#),
+            r#"{"type":"agent_start"}"#.into(),
+            r#"{"type":"message_start","message":{"role":"user","content":"Add a cart"}}"#.into(),
+            r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#.into(),
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"c","toolName":"write"}}"#
+                .into(),
+            format!(
+                r#"{{"type":"message_update","assistantMessageEvent":{{"type":"toolcall_end","contentIndex":0,"toolCall":{{"id":"c","name":"write","arguments":{{"path":"{file}"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"tool_execution_end","toolCallId":"c","toolName":"write","isError":false,"result":{{"details":{{"patch":"--- {file}\n+++ {file}\n@@ -0,0 +1,1 @@\n+cart"}}}}}}"#
+            ),
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}"#.into(),
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":1,"content":"The cart is there."}}"#
+                .into(),
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}"#.into(),
+            r#"{"type":"agent_settled"}"#.into(),
+        ] {
+            tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+        }
+    }
+    let ids = [app.ws.tabs[0].id, app.ws.tabs[1].id];
+    app.compared.push(super::compare::Pair { ids, copies: true });
+    app.panes = Some(super::panes::Preset::Columns.build(&ids));
+    root
+}
+
+#[test]
+fn the_work_kept_goes_into_the_project_and_the_other_goes_away() {
+    let mut root = Default::default();
+    let (mut h, app) = window([1300.0, 800.0], |app| root = compared(app, "keep"));
+    let (repo, trees) = (root.join("shop"), root.join("pier/worktrees/shop"));
+    h.run_steps(5);
+    assert!(app.borrow().ws.tabs[0].t.worked().as_millis() < 100, "the time stops with the run");
+    // Both are the project's conversations: no project of their own, in the list or for a new conversation.
+    let project = app.borrow().ws.folders();
+    assert!(matches!(&project[..], [one] if pier::recent::same(one, &std::path::absolute(&repo).unwrap())), "{project:?}");
+    assert_eq!(app.borrow().ws.tabs_of(&project[0]), [0, 1]);
+    assert!(h.query_by_label("add-a-cart-2").is_none() && h.query_all_by_label("shop").next().is_some());
+    // A message not sent yet in the other holds it back.
+    app.borrow_mut().ws.tabs[1].input = "wait".into();
+    h.run_steps(2);
+    let keep = |h: &Harness<'_>| h.get_all_by_label("Keep this one").next().unwrap().rect().center();
+    let at = keep(&h);
+    click_at(&mut h, at);
+    h.run_steps(20);
+    assert!(h.query_by_label("Merge into main").is_none());
+    app.borrow_mut().ws.tabs[1].input.clear();
+    h.run_steps(2);
+    let at = keep(&h);
+    click_at(&mut h, at);
+    wait(&mut h, |h| h.query_by_label("Merge into main").is_some());
+    assert!(h.query_by_label_contains("Lost for good: 1 file not committed").is_some());
+
+    // On another branch, it is not Pier's to delete: said, instead of a wait without end.
+    pier::git::git(&trees.join("add-a-cart-2"), &["checkout", "-q", "-b", "mine"]).unwrap();
+    wait(&mut h, |h| h.query_by_label_contains("is no longer on the branch Pier made").is_some());
+    assert!(h.query_by_label("Merge into main").is_none());
+    pier::git::git(&trees.join("add-a-cart-2"), &["checkout", "-q", "pier/add-a-cart-2"]).unwrap();
+    wait(&mut h, |h| h.query_by_label("Merge into main").is_some());
+
+    // The project's own changes in the way: both stay, with the reason.
+    std::fs::write(repo.join("cart.txt"), "mine\n").unwrap();
+    h.run_steps(20);
+    h.get_by_label("Merge into main").click();
+    wait(&mut h, |h| {
+        app.borrow_mut().compare_goes_on(&h.ctx);
+        app.borrow().keeping.is_none()
+    });
+    assert_eq!((app.borrow().ws.tabs.len(), trees.join("add-a-cart-2/other.txt").exists()), (2, true), "nothing lost");
+    std::fs::remove_file(repo.join("cart.txt")).unwrap();
+
+    wait(&mut h, |h| h.query_by_label("Merge into main").is_some_and(|b| !b.accesskit_node().is_disabled()));
+    h.get_by_label("Merge into main").click();
+    wait(&mut h, |h| {
+        app.borrow_mut().compare_goes_on(&h.ctx);
+        !trees.join("add-a-cart-2").exists()
+    });
+    assert_eq!(std::fs::read_to_string(repo.join("cart.txt")).unwrap().trim(), "cart");
+    assert!(!repo.join("other.txt").exists() && trees.join("add-a-cart").exists());
+    app.borrow_mut().compare_goes_on(&h.ctx);
+    assert_eq!((app.borrow().ws.tabs.len(), app.borrow().compared.len()), (1, 0));
+    drop(h);
+    // Git may still read the copies.
+    let gone = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::remove_dir_all(&root).is_ok()
+    });
+    assert!(gone);
 }

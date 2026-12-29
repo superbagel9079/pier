@@ -98,7 +98,7 @@ Pier shows only the buttons that are useful at the moment.
 
 ## Branches
 
-**To change branch**, click the branch name in the **Git** tab and choose another one.
+**To change branch**, click the branch name in the **Git** tab and choose another one. A branch marked "in use" is open in another folder (your project, or a copy of it), and git opens a branch in one folder at a time. Point at it to see which folder.
 
 **To create a branch**, click the branch name, type the name in **New branch** and press Enter. It starts from the present state and you are on it at once. A name has no spaces, none of `~ ^ : ? * [ \`, and no `..`. It does not start with `-` or `/`, nor end with `/`, `.` or `.lock`.
 
@@ -142,6 +142,7 @@ Details:
 - The copy holds the last commit of the branch. **Changes you have not committed are not in it.** Neither are the files git ignores, such as `node_modules` or `.env`: Pi may have to install the packages again.
 - The copy is in `%LOCALAPPDATA%\pier\worktrees`, in a folder with the name of the project.
 - The branch is named `pier/` followed by the first 4 words of your message, in lowercase and 32 characters at most: "Fix the login page!" gives `pier/fix-the-login-page`. A name of 4 letters or fewer gets `work-` before it, and an empty message gives `pier/work`. A number is added if the name is taken.
+- In the sidebar, the conversation is under its project, with the project's other ones. Point at it to see the name of the copy.
 - The copy stays after you close the conversation, until you discard it.
 
 Agents that write at the same time get copies of their own. They have their own **Merge**, **Changes** and **Discard** buttons. See [Models and agents](models-and-agents.md).
@@ -157,7 +158,7 @@ Pier then:
 1. commits what is not committed in the copy, with the title of the conversation as its message;
 2. merges the copy's branch into the branch that your project folder is on now, always with a commit of its own for the merge.
 
-The copy stays, so you can go on and merge again later. Pi must be idle in both the copy and the project folder.
+The copy stays, so you can go on and merge again later. When the project has all of its work, "all in" and the branch show in place of the button. Pi must be idle in both the copy and the project folder.
 
 | Message | What to do |
 | --- | --- |

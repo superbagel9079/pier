@@ -11,6 +11,7 @@ mod behaviour;
 mod browser;
 mod catalog;
 mod check_view;
+mod compare;
 mod composer;
 mod diagnostics_page;
 mod diff_view;
@@ -318,15 +319,16 @@ fn window_background(frame: &eframe::Frame, color: Option<egui::Color32>) {
 #[cfg(not(windows))]
 fn window_background(_frame: &eframe::Frame, _color: Option<egui::Color32>) {}
 
-/// The name the user gave the project, else the folder's own, or the whole path for a drive root.
+/// The name the user gave the project (a copy's: its project's), else the folder's own, or the whole path for a drive root.
 fn folder_name(folder: &Path) -> String {
     if pier::recent::is_no_folder(folder) {
         return "No folder".to_owned();
     }
-    if let Some(name) = pier::projects::look_of(folder).and_then(|l| l.name) {
+    let folder = pier::git::project_of(folder);
+    if let Some(name) = pier::projects::look_of(&folder).and_then(|l| l.name) {
         return name;
     }
-    pier::text::file_name(folder)
+    pier::text::file_name(&folder)
 }
 
 /// The tab a key goes to among `count` (at least one): Ctrl+1…8 (`number` 0 to 7) that one or the last there is,
@@ -420,6 +422,9 @@ pub struct PierApp {
     /// The conversation whose Pi asked for the browser, and the browser tab made for it: its pane opens once that
     /// conversation is the active one.
     browser_due: Option<(u64, u64)>,
+    /// The conversations started to compare two models.
+    compared: Vec<compare::Pair>,
+    keeping: Option<compare::Keeping>,
 }
 
 impl PierApp {
@@ -489,6 +494,8 @@ impl PierApp {
             browsers: browser::Browsers::default(),
             papers: Default::default(),
             browser_due: None,
+            compared: Vec::new(),
+            keeping: None,
         }
     }
 
@@ -615,6 +622,7 @@ impl eframe::App for PierApp {
             self.come_forward(ctx);
         }
         self.start_made(ctx);
+        self.compare_goes_on(ctx);
         self.ws.update(Instant::now());
         if let Some(i) = self.ws.tabs.iter().position(|t| t.reopen) {
             self.ws.reopen(i, waker(ctx));
@@ -1039,13 +1047,16 @@ impl PierApp {
     /// Takes a project out of Pier's lists (its files and Pi's conversations stay): the sidebar, the projects, and the
     /// New conversation page, which goes to the next project rather than keep the one removed.
     pub(super) fn remove_project(&mut self, folder: &std::path::Path) {
-        self.ws.forget_folder(folder);
+        for place in self.ws.places(folder) {
+            self.ws.forget_folder(&place);
+        }
+        self.history.lists.clear(); // list again
         if let Some(projects) = self.history.projects.as_mut() {
             projects.forget(folder);
         }
         for page in self.new_page.iter_mut().chain(&mut self.kept_page) {
             if page.folder.as_deref().is_some_and(|f| pier::recent::same(f, folder)) {
-                page.folder = self.ws.recent.first().cloned();
+                page.folder = self.ws.recent.first().map(|f| pier::git::project_of(f));
             }
         }
     }

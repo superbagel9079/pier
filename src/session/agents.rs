@@ -160,11 +160,13 @@ impl Worktree {
     /// Made by Pier: Merge and Discard pass these to git (`branch -D`, `worktree remove --force`), and a session file or
     /// another extension must not make them name the user's own branch or folder.
     pub(crate) fn is_piers(&self) -> bool {
+        // Windows does not tell cases apart, and git gives the folder's own: `Pier` where the logs made it.
+        let path = self.path.to_string_lossy().to_lowercase();
         self.branch.starts_with("pier/")
             && crate::git::valid_branch(&self.branch)
             && self.base.bytes().all(|b| b.is_ascii_hexdigit())
             && !self.path.components().any(|c| c == std::path::Component::ParentDir)
-            && self.path.parent().and_then(Path::parent).is_some_and(|p| p.ends_with(Path::new("pier").join("worktrees")))
+            && Path::new(&path).ancestors().nth(2).is_some_and(|p| p.ends_with(Path::new("pier").join("worktrees")))
     }
 }
 
