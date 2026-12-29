@@ -42,6 +42,7 @@ mod settings_page;
 mod sheet_view;
 mod sidebar;
 mod slides_view;
+mod spending_page;
 mod status_bar;
 pub mod style;
 mod transcript_view;

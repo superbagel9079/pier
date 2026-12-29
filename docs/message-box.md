@@ -196,7 +196,7 @@ The small ring beside the arrow shows how full the context is: how much of what 
 | Yellow | 80 % or more |
 | Red | 95 % or more |
 
-Point at it for the numbers: the share, the tokens used and possible, and the cost of the conversation so far, in dollars. The cost is the one Pi gives. Right after a summary, the share is unknown for a moment and shows as "?".
+Point at it for the numbers: the share, the tokens used and possible, and the cost of the conversation so far, in dollars. The cost is the one Pi gives. You can [set a limit](models-and-agents.md#set-a-limit), and [see where it all went](models-and-agents.md#see-where-it-goes). Right after a summary, the share is unknown for a moment and shows as "?".
 
 Near the limit, Pi makes a summary by itself and goes on from it. To make one now:
 

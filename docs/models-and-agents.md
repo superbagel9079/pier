@@ -422,7 +422,48 @@ The money shown is what Pi reports, from the prices it knows. Your provider's bi
 - **Overview**, in the right column, shows the same under **Context**.
 - What agents cost shows at the right of the line "Pi called 3 agents", and is part of the conversation's total. Point at an agent to see its own cost.
 
-Pier has no spending limit. Set one on your provider's website if you need it. To spend less, give **Scout** a cheaper model, lower the thinking level, and start a new conversation for a new subject.
+### See where it goes
+
+Open **Settings**, then **Spending**. Or click the ring, then **See what everything cost**.
+
+1. Choose **7 days**, **30 days** or **12 months**. Each bar is a day, or a month. Point at one for its amount.
+2. Below are the **Projects**, the **Models** and the **Conversations** it went to, the dearest first. Click a conversation to open it.
+
+Good to know:
+
+- Pier counts from the conversations Pi keeps on your computer: those from before are there too, and no model is asked. A conversation you deleted is no longer counted.
+- A fork holds a copy of the conversation it comes from. That part is counted once, for the first one.
+- What agents cost is counted for the conversation that called them, and for the model each one used.
+- Work done in a [separate copy](git.md#work-in-a-separate-copy) counts for its project while the copy exists.
+- The amounts are Pi's. With a subscription, they are what the same use would cost with a key. A model whose price Pi does not know shows $0, with its tokens.
+
+### Set a limit
+
+Pi can ask you before it spends more than you want.
+
+1. Open **Settings**, then **Spending**.
+2. Under **Limits**, choose an amount for **Ask when a conversation has cost**, for **Ask when a day has cost**, or for both. For another amount, write it at the foot of the menu, such as `7.50`, then press Enter. There is no limit until you choose one.
+
+The change holds at once, in the conversations already open too.
+
+- **Near the limit**, from 80 % of it, a line in the conversation says so, once.
+- **At the limit**, Pi waits before its next request to the model, and a card asks: "This conversation has cost $5.02. Your limit is $5.00." Nothing is spent while it waits, however long that is.
+- **Go on, up to $10.02** lets Pi spend the same amount again, then it asks again. For the day, this holds for all your conversations.
+- **Stop here** stops Pi. The conversation stays, and Pi asks again at your next message.
+
+Good to know:
+
+- The request under way always ends, so the cost can go a little past the limit. With several agents at work, each may end its own.
+- The agents' cost counts, and they wait too. One card asks for all of them.
+- The day is your computer's, from midnight. It counts what Pi's conversations in Pier cost, not Pi in a terminal.
+- With a subscription, you do not pay by the request. The amount is what the same use would cost with a key: a way to measure, not your bill.
+- A model whose price Pi does not know counts as $0: the limit does not see it.
+- When you close Pier or open the conversation again, Pi forgets that you let it go past the conversation's limit, and asks at your next message.
+- The limit is Pier's own. For a real cap on the bill, set one on your provider's website too.
+
+### Spend less
+
+Give **Scout** a cheaper model, lower the thinking level, and start a new conversation for a new subject.
 
 ## Where all this is kept
 

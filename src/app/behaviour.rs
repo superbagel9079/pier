@@ -550,6 +550,29 @@ fn an_extensions_question_is_answered_in_its_card() {
 }
 
 #[test]
+fn the_spending_limits_card_shows_both_choices_whole_and_no_skip() {
+    let (mut h, app) = window([1000.0, 700.0], |app| {
+        let mut tab = ready_tab();
+        let ask = r#"{"type":"extension_ui_request","id":"q","method":"select","title":"This conversation has cost $5.02. Your limit is $5.00.","options":["Go on, up to $10.02","Stop here"]}"#;
+        tab.t.apply_event(&parse_line(ask.as_bytes()).unwrap().unwrap());
+        app.ws.tabs = vec![tab];
+    });
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("Skip").count(), 0, "it would stop Pi without saying so");
+    // Where the eye sees it, not only somewhere in the tree: nothing past the card's end takes the pointer.
+    let stop = h.get_by_label("Stop here").rect();
+    let at = egui::pos2(stop.center().x, stop.bottom() - 3.0);
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert!(app.borrow().ws.tabs[0].t.approvals().is_empty());
+}
+
+#[test]
 fn a_clicked_notification_shows_its_conversation() {
     let (h, app) = window([1000.0, 700.0], |app| {
         app.ws.tabs = vec![ready_tab(), sample_tab(true)];
@@ -578,6 +601,29 @@ fn a_run_that_ends_behind_the_settings_is_unread() {
     app.ws.tabs[0].t.apply_event(&parse_line(br#"{"type":"agent_settled"}"#).unwrap().unwrap());
     app.call_attention(&h.ctx);
     assert!(app.ws.tabs[0].unread);
+}
+
+#[test]
+fn a_limit_and_a_delay_take_a_value_of_ones_own() {
+    let (mut h, app) = window([1000.0, 1300.0], |app| app.settings_open = true);
+    let mut set = |page: &'static str, menu: &str, written: &str| {
+        h.ctx.data_mut(|d| d.insert_temp(super::settings_page::page_id(), page));
+        h.run_steps(20); // the page comes in
+        let button = h.get_all_by_role_and_label(egui::accesskit::Role::ComboBox, menu).next().unwrap().rect().center();
+        click_at(&mut h, button);
+        h.run_steps(3);
+        h.get_all_by_role(egui::accesskit::Role::TextInput).last().unwrap().focus();
+        h.run_steps(1);
+        h.event(egui::Event::Text(written.into()));
+        h.run_steps(2);
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        h.run_steps(3);
+        let s = &app.borrow().settings;
+        (s.auto_deny_secs, s.conversation_limit, s.day_limit)
+    };
+    assert_eq!(set("spending", "No limit", "7,5"), (0, 7.5, 0.0));
+    assert_eq!(set("approvals", "Never", "5"), (300, 7.5, 0.0));
+    assert_eq!(set("approvals", "5 min", "3 s"), (300, 7.5, 0.0), "too short to read a request: nothing changes");
 }
 
 #[test]

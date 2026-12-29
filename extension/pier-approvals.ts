@@ -2,7 +2,7 @@
 // Embedded in the Pier binary and loaded with `-e`; Pier only reports "Supervised" while this extension is active.
 
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -794,6 +794,125 @@ function registerDocuments(pi: any, made: Map<string, string>) {
 	});
 }
 
+// ---- What the user lets Pi spend: past it, Pi asks before its next request to the model ----
+
+/** Pier's settings, where the limits are, and beside it what each day cost. Not set: no Pier, no limit. */
+const SETTINGS = process.env.PIER_SETTINGS;
+const SPENT = SETTINGS ? join(dirname(SETTINGS), "spent") : undefined;
+/** From this share of a limit, the user is told once. */
+const NEAR = 0.8;
+
+/** The limits in dollars, read at each request so that a change holds at once; 0 for none. */
+function limits(): { conversation: number; day: number } {
+	try {
+		const s = JSON.parse(readFileSync(SETTINGS!, "utf8").replace(/^\uFEFF/, ""));
+		return { conversation: Number(s.conversationLimit) || 0, day: Number(s.dayLimit) || 0 };
+	} catch {
+		return { conversation: 0, day: 0 };
+	}
+}
+
+/** Today's file: a line for each thing paid, in dollars, or "to 12.5" where the user let Pi go on up to that. */
+function writeDay(line: string) {
+	if (!SPENT) return;
+	try {
+		const today = new Date().toLocaleDateString("sv-SE");
+		mkdirSync(SPENT, { recursive: true });
+		for (const old of readdirSync(SPENT)) if (/^\d{4}-\d\d-\d\d$/.test(old) && old < today) rmSync(join(SPENT, old), { force: true });
+		appendFileSync(join(SPENT, today), `${line}\n`);
+	} catch {
+		// A full disk must not stop Pi: the day counts a little less.
+	}
+}
+
+function readDay(): { spent: number; upTo: number } {
+	const day = { spent: 0, upTo: 0 };
+	try {
+		for (const line of readFileSync(join(SPENT!, new Date().toLocaleDateString("sv-SE")), "utf8").split("\n")) {
+			if (line.startsWith("to ")) day.upTo = Math.max(day.upTo, Number(line.slice(3)) || 0);
+			else day.spent += Number(line) || 0;
+		}
+	} catch {
+		// nothing paid today
+	}
+	return day;
+}
+
+/** What Pi counts for the whole session, as its own statistics do. */
+function sessionCost(ctx: any): number {
+	let sum = 0;
+	for (const e of ctx.sessionManager.getEntries()) sum += (e.type === "message" ? e.message : e).usage?.cost?.total ?? 0;
+	return sum;
+}
+
+const dollars = (n: number) => `$${n.toFixed(2)}`;
+
+function registerLimits(pi: any) {
+	// An agent's Pi: the conversation that called it counts for all, and asks once for all (pier-agents.ts).
+	if (process.env.PIER_AGENT) {
+		pi.on("context", async (_event: any, ctx: any) => {
+			if ((await ctx.ui.confirm("pier-spend", "", { signal: ctx.signal })) !== true) ctx.abort();
+		});
+		return;
+	}
+	// What the agents at work have cost: the session has it only once their call is over.
+	const agents = new Map<object, number>();
+	// Of the session's cost, what is in the day's file: what an older conversation cost before is not today's.
+	let counted = 0;
+	let upTo = 0;
+	const told = new Set<string>();
+	const count = (ctx: any) => {
+		const now = sessionCost(ctx);
+		if (now > counted) writeDay(String(now - counted));
+		counted = now;
+	};
+
+	const ask = async (ctx: any): Promise<boolean> => {
+		count(ctx);
+		const max = limits();
+		const atWork = [...agents.values()].reduce((a, b) => a + b, 0);
+		const day = max.day ? readDay() : { spent: 0, upTo: 0 };
+		const all = [
+			{ limit: max.conversation, spent: counted + atWork, upTo, what: "This conversation has cost", more: (n: number) => (upTo = n) },
+			{ limit: max.day, spent: day.spent + atWork, upTo: day.upTo, what: "All your conversations today have cost", more: (n: number) => writeDay(`to ${n}`) },
+		];
+		for (const { limit, spent, upTo, what, more } of all) {
+			if (!limit) continue;
+			const end = Math.max(limit, upTo);
+			if (spent >= end) {
+				const go = `Go on, up to ${dollars(spent + limit)}`;
+				const answer = await ctx.ui.select(`${what} ${dollars(spent)}. Your limit is ${dollars(limit)}.`, [go, "Stop here"], { signal: ctx.signal });
+				if (answer !== go) {
+					ctx.abort();
+					return false;
+				}
+				more(spent + limit);
+			} else if (spent >= end * NEAR && !told.has(what + end)) {
+				told.add(what + end);
+				ctx.ui.notify(`${what} ${dollars(spent)}. Pi will ask before it goes past ${dollars(end)}.`);
+			}
+		}
+		return true;
+	};
+	// One question at a time: several agents may come to the limit together.
+	let asking: Promise<boolean> | undefined;
+	const mayGoOn = (ctx: any) => (asking ??= ask(ctx).finally(() => (asking = undefined)));
+	Object.defineProperty(globalThis, Symbol.for("pier.spend"), { value: { agents, mayGoOn }, configurable: true });
+
+	pi.on("session_start", async (_event: any, ctx: any) => {
+		counted = sessionCost(ctx);
+	});
+	pi.on("context", async (_event: any, ctx: any) => {
+		await mayGoOn(ctx);
+	});
+	pi.on("turn_end", async (_event: any, ctx: any) => {
+		agents.clear();
+		count(ctx);
+	});
+	pi.on("session_compact", async (_event: any, ctx: any) => count(ctx));
+	pi.on("session_shutdown", async (_event: any, ctx: any) => count(ctx));
+}
+
 /** Whether a "no" to a request made at `asked` came from the timeout, not from the user. */
 function unanswered(asked: number): boolean {
 	return TIMEOUT_MS !== undefined && Date.now() - asked >= TIMEOUT_MS - EXPIRY_MARGIN_MS;
@@ -805,6 +924,7 @@ function tellPier(ctx: any, decision: "allowed" | "denied", tool: string, what: 
 
 export default function (pi: any) {
 	registerConnect(pi);
+	registerLimits(pi);
 	// The documents made in this session, as they were then: making one again is asked no more than editing a file, unless
 	// the user changed it since.
 	const made = new Map<string, string>();

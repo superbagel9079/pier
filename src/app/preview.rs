@@ -377,9 +377,13 @@ fn preview_questions() {
             "question-choice",
             r#""method":"select","title":"Which database should the blog use?\nThe notes are kept in it.","options":["SQLite, one file in the project, nothing to install","Postgres","Files only: each note stays a Markdown file in the posts folder, and the list is made again each time the blog starts, which is slower with many notes"]"#,
         ),
+        (
+            "question-limit",
+            r#""method":"select","title":"This conversation has cost $5.02. Your limit is $5.00.","options":["Go on, up to $10.02","Stop here"]"#,
+        ),
         ("question-text", r#""method":"input","title":"What is the blog's address?","placeholder":"https://…","timeout":60000"#),
     ] {
-        let dark = name == "question-choice";
+        let dark = name != "question-text";
         let mut h = harness(
             egui::vec2(1000.0, 640.0),
             dark,
@@ -393,6 +397,26 @@ fn preview_questions() {
         );
         std::thread::sleep(pier::session::transcript::ARM_DELAY);
         h.run_steps(4);
+        save(&mut h, name);
+    }
+}
+
+/// The Spending page: whole, light, and in the narrowest window.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_spending() {
+    let _gpu = gpu();
+    for (name, size, dark) in [
+        ("spending", egui::vec2(1200.0, 1120.0), true),
+        ("spending-light", egui::vec2(1200.0, 1120.0), false),
+        ("spending-narrow", egui::vec2(640.0, 1120.0), true),
+    ] {
+        let mut h = harness(size, dark, page("spending"), |app| app.settings_open = true);
+        if dark {
+            let bar = h.get_by_label_contains("Day 26").rect().center();
+            h.hover_at(bar);
+            h.run_steps(60);
+        }
         save(&mut h, name);
     }
 }
@@ -1002,6 +1026,17 @@ fn preview_settings() {
     open.get_by_label("Never").click();
     open.run_steps(3);
     save(&mut open, "dropdown-open");
+    let mut limit = harness(egui::vec2(1200.0, 1160.0), true, page("spending"), |app| {
+        app.settings_open = true;
+        app.settings.conversation_limit = 5.0;
+    });
+    limit.get_by_label("$5").click();
+    limit.run_steps(3);
+    limit.get_all_by_role(egui::accesskit::Role::TextInput).last().expect("the menu's").focus();
+    limit.run_steps(1);
+    limit.event(egui::Event::Text("7,5".into()));
+    limit.run_steps(3);
+    save(&mut limit, "menu-limit");
     // Pier's menus open: options that say what they do (Material), the permission mode with its help and action.
     // In Square and in Round corners: the menu, its rows and the segmented controls follow the setting.
     for (name, corners) in [("menu-material", pier::settings::Corners::Square), ("menu-material-round", pier::settings::Corners::Round)] {
@@ -1119,7 +1154,7 @@ fn preview_settings() {
     fork.get_all_by_label_contains("Keep them short.").last().expect("the message").hover();
     fork.run_steps(3);
     save(&mut fork, "fork-under-message");
-    for name in ["conversations", "models", "approvals", "skills", "advanced"] {
+    for name in ["conversations", "models", "approvals", "spending", "skills", "advanced"] {
         shoot_on(&format!("settings-{name}"), egui::vec2(1200.0, 700.0), true, page(name), |app| app.settings_open = true);
     }
 }

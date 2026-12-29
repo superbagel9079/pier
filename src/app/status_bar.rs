@@ -561,12 +561,18 @@ pub(super) fn context_ring(tab: &mut Tab, ui: &mut egui::Ui) {
     ));
     let busy = tab.busy();
     let (_, asked) = menu::under(ui, response, |ui| {
+        let mut asked = false;
         if busy {
             menu::note(ui, "Once Pi is done, you can make a summary here.");
-            return false;
+        } else {
+            asked = menu::Item::new("Make a summary now").show(ui).clicked();
+            menu::note(ui, "More room for Pi, which forgets some details.");
         }
-        let asked = menu::Item::new("Make a summary now").show(ui).clicked();
-        menu::note(ui, "More room for Pi, which forgets some details.");
+        menu::separator(ui);
+        if menu::Item::new("See what everything cost").show(ui).clicked() {
+            super::settings_page::open_at(ui.ctx(), "spending");
+            ui.close();
+        }
         if asked {
             ui.close();
         }

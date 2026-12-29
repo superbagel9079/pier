@@ -222,6 +222,7 @@ impl Process {
         cmd.env("PIER_APPROVALS_EXTENSION", &approvals).env("PIER_MODELS_EXTENSION", &models);
         let timeout = crate::settings::APPROVAL_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
         cmd.env("PIER_APPROVAL_TIMEOUT_MS", timeout.to_string()); // read by the approval extension
+        cmd.env("PIER_SETTINGS", crate::settings::path()); // the spending limits, read there at each request
         // It reads and makes documents: `pier document …` (extension/pier-approvals.ts).
         if let Ok(exe) = std::env::current_exe() {
             cmd.env("PIER_EXE", exe);

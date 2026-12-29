@@ -159,6 +159,10 @@ pub struct Settings {
     /// is not read: every file saved then holds the old default, one minute.
     #[serde(rename = "denyAfterSecs")]
     pub auto_deny_secs: u64,
+    /// Dollars a conversation may cost, and all of them in a day, before Pi asks to go on; 0: no limit. The approval
+    /// extension reads both in the file.
+    pub conversation_limit: f64,
+    pub day_limit: f64,
     pub restore_points_days: u64,
     pub renderer: Renderer,
     /// Links, file names, what is chosen: the theme's own (`None`) or this colour for every theme.
@@ -215,6 +219,8 @@ impl Default for Settings {
             flash_when_approval: true,
             keep_awake: true,
             auto_deny_secs: 0,
+            conversation_limit: 0.0,
+            day_limit: 0.0,
             restore_points_days: 30,
             renderer: Renderer::Wgpu,
             accent: None,
@@ -242,6 +248,7 @@ impl Default for Settings {
 /// The values the page offers; a hand-edited file may hold others, which still work.
 pub const TEXT_SIZES: [u16; 4] = [90, 100, 110, 125];
 pub const AUTO_DENY: [u64; 4] = [30, 60, 120, 0];
+pub const SPEND_LIMITS: [f64; 8] = [0.1, 0.5, 1.0, 5.0, 10.0, 20.0, 50.0, 0.0];
 pub const RESTORE_DAYS: [u64; 3] = [7, 30, 90];
 pub const LOG_DAYS: [u64; 3] = [1, 7, 30];
 

@@ -119,11 +119,13 @@ pub fn look_of(folder: &Path) -> Option<Look> {
 /// The command that checks the project at `folder`; for a copy Pi works in apart (a git worktree), its project's.
 pub fn check_of(folder: &Path) -> Option<String> {
     let own = |folder: &Path| look_of(folder)?.check;
-    own(folder).or_else(|| {
-        let git = std::fs::canonicalize(crate::checkpoint::common_dir(&folder.join(".git"))).ok()?;
-        let project = git.parent()?.to_string_lossy();
-        own(Path::new(project.trim_start_matches(r"\\?\")))
-    })
+    own(folder).or_else(|| own(&home_of(folder)?))
+}
+
+/// The project a git worktree is a copy of; a repository's own folder for itself, `None` out of git.
+pub(crate) fn home_of(folder: &Path) -> Option<PathBuf> {
+    let git = std::fs::canonicalize(crate::checkpoint::common_dir(&folder.join(".git"))).ok()?;
+    Some(PathBuf::from(git.parent()?.to_string_lossy().trim_start_matches(r"\\?\")))
 }
 
 fn publish(looks: &[Look]) {
@@ -302,8 +304,12 @@ impl Projects {
 mod tests {
     use super::*;
 
+    /// The looks are the whole program's: a list read by another test would take the place of this one's.
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn order_is_kept_new_on_top_and_moves_stick() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let file = std::env::temp_dir().join(format!("pier-projects-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let (a, b, c) = (PathBuf::from("C:/a"), PathBuf::from("C:/b"), PathBuf::from("C:/c"));
@@ -322,6 +328,7 @@ mod tests {
 
     #[test]
     fn two_windows_keep_each_others_pins() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let file = std::env::temp_dir().join(format!("pier-two-windows-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let a = PathBuf::from("C:/a");
@@ -337,6 +344,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_list_another_program_holds_is_not_written_over() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::windows::fs::OpenOptionsExt;
         let file = std::env::temp_dir().join(format!("pier-held-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
@@ -352,6 +360,7 @@ mod tests {
 
     #[test]
     fn a_look_is_kept_found_by_name_and_outlives_removal() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let file = std::env::temp_dir().join(format!("pier-looks-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let folder = PathBuf::from("C:/work/looks-test");
@@ -388,6 +397,7 @@ mod tests {
 
     #[test]
     fn pins_are_kept_once_and_can_be_taken_off() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let file = std::env::temp_dir().join(format!("pier-pins-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let pin = |t: &str| Pin { file: "C:/s/a.jsonl".into(), folder: "C:/w".into(), title: t.into() };

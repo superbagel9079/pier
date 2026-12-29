@@ -132,6 +132,7 @@ One rule: **all logic goes into the core, with a test; `src/app` only draws and 
 | `src/addons.rs`, `src/roles.rs`, `src/presets.rs`, `src/allowlist.rs` | Skills, servers and packages; roles; presets; allowed commands |
 | `src/settings.rs`, `src/projects.rs`, `src/recent.rs`, `src/archive.rs`, `src/left.rs` | What the user chose or left, each in its file |
 | `src/attach.rs`, `src/film.rs`, `src/film/`, `src/complete.rs` | Pictures and files, films, completion after `/` and `@` |
+| `src/spending.rs` | What the conversations cost, read from Pi's files |
 | `src/updates.rs`, `src/diag.rs`, `src/awake.rs` | Updates, logs, keeping the PC awake |
 | `src/document/` | Word, Excel, PowerPoint and PDF files, read as text and made from Markdown (`source.rs`): `word.rs`, `sheet.rs`, `slides.rs`, `pdf.rs`. The approvals extension uses it through `pier document`. `src/app/document_view.rs` shows these files in the window: Excel and PowerPoint are drawn by egui (`sheet_view.rs`, `slides_view.rs`), a PDF by Edge's reader and Word by WebView2 (`paper.rs`). For Word, `page.rs` turns the file into a web page, `page.js` lays it out in pages and takes the typing, and `page.rs` writes what changed back into the file. |
 | `src/files.rs`, `src/command.rs`, `src/text.rs` | Safe file writing, starting hidden programs, words |
@@ -214,7 +215,7 @@ They are TypeScript files that Pi loads as they are: there is no build step. Aft
 
 | File | What it does |
 |---|---|
-| `extension/pier-approvals.ts` | Decides what asks, what passes and what is refused; makes the preview; keeps the mode; gives Pi the `pier_connect` tool, which asks you to sign in to a forge, and the `make_document` tool; gives the text of a document in place of its bytes when Pi reads one. If anything in the approval of a call fails, the call is refused. |
+| `extension/pier-approvals.ts` | Decides what asks, what passes and what is refused; makes the preview; keeps the mode; gives Pi the `pier_connect` tool, which asks you to sign in to a forge, and the `make_document` tool; gives the text of a document in place of its bytes when Pi reads one; asks at the spending limits, before a request to the model. If anything in the approval of a call fails, the call is refused. |
 | `extension/pier-browser.cjs` | Not an extension: stands before Playwright's MCP server. Draws Pi's pointer in the page and adds `browser_steps`, several gestures in one call |
 | `extension/pier-agents.ts` | Gives Pi the `subagent` tool: scout, planner, worker, reviewer and your own agents. Each is a Pi in RPC mode with the approval extension. 8 tasks at most in one parallel call, 4 at once; the answer given back to the model is cut at 50 KB. In a parallel call, an agent that can write gets a git worktree of its own. It follows the conversation's mode, even when that changes. Without the approval extension, no agent starts. |
 | `extension/pier-models.ts` | Adds your extra accounts (`anthropic~work`) and the models `pier/auto` and `pier/<role>`, which choose the model of each request and pass to the next when one runs out. The one left aside comes back after 30 minutes (`RESTING_MS`). |
@@ -230,6 +231,8 @@ What each one reads:
 | `PIER_ROLES`, else `%APPDATA%\pier\roles.json` | | Yes | Yes |
 | `PIER_APPROVALS_EXTENSION`, `PIER_MODELS_EXTENSION` | | Yes | |
 | `PIER_EXE` | Yes | | |
+| `PIER_SETTINGS` (Pier's `settings.json`: the spending limits, at each request; `spent\` is beside it) | Yes | | |
+| `PIER_AGENT`, set by the agents extension: this Pi is an agent, its conversation counts for it | Yes | | |
 
 Some lists exist twice, in the extension and in Rust. Change both:
 

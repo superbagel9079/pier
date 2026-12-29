@@ -29,6 +29,7 @@ process.env.PIER_ALLOWLIST = join(allowDir, "allowlist.json");
 writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: [] }));
 
 process.env.PIER_APPROVAL_TIMEOUT_MS = "60000"; // read once, as it loads
+process.env.PIER_SETTINGS = join(allowDir, "settings.json");
 const mod = await import(new URL("./pier-approvals.ts", import.meta.url));
 const handlers = {};
 const every = {}; // all the handlers of an event, in order
@@ -859,6 +860,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
   const task = m.message.slice(6).split("\\n")[0];
   if (task === "hang") return;
   if (task === "fail") return out({ type: "response", command: "prompt", success: false, error: "no key" });
+  if (task === "spend") return out({ type: "extension_ui_request", id: "q", method: "confirm", title: "pier-spend", message: "" });
   if (task === "ask") return out({ type: "extension_ui_request", id: "q", method: "confirm", title: "Allow bash?", message: JSON.stringify({ pier: 1, tool: "bash" }) });
   if (task !== "x") {
     if (task === "args") return say("stop", process.argv.slice(2).join(" ")), out({ type: "agent_settled" });
@@ -881,10 +883,15 @@ process.env.PIER_APPROVALS_EXTENSION = fakePi;
 delete process.env.PIER_MODELS_EXTENSION;
 process.argv[1] = fakePi;
 await commands["pier-mode"].handler("accept-edits", mctx);
-setTimeout(() => commands["pier-mode"].handler("plan", mctx), 1000);
+const seen = join(agentDir, "seen.txt");
+const atWork = setInterval(() => {
+  if (!existsSync(seen) || !readFileSync(seen, "utf8").includes("Task: x")) return;
+  clearInterval(atWork);
+  commands["pier-mode"].handler("plan", mctx);
+}, 100);
 const ran = await subagent.execute("1", { agent: "scout", task: "x" }, undefined, undefined, { cwd: agentDir, hasUI: false, ui: {} });
 check(ran.content[0].text === "all done", "an agent that compacts after a failure is not cut in the middle of its work");
-const told = readFileSync(join(agentDir, "seen.txt"), "utf8").trim().split("\n");
+const told = readFileSync(seen, "utf8").trim().split("\n");
 check(told.join() === "/pier-mode accept-edits,Task: x,/pier-mode plan", "going to Plan reaches an agent already at work");
 /** The subagent tool, called with `params`. */
 const agents = (params, { signal, ui = {}, cwd = agentDir } = {}) =>
@@ -956,6 +963,59 @@ for (const answer of [true, false]) {
   check(shown.agent === "scout" && shown.tool === "bash" && asked.content[0].text === `answered ${answer}`, `an agent's request comes with its name, and its answer goes back (${answer})`);
 }
 check((await agents(scout("ask"))).content[0].text === "answered false", "an agent's request nobody can see is refused");
+
+// The spending limits: Pi asks before the request that comes after, the agents ask through it, and a day counts them all.
+{
+  const paid = (cost) => ({ type: "message", message: { role: "assistant", usage: { cost: { total: cost } } } });
+  const entries = [paid(3)]; // an older conversation, taken up again
+  let [asked, notices, stops, answer] = [[], [], 0, 0];
+  const lctx = {
+    sessionManager: { getEntries: () => entries },
+    abort: () => stops++,
+    ui: { notify: (m) => notices.push(m), select: async (title, options) => (asked.push(title), await null, options[answer]) },
+  };
+  const limit = (conversationLimit, dayLimit) => writeFileSync(process.env.PIER_SETTINGS, JSON.stringify({ conversationLimit, dayLimit }));
+  const spent = () => [asked, notices, stops].map((x) => x.length ?? x).join();
+  await every.session_start[0]({}, lctx);
+  await handlers.context({}, lctx);
+  entries.push(paid(1.5), { type: "compaction", usage: { cost: { total: 0.5 } } });
+  await handlers.turn_end({}, lctx);
+  await handlers.context({}, lctx);
+  check(spent() === "0,0,0", "without a limit, nothing asks");
+  limit(5, 0);
+  await handlers.context({}, lctx);
+  check(asked.at(-1) === "This conversation has cost $5.00. Your limit is $5.00." && stops === 0, "at the limit, Pi asks before its next request");
+  entries.push(paid(4));
+  await handlers.context({}, lctx);
+  await handlers.context({}, lctx);
+  check(spent() === "1,1,0" && notices[0].includes("$9.00"), "allowed, it goes on to the next amount, and says once that it comes near");
+  // An agent at work, whose cost the session does not have yet.
+  const gate = globalThis[Symbol.for("pier.spend")];
+  gate.agents.set({}, 1);
+  answer = 1;
+  const both = await Promise.all([gate.mayGoOn(lctx), gate.mayGoOn(lctx)]);
+  check(both.join() === "false,false" && spent() === "2,1,1", "two agents at the limit together: one question, and no stops all");
+  entries.push(paid(1));
+  await handlers.turn_end({}, lctx);
+  // The day: 7 dollars, without the 3 of before.
+  limit(0, 6);
+  answer = 0;
+  await handlers.context({}, lctx);
+  await handlers.context({}, lctx);
+  check(asked.at(-1) === "All your conversations today have cost $7.00. Your limit is $6.00." && asked.length === 3, "the day counts what was paid today, once");
+  process.env.PIER_AGENT = "1";
+  const agent = {};
+  mod.default({ on: (name, fn) => (agent[name] = fn), registerCommand() {}, registerTool() {}, getAllTools: () => [] });
+  delete process.env.PIER_AGENT;
+  const asks = [];
+  await agent.context({}, { ...lctx, ui: { confirm: async (title) => (asks.push(title), false) } });
+  check(asks.join() === "pier-spend" && stops === 2, "an agent asks its conversation, and stops when it may not go on");
+  const real = gate.mayGoOn;
+  gate.mayGoOn = async () => false;
+  check((await agents(scout("spend"), { ui: { confirm: () => check(false, "no card for it") } })).content[0].text === "answered false", "an agent's request waits for the conversation's limit");
+  gate.mayGoOn = real;
+  limit(0, 0);
+}
 
 // Pi itself calls a project with nothing but agents in its .pi trusted: only the user's own word lets them run unasked.
 process.env.PI_CODING_AGENT_DIR = join(agentDir, "pi");

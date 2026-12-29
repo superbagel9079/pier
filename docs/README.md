@@ -87,6 +87,8 @@ When something goes wrong, go to [Troubleshooting](troubleshooting.md#where-to-l
 | Add a skill, a server or a package | [Find and install](add-ons.md#find-and-install) |
 | Look at my site beside the conversation | [Open the browser](browser.md#open-the-browser) |
 | Know what a conversation costs, and spend less | [Cost](models-and-agents.md#cost) |
+| See where the money went, by project and by model | [See where it goes](models-and-agents.md#see-where-it-goes) |
+| Have Pi ask before it spends too much | [Set a limit](models-and-agents.md#set-a-limit) |
 | Go on with another model when one runs out | [Backup models](models-and-agents.md#backup-models-when-a-model-runs-out) |
 | Change the theme, the font or the text size | [Appearance](settings.md#appearance) |
 | Know what leaves my computer | [What the model receives](data-and-privacy.md#what-the-model-receives) and [Network requests](data-and-privacy.md#network-requests) |

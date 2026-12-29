@@ -10,6 +10,7 @@ This page lists every setting of Pier: what it does, its choices, its default, a
 - [Models](#models)
 - [Add-ons](#add-ons)
 - [Accounts](#accounts)
+- [Spending](#spending)
 - [System](#system): Health, Updates, Diagnostics, Advanced
 - [The settings file](#the-settings-file)
 
@@ -108,7 +109,7 @@ How approvals work is on its own page: [Approvals](approvals.md).
 
 | Setting | Choices | Default | What it does | Key in the file |
 |---|---|---|---|---|
-| **Deny a request left unanswered after** | 30 s, 1 min, 2 min, **Never** | Never | A request nobody answers is refused after this time. Pi is told that you did not answer, not that you refused. It applies to conversations started from now on. | `denyAfterSecs` (seconds, `0` for never) |
+| **Deny a request left unanswered after** | 30 s, 1 min, 2 min, **Never**, or your own, from 10 s to a day | Never | A request nobody answers is refused after this time. Pi is told that you did not answer, not that you refused. It applies to conversations started from now on. | `denyAfterSecs` (seconds, `0` for never) |
 | **Allowed commands** | **Edit…** | See [Allowed commands](approvals.md#allowed-commands) | Opens `allowlist.json`: the commands that run without asking, except in Plan. Pier creates the file with its default list the first time. | In `allowlist.json` |
 | **Allowed sites** | A list | None | The sites where Pi clicks and types in Pier's browser without asking, except in Plan. Add one or remove one. See [Allowed sites](browser.md#allowed-sites). | In `sites.json` |
 | **Allow all sites** | On, Off | Off | The same, on every site. A page can hold text that tries to give Pi orders: allowing each site is safer. | In `sites.json` |
@@ -152,6 +153,17 @@ Three tabs: **Skills**, **MCP servers** and **Packages**. Each lists what is ins
 ## Accounts
 
 Your accounts on GitHub, GitLab and Forgejo (Codeberg, Gitea), which Pi and Pier use for git. See [Sign in](git.md#sign-in-to-github-gitlab-or-forgejo). The code hosts' own tools (`gh`, `glab`, `tea`) keep the accounts. Pier never sees your password or token.
+
+## Spending
+
+What Pi's conversations cost, over **7 days**, **30 days** or **12 months**: by day, by project, by model and by conversation. See [See where it goes](models-and-agents.md#see-where-it-goes).
+
+Under **Limits**:
+
+| Setting | Choices | Default | What it does | Key in the file |
+|---|---|---|---|---|
+| **Ask when a conversation has cost** | **$0.10** to **$50**, **No limit**, or your own | No limit | At this amount, Pi waits for your answer before it goes on. It applies at once. See [Set a limit](models-and-agents.md#set-a-limit). | `conversationLimit` (dollars, `0` for none) |
+| **Ask when a day has cost** | **$0.10** to **$50**, **No limit**, or your own | No limit | The same, for all your conversations of the day. | `dayLimit` (dollars, `0` for none) |
 
 ## System
 

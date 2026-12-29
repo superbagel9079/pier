@@ -8,11 +8,13 @@ mod roles;
 use super::style::Tip;
 use super::{PierApp, icons, open_in_editor, style};
 use eframe::egui::{self, Color32, RichText};
-use pier::settings::{AUTO_DENY, Backdrop, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, Settings, TEXT_SIZES, Theme};
+use pier::settings::{
+    AUTO_DENY, Backdrop, Corners, Gradient, Look, Material, Motion, RESTORE_DAYS, Renderer, SPEND_LIMITS, Settings, TEXT_SIZES, Theme,
+};
 
 /// Every page: key, title, icon, and a line on what it is when its title is not enough. Those that share an entry of the
 /// menu (`NAV`) are its tabs, or parts of one page.
-pub(super) const PAGES: [(&str, &str, icons::Icon, &str); 16] = [
+pub(super) const PAGES: [(&str, &str, icons::Icon, &str); 17] = [
     ("appearance", "Appearance", icons::PALETTE, ""),
     ("conversations", "Conversations", icons::MESSAGE_SQUARE, ""),
     ("notifications", "Notifications", icons::BELL, ""),
@@ -25,13 +27,19 @@ pub(super) const PAGES: [(&str, &str, icons::Icon, &str); 16] = [
     ("mcp", "MCP servers", icons::PLUG, "Tools and data from other programs and services."),
     ("packages", "Packages", icons::PACKAGE, "Extensions, skills, prompts and themes shared as one, from npm or git."),
     ("accounts", "Accounts", icons::USER, ""),
+    (
+        "spending",
+        "Spending",
+        icons::CHART_LINE,
+        "What Pi's conversations cost, at the prices it knows. With a subscription: what the same use would cost with a key.",
+    ),
     ("health", "Health", icons::HEART_PULSE, ""),
     ("updates", "Updates", icons::DOWNLOAD, ""),
     ("diagnostics", "Diagnostics", icons::BUG, ""),
     ("advanced", "Advanced", icons::SETTINGS, ""),
 ];
 /// The menu: title, icon, the pages under it (the first is where it opens); an empty title is a gap.
-const NAV: [(&str, icons::Icon, &[&str]); 10] = [
+const NAV: [(&str, icons::Icon, &[&str]); 11] = [
     ("Appearance", icons::PALETTE, &["appearance"]),
     ("Conversations", icons::MESSAGE_SQUARE, &["conversations"]),
     ("Approvals", icons::SHIELD, &["approvals"]),
@@ -40,6 +48,7 @@ const NAV: [(&str, icons::Icon, &[&str]); 10] = [
     ("Models", icons::CPU, &["models"]),
     ("Add-ons", icons::PLUG, &["skills", "mcp", "packages"]),
     ("Accounts", icons::USER, &["accounts"]),
+    ("Spending", icons::CHART_LINE, &["spending"]),
     ("", icons::X, &[]),
     ("System", icons::HEART_PULSE, &["health", "updates", "diagnostics", "advanced"]),
 ];
@@ -191,6 +200,7 @@ impl PierApp {
         let projects = history.projects.get_or_insert_with(|| pier::projects::Projects::load_folded(pier::projects::path()));
         let mut action = None;
         let mut go = None;
+        let mut reopen = None;
         let folders = super::projects_page::listed(ws, projects);
         egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 32, right: 32, top: 26, bottom: 0 })).show(ui, |ui| {
             super::motion::section(ui, page_id().with("waiting"), waiting.is_some(), false, |ui| {
@@ -244,6 +254,11 @@ impl PierApp {
                             },
                             "health" => go = super::health_page::show(ui, ws).or(go),
                             "accounts" => super::accounts_page::show(ui),
+                            "spending" => {
+                                reopen = super::spending_page::show(ui);
+                                style::section(ui, "Limits", true);
+                                groups(ui, page, &rows(page, s), s, error);
+                            }
                             "updates" => {
                                 super::updates_page::show(ui);
                                 ui.add_space(16.0);
@@ -295,6 +310,12 @@ impl PierApp {
         }
         if let Some(super::projects_page::Action::Remove(folder)) = action {
             self.remove_project(&folder);
+        }
+
+        if let Some((folder, file)) = reopen {
+            self.ws.open(&folder, pier::workspace::Launch::Resume(&file), super::waker(ui.ctx()));
+            self.show_tab(self.ws.active);
+            close = true;
         }
 
         // Escape in a field (the search, a key being typed) leaves the field, not the settings.
@@ -472,8 +493,18 @@ const ACCENTS: [[u8; 3]; 6] = [[76, 141, 255], [155, 123, 255], [240, 111, 168],
 fn delay(secs: u64) -> String {
     match secs {
         0 => "Never".into(),
+        s if s % 3600 == 0 => format!("{} h", s / 3600),
         s if s % 60 == 0 => format!("{} min", s / 60),
         s => format!("{s} s"),
+    }
+}
+
+/// "$5", "$0.50"; 0 is no limit.
+fn dollars(n: f64) -> String {
+    match n {
+        0.0 => "No limit".into(),
+        n if n.fract() == 0.0 => format!("${n}"),
+        n => format!("${n:.2}"),
     }
 }
 
@@ -482,6 +513,71 @@ fn dropdown_of<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, values: &[
     let labels: Vec<(T, String)> = values.iter().map(|&v| (v, label(v))).collect();
     let options: Vec<(T, &str)> = labels.iter().map(|(v, l)| (*v, l.as_str())).collect();
     style::dropdown(ui, value, &options, None);
+}
+
+/// `dropdown_of` with a field at the foot of its menu for a value of the user's own: `read` makes it of what is written.
+fn dropdown_or_own<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    values: &[T],
+    label: impl Fn(T) -> String,
+    hint: &str,
+    read: impl Fn(&str) -> Option<T>,
+) {
+    let now = *value;
+    let button = style::value_button(ui, &label(now), None::<fn(&egui::Ui, egui::Rect)>);
+    let id = button.id.with("own value");
+    let (_, open) = super::menu::under(ui, button, |ui| {
+        let mut pick = None;
+        for v in values.iter().copied().chain((!values.contains(&now)).then_some(now)) {
+            if super::menu::Item::new(&label(v)).chosen(v == now).show(ui).clicked() {
+                pick = Some(v);
+            }
+        }
+        super::menu::separator(ui);
+        let mut written: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let field = super::menu::field(ui, &mut written, hint, icons::PENCIL, 12);
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // What it was understood as, before it is chosen.
+        match read(&written) {
+            Some(own) => {
+                if super::menu::Item::new(&format!("Set to {}", label(own))).show(ui).clicked() || entered {
+                    pick = Some(own);
+                }
+            }
+            None if !written.trim().is_empty() => super::menu::note(ui, hint),
+            None => {}
+        }
+        ui.data_mut(|d| d.insert_temp(id, written));
+        if let Some(v) = pick {
+            *value = v;
+            ui.close();
+        }
+    });
+    if open.is_none() {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+}
+
+/// Seconds of "45 s", "5 min" or "1 h"; a number alone is minutes. From 10 s, the time to read a request, to a day.
+fn delay_of(written: &str) -> Option<u64> {
+    let written = written.trim().to_lowercase().replace(',', ".");
+    let (number, unit) = written.split_at(written.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(written.len()));
+    let each = match unit.trim() {
+        "s" | "sec" | "second" | "seconds" => 1.0,
+        "" | "m" | "min" | "minute" | "minutes" => 60.0,
+        "h" | "hour" | "hours" => 3600.0,
+        _ => return None,
+    };
+    let secs = (number.parse::<f64>().ok()? * each).round();
+    (10.0..=86400.0).contains(&secs).then_some(secs as u64)
+}
+
+/// Dollars of "7.5", "7,50" or "$7.50": from a cent to 10,000.
+fn dollars_of(written: &str) -> Option<f64> {
+    let number = written.trim().trim_start_matches('$').trim_end_matches('$').trim().replace(',', ".");
+    let cents = (number.parse::<f64>().ok()? * 100.0).round();
+    (1.0..=1_000_000.0).contains(&cents).then_some(cents / 100.0)
 }
 
 /// A row of the usual kind.
@@ -505,6 +601,7 @@ fn rows(page: &str, s: &Settings) -> Vec<Row> {
         "appearance" => appearance_rows(s),
         "conversations" => conversation_rows(),
         "approvals" => approval_rows(),
+        "spending" => spending_rows(),
         "models" => model_rows(),
         "updates" => update_rows(),
         "diagnostics" => diagnostic_rows(),
@@ -720,7 +817,7 @@ fn site_list(ui: &mut egui::Ui, error: &mut Option<String>) {
 fn approval_rows() -> Vec<Row> {
     vec![
         row("", "Deny a request left unanswered after", "In conversations started from now on.", |ui, s, _| {
-            dropdown_of(ui, &mut s.auto_deny_secs, &AUTO_DENY, delay);
+            dropdown_or_own(ui, &mut s.auto_deny_secs, &AUTO_DENY, delay, "Your own: 45 s, 5 min, 1 h", delay_of);
         }),
         row("", "Allowed commands", "They run without asking, except in Plan.", |ui, _, error| {
             if ui.add(style::button(ui, "Edit…")).clicked()
@@ -752,6 +849,17 @@ fn approval_rows() -> Vec<Row> {
             {
                 *error = Some(format!("Cannot open presets.json: {e}"));
             }
+        }),
+    ]
+}
+
+fn spending_rows() -> Vec<Row> {
+    vec![
+        row("", "Ask when a conversation has cost", "Pi waits for your answer before it goes on.", |ui, s, _| {
+            dropdown_or_own(ui, &mut s.conversation_limit, &SPEND_LIMITS, dollars, "Your own amount: $7.50", dollars_of);
+        }),
+        row("", "Ask when a day has cost", "In all your conversations.", |ui, s, _| {
+            dropdown_or_own(ui, &mut s.day_limit, &SPEND_LIMITS, dollars, "Your own amount: $7.50", dollars_of);
         }),
     ]
 }
@@ -1119,6 +1227,15 @@ mod tests {
             assert!(part || NAV.iter().any(|n| n.2.contains(&key)), "{title}");
         }
         assert!(NAV.iter().flat_map(|n| n.2).all(|key| PAGES.iter().any(|p| p.0 == *key)));
+    }
+
+    #[test]
+    fn a_delay_and_an_amount_are_read_as_people_write_them() {
+        let delays = ["45", "45 s", "1,5 min", "2h", "9 s", "2 days", "", "min", "1.2.3"].map(delay_of);
+        assert_eq!(delays, [Some(2700), Some(45), Some(90), Some(7200), None, None, None, None, None]);
+        let amounts = ["7.5", "7,50 $", "$20", "0.001", "0", "-5", "inf", "nan", "a lot"].map(dollars_of);
+        assert_eq!(amounts, [Some(7.5), Some(7.5), Some(20.0), None, None, None, None, None, None]);
+        assert_eq!([90, 7200].map(delay), ["90 s", "2 h"]);
     }
 
     #[test]

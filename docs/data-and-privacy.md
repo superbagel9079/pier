@@ -113,6 +113,7 @@ Paste a path into the address bar of the Explorer to open it.
 | `archived.json` | Which conversations are archived | Never |
 | `roles.json` | The models of each role, and the names of your extra accounts (no key) | Never |
 | `presets.json` | [Presets](models-and-agents.md#presets). Created when you first open it. | Never |
+| `spent\` | What today's conversations cost, in dollars: amounts, and nothing else. For the [day's limit](models-and-agents.md#set-a-limit). | The next day |
 | `sites.json` | [Allowed sites](browser.md#allowed-sites) of the browser. Created when you first allow a site for good. | Never |
 | `pier-browser.cjs` | What gives Pi its pointer in the browser. Written again at each start. | Never |
 | `allowlist.json` | [Allowed commands](approvals.md#allowed-commands). Created when you first open or extend it. | Never |

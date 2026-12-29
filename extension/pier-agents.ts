@@ -353,9 +353,14 @@ async function agentArgs(agent: AgentConfig, defaults: Run["defaults"], approval
 	return { args, model, promptDir };
 }
 
+/** The conversation's spending, kept by pier-approvals.ts in this same Pi. */
+const spend = () => (globalThis as any)[Symbol.for("pier.spend")];
+
 /** An agent's dialog, asked in this conversation with its name on it. Returns the answer to send back, if it waits for one. */
 async function answerDialog(ctx: any, req: any, agentName: string, worktree?: Worktree): Promise<object | undefined> {
 	if (req.method === "confirm") {
+		// Before each request to its model, an agent asks whether the spending limit lets it (pier-approvals.ts).
+		if (req.title === "pier-spend") return { confirmed: (await spend()?.mayGoOn(ctx)) ?? true };
 		if (!ctx.hasUI) return { confirmed: false };
 		let message = req.message ?? "";
 		try {
@@ -399,6 +404,7 @@ function recordMessage(result: SingleResult, msg: any) {
 		result.usage.cacheRead += u.cacheRead ?? 0;
 		result.usage.cacheWrite += u.cacheWrite ?? 0;
 		result.usage.cost += u.cost?.total ?? 0;
+		spend()?.agents.set(result, result.usage.cost);
 		result.usage.contextTokens = u.totalTokens ?? result.usage.contextTokens;
 		// The model that wrote it: under a role's model (pier/worker), the one it picked.
 		if (msg.provider && msg.model) result.model = `${msg.provider}/${msg.model}`;
@@ -523,7 +529,7 @@ function drive(
 		try {
 			const planted = plantedProgram(run.cwd);
 			if (planted) throw new Error(`${run.cwd} holds ${planted}, which Windows would run instead of the real one: the agent was not started`);
-			proc = spawn(inv.command, inv.args, { cwd: run.cwd, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+			proc = spawn(inv.command, inv.args, { cwd: run.cwd, env: { ...process.env, PIER_AGENT: "1" }, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
 		} catch (e) {
 			finish(null, e instanceof Error ? e : new Error(String(e)));
 			return;

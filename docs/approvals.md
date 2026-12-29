@@ -262,6 +262,8 @@ An extension can set a time limit on its question. A ring then empties on the ca
 
 Limits: extensions that draw their own screen in a terminal do not work in Pier, and what an extension adds around the message box or in the window title does not show. A question with choices or a text field asked from inside an agent is cancelled by itself. Only yes or no questions reach you from an agent.
 
+Pi also asks here when a conversation or a day reaches the [spending limit](models-and-agents.md#set-a-limit) you set. This card has no **Skip**: Alt+N stops Pi, as **Stop here** does.
+
 ## Requests in other conversations
 
 A conversation that waits for you is marked with a yellow dot on its tab. To find them:
@@ -281,7 +283,7 @@ By default, a request waits until you answer, however long that takes.
 To have requests denied by themselves:
 
 1. Open **Settings** > **Approvals**.
-2. Set **Deny a request left unanswered after** to **30 s**, **1 min**, **2 min** or **Never** (the default).
+2. Set **Deny a request left unanswered after** to **30 s**, **1 min**, **2 min** or **Never** (the default), or write your own at the foot of the menu: `45 s`, `5 min`, `1 h`, from 10 seconds to a day. A number alone is minutes.
 
 The choice applies to conversations started from then on. It does not cover the questions that extensions ask, nor **Run the project's own agents?**: those wait for you.
 

@@ -276,7 +276,8 @@ fn question_card(ui: &mut egui::Ui, a: &Approval, ask: &Ask, armed: bool, waitin
         style::card(ui).inner_margin(egui::Margin { left: 12, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 8.0);
-            let area = egui::ScrollArea::vertical().id_salt(("question", &a.id)).max_height(room);
+            // Its whole height at once, up to `room`: the panel around it is as tall as it was, which would cut a choice.
+            let area = egui::ScrollArea::vertical().id_salt(("question", &a.id)).max_height(room).min_scrolled_height(room);
             style::scrolled(ui, area, [false, true], |ui| {
                 ui.horizontal_top(|ui| {
                     // Beside the question's first line.
@@ -315,6 +316,11 @@ fn question_card(ui: &mut egui::Ui, a: &Approval, ask: &Ask, armed: bool, waitin
                 }
                 send = Some(text);
             }
+            // The spending limit's (extension/pier-approvals.ts): no answer stops Pi, which this choice says better.
+            let says_stop = matches!(ask, Ask::Choice(options) if options.iter().any(|o| o == "Stop here"));
+            if says_stop && waiting == 0 {
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.set_min_height(style::CONTROL_H);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -324,7 +330,7 @@ fn question_card(ui: &mut egui::Ui, a: &Approval, ask: &Ask, armed: bool, waitin
                         answer = Some(Answer::Say(text));
                     }
                     let skip = egui::Button::new(RichText::new("Skip").color(t.dim)).frame_when_inactive(false);
-                    if ui.add_enabled(armed, skip).tip(format!("Pi goes on without an answer ({})", DENY_KEY.1)).clicked() {
+                    if !says_stop && ui.add_enabled(armed, skip).tip(format!("Give no answer ({})", DENY_KEY.1)).clicked() {
                         answer = Some(Answer::Deny);
                     }
                     last_seconds(ui, a, now);

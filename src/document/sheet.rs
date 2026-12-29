@@ -853,7 +853,7 @@ fn general(n: f64) -> String {
 }
 
 /// The year, month and day of a day counted as Excel does.
-fn civil(serial: i64) -> (i64, u32, u32) {
+pub(crate) fn civil(serial: i64) -> (i64, u32, u32) {
     // Excel believes there was a February 29 in 1900.
     let days = serial - 25569 + i64::from(serial < 60) + 719_468;
     let era = days.div_euclid(146_097);
@@ -866,7 +866,7 @@ fn civil(serial: i64) -> (i64, u32, u32) {
 }
 
 /// The day Excel counts for a date, if there is one.
-fn serial(year: i64, month: u32, day: u32) -> Option<i64> {
+pub(crate) fn serial(year: i64, month: u32, day: u32) -> Option<i64> {
     let y = year - i64::from(month <= 2);
     let doy = (153 * (i64::from(month) + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
     let yoe = y.rem_euclid(400);
@@ -874,7 +874,7 @@ fn serial(year: i64, month: u32, day: u32) -> Option<i64> {
     (n > 60 && civil(n) == (year, month, day)).then_some(n)
 }
 
-fn date(n: f64, format: &str) -> String {
+pub(crate) fn date(n: f64, format: &str) -> String {
     const MONTHS: [&str; 12] =
         ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     const DAYS: [&str; 7] = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
