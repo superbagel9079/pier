@@ -23,6 +23,7 @@ pub mod recent;
 pub mod roles;
 pub mod session;
 pub mod settings;
+pub mod sites;
 pub mod text;
 pub mod updates;
 pub mod workspace;

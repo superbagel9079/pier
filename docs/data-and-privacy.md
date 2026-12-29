@@ -112,6 +112,8 @@ Paste a path into the address bar of the Explorer to open it.
 | `archived.json` | Which conversations are archived | Never |
 | `roles.json` | The models of each role, and the names of your extra accounts (no key) | Never |
 | `presets.json` | [Presets](models-and-agents.md#presets). Created when you first open it. | Never |
+| `sites.json` | [Allowed sites](browser.md#allowed-sites) of the browser. Created when you first allow a site for good. | Never |
+| `pier-browser.cjs` | What gives Pi its pointer in the browser. Written again at each start. | Never |
 | `allowlist.json` | [Allowed commands](approvals.md#allowed-commands). Created when you first open or extend it. | Never |
 | `updates.json` | What the last update check found | When Pier relaunches after an update |
 | `left.json`, `left.lock` | The text of the messages written and not sent, that of the New conversation page and its folder, and the conversations that were open. Pictures and files you attached are not kept. Saved about a second after you stop typing. | A message leaves the file when you send or erase it |
@@ -249,6 +251,7 @@ Close Pier first.
 |---|---|
 | Every setting | `%APPDATA%\pier\settings.json` |
 | The allowed commands | `%APPDATA%\pier\allowlist.json`: the default list applies again |
+| The allowed sites | `%APPDATA%\pier\sites.json` |
 | The roles and extra accounts | `%APPDATA%\pier\roles.json` |
 | The names, icons and order of projects | `%APPDATA%\pier\projects.json` |
 | The restore points | `%APPDATA%\pier\checkpoints`. They cannot be recovered. |

@@ -38,6 +38,8 @@ struct Envelope {
     risks: Vec<String>,
     #[serde(default)]
     allow_as: Option<String>,
+    #[serde(default)]
+    sites: Vec<String>,
     /// Pi asks Pier to sign in to a forge (its `pier_connect` tool).
     #[serde(default)]
     connect: Option<Connect>,
@@ -93,6 +95,8 @@ pub struct Approval {
     pub risks: Vec<String>,
     /// What "always allow" would add to the allowlist; `None` when this command can never be allowlisted.
     pub allow_as: Option<String>,
+    /// The sites a gesture in Pier's browser is on: the user may allow them. Empty: it asks each time.
+    pub sites: Vec<String>,
     /// A sign-in Pi asks for: allowing it starts the sign-in in Pier.
     pub connect: Option<Connect>,
     /// The agent that asks (one Pi called), when it is not the conversation's Pi.
@@ -124,6 +128,7 @@ impl Transcript {
         let env = serde_json::from_str::<Envelope>(message).ok().filter(|e| e.pier == ENVELOPE_VERSION);
         let connect = env.as_ref().and_then(|e| e.connect.clone()).filter(|_| env.as_ref().is_some_and(|e| e.tool == "pier_connect"));
         let agent = env.as_ref().and_then(|e| e.agent.clone()).filter(|a| !a.trim().is_empty());
+        let sites = env.as_ref().map(|e| e.sites.clone()).unwrap_or_default();
         let (tool, message, outside, unchecked, path, diff, risks, allow_as) = match env {
             Some(e) => {
                 let outside = e.outside.as_ref().filter(|t| !t.is_empty()).map(|t| outside_warning(t, e.outside_guessed));
@@ -160,6 +165,7 @@ impl Transcript {
             diff,
             risks,
             allow_as,
+            sites,
             connect,
             agent,
         });
@@ -181,7 +187,7 @@ impl Transcript {
     /// Answers question `id`, only if it is the one shown.
     pub fn answer_with(&mut self, id: &str, value: String) {
         if self.approvals.front().is_some_and(|a| a.id == id && a.ask.is_some()) {
-            self.resolve(Command::answer_dialog(id, value), false, "Answered", "answered");
+            self.resolve(Command::answer_dialog(id, value), None, "Answered", "answered");
         }
     }
 
@@ -189,13 +195,21 @@ impl Transcript {
     pub fn answer(&mut self, id: &str, approved: bool) -> bool {
         let Some(a) = self.approvals.front().filter(|a| a.id == id) else { return false };
         if a.ask.is_some() {
-            self.resolve(Command::cancel_dialog(id), false, "Skipped", "refused");
+            self.resolve(Command::cancel_dialog(id), None, "Skipped", "refused");
         } else if approved {
-            self.resolve(Command::confirm(id, true), true, "Allowed", "allowed");
+            self.resolve(Command::confirm(id, true), Some("allowed by you"), "Allowed", "allowed");
         } else {
-            self.resolve(Command::confirm(id, false), false, "Denied", "refused");
+            self.resolve(Command::confirm(id, false), None, "Denied", "refused");
         }
         true
+    }
+
+    /// Allows the gestures in the browser that wait on sites the user `allowed`, without a card.
+    pub(crate) fn pass_sites(&mut self, allowed: impl Fn(&str) -> bool) {
+        while let Some(a) = self.approvals.front().filter(|a| !a.sites.is_empty() && a.sites.iter().all(|s| allowed(s))) {
+            let command = Command::confirm(&a.id, true);
+            self.resolve(command, Some("allowed site"), "Allowed", "allowed");
+        }
     }
 
     /// Whether the shown approval has been on screen long enough to take a click.
@@ -210,7 +224,7 @@ impl Transcript {
             Some(_) => (Command::cancel_dialog(&a.id), "No answer in time"),
             None => (Command::confirm(&a.id, false), "Denied, no answer in time"),
         };
-        self.resolve(command, false, verdict, "expired");
+        self.resolve(command, None, verdict, "expired");
     }
 
     /// The entries since the last message, the newest first.
@@ -251,12 +265,12 @@ impl Transcript {
         }
     }
 
-    fn resolve(&mut self, command: Command, approved: bool, verdict: &str, decision: &'static str) {
+    fn resolve(&mut self, command: Command, allowed: Option<&str>, verdict: &str, decision: &'static str) {
         let Some(a) = self.approvals.pop_front() else { return };
         self.outbox.push(command);
         self.journal.push(Record::ApprovalDecided { id: a.id.clone(), decision });
         // Allowed: a tag on its step, folded with it; only refusals stay in sight as a line.
-        let tagged = approved && a.tool.as_deref().is_some_and(|tool| self.tag_allowed(tool, "allowed by you"));
+        let tagged = allowed.zip(a.tool.as_deref()).is_some_and(|(by, tool)| self.tag_allowed(tool, by));
         if !tagged {
             // Another extension's dialog: the first line of its title.
             let what = match a.tool.as_deref() {

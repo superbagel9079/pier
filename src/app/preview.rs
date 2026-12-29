@@ -1486,6 +1486,41 @@ fn preview_features() {
         let id = app.browsers.open("localhost:5173");
         app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
     });
+    // Pi asks for a gesture on a site: what the user may allow at once; then what waits, from the rail.
+    let mut site = harness(
+        egui::vec2(1400.0, 820.0),
+        true,
+        |_| {},
+        |app| {
+            in_project(app);
+            super::behaviour::asked_on(&mut app.ws.tabs[0], "a", &["shop.example"]);
+        },
+    );
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    site.run_steps(4);
+    site.get_by_label("Allow site").click();
+    site.run_steps(40);
+    save(&mut site, "browser-site");
+    site.key_press(egui::Key::Escape);
+    site.run_steps(20);
+    site.get_by_role_and_label(egui::accesskit::Role::Button, "Waiting for you").click();
+    site.run_steps(40);
+    save(&mut site, "rail-waiting");
+    // Pi's page, taken by the user.
+    super::browser::pause(true);
+    shoot("browser-paused", egui::vec2(1400.0, 820.0), true, |app| {
+        in_project(app);
+        for line in [
+            r#"{"type":"agent_start"}"#,
+            r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"mcp__pier_browser__browser_click"}}"#,
+        ] {
+            app.ws.tabs[0].t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+        }
+        let id = app.browsers.open("localhost:5173");
+        app.panes = Some(super::panes::Preset::Columns.build(&[app.ws.tabs[0].id, id]));
+    });
+    super::browser::pause(false);
     // The help of a pane's head, under its title.
     let mut head = harness(
         egui::vec2(1400.0, 820.0),
@@ -2249,6 +2284,50 @@ fn a_folded_projects_conversations_are_a_hover_away() {
 /// A long error with its code and Retry, in a narrow window at 150 %: the code and Retry stay inside the card.
 #[test]
 #[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
+fn preview_browser_steps() {
+    let _gpu = gpu();
+    // What Pi did in the browser, in words; a failure says why, not the page.
+    shoot("browser-steps", egui::vec2(1000.0, 700.0), true, |app| {
+        app.ws.tabs = vec![Tab::offline("C:/work/blog")];
+        for line in [
+            r#"{"type":"agent_start"}"#,
+            r#"{"type":"message_start","message":{"role":"user","content":"Look for the cursor on Wikipedia."}}"#,
+        ] {
+            app.ws.tabs[0].t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+        }
+        let mut step = |id: &str, tool: &str, args: serde_json::Value, failed: bool, said: &str| {
+            let name = format!("mcp__pier_browser__browser_{tool}");
+            for line in [
+                serde_json::json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+                serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":id,"toolName":name}}),
+                serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"id":id,"name":name,"arguments":args}}}),
+                serde_json::json!({"type":"tool_execution_end","toolCallId":id,"toolName":name,"isError":failed,"result":{"content":[{"type":"text","text":said}]}}),
+            ] {
+                app.ws.tabs[0].t.apply_event(&parse_line(line.to_string().as_bytes()).unwrap().unwrap());
+            }
+        };
+        let page = "### Page\n- Page URL: https://fr.wikipedia.org/\n### Page, in short\n- search [ref=e1]\n- main [ref=e2]";
+        step("a", "navigate", serde_json::json!({"url":"https://fr.wikipedia.org"}), false, page);
+        step(
+            "b",
+            "steps",
+            serde_json::json!({"steps":[{"do":"click","target":"f2e18"},{"do":"type","text":"Curseur","element":"Search"},{"do":"press","text":"Enter"}]}),
+            false,
+            page,
+        );
+        step(
+            "c",
+            "click",
+            serde_json::json!({"target":"e4","element":"Send"}),
+            true,
+            &format!("### Error\nTimeout: the element is under another one.\n{page}"),
+        );
+        step("d", "take_screenshot", serde_json::json!({}), false, "");
+    });
+}
+
+#[test]
+#[ignore = "renders screens: cargo test --bin pier preview -- --ignored"]
 fn preview_error_card() {
     let _gpu = gpu();
     // An edit waiting for an answer: every line of its diff, in the code's colours.
@@ -2360,10 +2439,57 @@ fn preview_ask() {
         app.ws.tabs = vec![written(), written()];
         app.quit_ask = true;
     });
+    shoot("ask-quit-working", size, true, |app| {
+        app.ws.tabs = vec![sample_tab(true)];
+        app.quit_ask = true;
+    });
     let mut close = harness(size, true, |_| {}, |app| app.ws.tabs = vec![written()]);
     close.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     close.run_steps(3);
     save(&mut close, "ask-close");
+}
+
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_changed_documents() {
+    let _gpu = gpu();
+    let dir = std::env::temp_dir().join(format!("pier-preview-changed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let made = |name: &str, from: &str, text: &str| {
+        std::fs::write(dir.join(from), text).unwrap();
+        pier::document::make(&dir.join(from), &dir.join(name)).unwrap();
+        std::fs::read(dir.join(name)).unwrap()
+    };
+    let changed = |name: &str, from: &str, old: Option<&str>, new: &str| {
+        let old = old.map(|old| made(name, from, old));
+        (name.to_owned(), pier::document::compared(std::path::Path::new(name), old, made(name, from, new)))
+    };
+    let prices = "Product,Price,January,February,Total\nCoffee,2.40 €,810,934,=SUM(C2:D2)\nBreakfast,9.50 €,402,515,=SUM(C3:D3)\nSoup of the day,7.20 €,344,301,=SUM(C4:D4)\n";
+    let words = "# Lease\n\nThe lease runs for three years from 1 March 2026. The rent is 1,450 € a month, paid on the first. Either side can end it with three months' notice.\n\n## Repairs\n\nThe owner pays for the roof and the walls.\n";
+    let documents = vec![
+        changed("prices.xlsx", "p.csv", Some(prices), &(prices.replace("9.50", "9.90") + "Cake,4.10 €,288,342,=SUM(C5:D5)\n")),
+        changed("lease.docx", "l.md", Some(words), &words.replace("three years", "six years").replace("1,450", "1,390")),
+        changed("notes.docx", "n.md", None, "What the owner said on the phone. To check with the bank.\n"),
+    ];
+    std::fs::remove_dir_all(&dir).unwrap();
+    shoot("changed-documents", egui::vec2(1300.0, 860.0), true, |app| {
+        let mut tab = sample_tab(false);
+        // As an edit's patch, which shows the same way.
+        for (n, (path, patch)) in documents.into_iter().enumerate() {
+            let part = |event| serde_json::json!({"type": "message_update", "assistantMessageEvent": event});
+            let call = serde_json::json!({"id": path, "name": "edit", "arguments": {"path": path}});
+            let result = serde_json::json!({"details": {"patch": patch}});
+            for line in [
+                part(serde_json::json!({"type": "toolcall_start", "contentIndex": n, "id": path, "toolName": "edit"})),
+                part(serde_json::json!({"type": "toolcall_end", "contentIndex": n, "toolCall": call})),
+                serde_json::json!({"type": "tool_execution_end", "toolCallId": path, "toolName": "edit", "isError": false, "result": result}),
+            ] {
+                tab.t.apply_event(&parse_line(line.to_string().as_bytes()).unwrap().unwrap());
+            }
+        }
+        app.review = Some(tab.id);
+        app.ws.tabs = vec![tab];
+    });
 }
 
 /// Escape over "Stop …?" keeps the conversation: it must not stop Pi, as it does with nothing in the way.
@@ -2555,6 +2681,16 @@ fn preview_documents() {
         h.run_steps(2);
         h.drop_at(egui::pos2(800.0, 280.0));
         h.run_steps(3);
+    });
+    shot("document-excel-menu", "sales.xlsx", wide, true, &|h| {
+        super::behaviour::click_with(h, egui::pos2(620.0, 230.0), egui::PointerButton::Secondary);
+        h.run_steps(8);
+    });
+    shot("document-excel-find", "sales.xlsx", wide, true, &|h| {
+        h.get_by_label("Find in the file (Ctrl+F)").click();
+        h.run_steps(4);
+        h.event(egui::Event::Text("coffee".into()));
+        h.run_steps(8);
     });
     if let Ok(files) = std::env::var("PIER_DOCUMENTS") {
         for (i, file) in files.split(';').enumerate() {

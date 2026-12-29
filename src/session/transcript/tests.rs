@@ -108,6 +108,24 @@ fn questions_wait_for_an_answer_and_status_is_kept() {
 }
 
 #[test]
+fn a_gesture_passes_only_where_every_site_is_allowed() {
+    let mut t = Transcript::default();
+    let ask = |id: &str, sites: &str| {
+        let env = format!(r#"{{"pier":1,"tool":"mcp__pier_browser__browser_click","detail":"e5","outside":[]{sites}}}"#);
+        let line = serde_json::json!({"type":"extension_ui_request","id":id,"method":"confirm","title":"Allow?","message":env});
+        line.to_string()
+    };
+    let lines =
+        [ask("a", r#","sites":["a.org"]"#), ask("b", r#","sites":["a.org","b.org"]"#), ask("c", r#","sites":["a.org"]"#), ask("d", "")];
+    feed(&mut t, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    t.pass_sites(|s| s == "a.org");
+    assert_eq!(t.outbox, [Command::confirm("a", true)]);
+    t.pass_sites(|_| true);
+    assert_eq!(t.outbox.len(), 3);
+    assert_eq!(t.approvals.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["d"], "no site said: it asks");
+}
+
+#[test]
 fn a_question_skipped_late_or_left_by_its_command_is_cancelled() {
     let mut t = Transcript::default();
     let ask = |id: &str| format!(r#"{{"type":"extension_ui_request","id":"{id}","method":"input","title":"Name?","timeout":60000}}"#);
@@ -755,6 +773,9 @@ fn tool_calls_read_as_one_short_line() {
     assert_eq!(tool_summary(r#"mcp__x {"a":1}"#), ("mcp__x", r#"{"a":1}"#.to_owned()), "no known target: the arguments");
     assert_eq!(tool_summary(r#"bash {"command":"echo …"#).0, "bash", "a cut call still has its name");
     assert_eq!(tool_summary("read").1, "", "no arguments yet (still streaming)");
+    let steps = r#"mcp__pier_browser__browser_steps {"steps":[{"do":"click","target":"f2e18"},{"do":"type","target":"e1","element":"Name","text":"Ada"},{"do":"check","target":"[name=x]"}]}"#;
+    assert_eq!(tool_summary(steps).1, r#"click, type "Ada" in Name, check [name=x]"#, "in words, without the page's numbers");
+    assert_eq!(tool_summary(r#"mcp__pier_browser__browser_navigate {"url":"a.org"}"#).1, "a.org");
     // Half-written arguments read as far as they go, never as raw JSON.
     assert_eq!(tool_summary(r#"bash {"command": "ls -la"#).1, "ls -la");
     assert_eq!(tool_summary(r#"bash {"command": "echo \"hi\" && ls"#).1, r#"echo "hi" && ls"#);
@@ -807,6 +828,7 @@ fn runs_group_steps_and_say_what_they_did() {
     assert_eq!(step_verb("bash"), "Ran");
     assert_eq!(step_verb("tool_search"), "Looked for");
     assert_eq!(step_verb("mcp__x"), "mcp__x");
+    assert_eq!(step_verb("mcp__pier_browser__browser_click"), "Clicked");
 }
 
 #[test]

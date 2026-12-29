@@ -214,7 +214,7 @@ On the same page:
 | **Another server** | Opens a field for the address of a server of your own, such as `git.example.com`. **Add an account** then signs in there. The × before the field goes back to the public server. |
 | **Use this one** | Chooses which account is used, when there are several (GitHub only). The present one is marked "in use". |
 | **Sign in again** | Renews a sign-in that no longer works ("Signed out: sign in again") |
-| **Sign out** | Removes the account from the tool on this computer |
+| **Sign out** | Removes the account from the tool on this computer, after a question |
 
 Pier recognises the host from the address of `origin`: `github.com`, `codeberg.org`, server names that start with `github.`, and servers with `gitlab`, `forgejo` or `gitea` in their name. For another name, sign in from **Settings** > **Accounts** with **Another server**.
 

@@ -26,6 +26,13 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 /// How many of Pi's connections are open.
 static CONNECTED: AtomicUsize = AtomicUsize::new(0);
+/// The user has the page: they clicked in it while Pi worked, or pressed Pause. Pi's next gesture waits.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Pi works in the page now; and the user points at something for it (`PICK`): their click is not to take the page.
+static DRIVEN: AtomicBool = AtomicBool::new(false);
+static PICKING: AtomicBool = AtomicBool::new(false);
+/// The windows of the pages in sight, to know a click in them.
+static IN_SIGHT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// To wake the window from the relay's threads.
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
@@ -38,7 +45,109 @@ pub fn serve() -> Option<String> {
             std::thread::spawn(move || relay(stream));
         }
     });
+    #[cfg(windows)]
+    std::thread::spawn(watch_mouse);
     Some(format!("http://127.0.0.1:{port}"))
+}
+
+/// Sees the user click in a page Pi works in. Pi's own clicks go through the debugging protocol: the mouse does not
+/// move, so what the button of the real one says is the user's.
+#[cfg(windows)]
+fn watch_mouse() {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsChild, WindowFromPoint};
+    loop {
+        let is_on = DRIVEN.load(Ordering::Relaxed) && !paused() && !PICKING.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(if is_on { 25 } else { 250 }));
+        if !is_on {
+            continue;
+        }
+        // SAFETY: plain calls; a window that is gone is no child of another.
+        let taken = unsafe {
+            let is_down = |key: u16| GetAsyncKeyState(i32::from(key)) < 0;
+            let mut at = POINT { x: 0, y: 0 };
+            (is_down(VK_LBUTTON) || is_down(VK_RBUTTON)) && GetCursorPos(&raw mut at) != 0 && {
+                let under = WindowFromPoint(at);
+                IN_SIGHT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|&page| page == under as isize || IsChild(page as _, under) != 0)
+            }
+        };
+        if taken {
+            pause(true);
+        }
+    }
+}
+
+/// Whether the user has the page, and Pi waits.
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
+pub fn pause(on: bool) {
+    if PAUSED.swap(on, Ordering::Relaxed) != on {
+        wake();
+    }
+}
+
+/// `driven`: Pi works in the page now. `running`: a conversation works that may use it; none does, the page is free.
+pub fn turn(driven: bool, running: bool) {
+    DRIVEN.store(driven, Ordering::Relaxed);
+    if !running {
+        pause(false);
+    }
+}
+
+/// Whether a connection is Pi asking for its turn (`GET /pier/turn`, from its extension) and not one for WebView2; it is
+/// answered here: `go`, `back` once the user gave the page back, or `wait` to be asked again (at once with `?now`).
+/// Or its pointer asking whether it moves (`GET /pier/moves`): as Pier's own setting says, not as Windows' alone.
+fn is_turn(from: &mut std::net::TcpStream, paused: &AtomicBool) -> bool {
+    use std::time::{Duration, Instant};
+    let asks = |bytes: &[u8]| bytes.strip_prefix(b"GET /pier/turn").and_then(|rest| rest.first().map(|c| *c == b'?'));
+    let mut first = [0; 16];
+    let start = Instant::now();
+    let _ = from.set_read_timeout(Some(Duration::from_secs(5)));
+    // The first bytes may come in pieces; a client of the debugging protocol always speaks first.
+    let read = loop {
+        match from.peek(&mut first) {
+            Ok(n) if n > 0 && n < first.len() && start.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(n) => break n,
+            Err(_) => break 0,
+        }
+    };
+    let _ = from.set_read_timeout(None);
+    if first[..read].starts_with(b"GET /pier/moves") {
+        reply(from, if super::motion::reduced() { "no" } else { "yes" });
+        return true;
+    }
+    let Some(now) = asks(&first[..read]) else { return false };
+    let paused = || paused.load(Ordering::Relaxed);
+    let was = paused();
+    while !now && paused() && start.elapsed() < Duration::from_secs(50) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let said = if paused() {
+        "wait"
+    } else if was {
+        "back"
+    } else {
+        "go"
+    };
+    reply(from, said);
+    true
+}
+
+fn reply(from: &mut std::net::TcpStream, said: &str) {
+    use std::io::Write;
+    let _ =
+        write!(from, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len());
+    // What was asked is read before closing: Windows drops an answer whose question was left unread.
+    let _ = from.shutdown(std::net::Shutdown::Write);
+    let _ = from.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    let _ = std::io::copy(from, &mut std::io::sink());
 }
 
 /// The window, for the relay to wake it. On the first frame.
@@ -77,8 +186,11 @@ pub fn take_request(ctx: &egui::Context) -> Option<String> {
 }
 
 /// One connection of Pi's: WebView2 started if need be, then the bytes both ways.
-fn relay(from: std::net::TcpStream) {
+fn relay(mut from: std::net::TcpStream) {
     use std::time::{Duration, Instant};
+    if is_turn(&mut from, &PAUSED) {
+        return;
+    }
     let start = Instant::now();
     let mut asked = false;
     let to = loop {
@@ -125,14 +237,13 @@ fn free_port() -> u16 {
 /// Whether Pi is driving the browser in this conversation: running, its last step one of the browser's tools.
 pub fn driving(tab: &pier::workspace::Tab) -> bool {
     use pier::session::state::State;
-    use pier::session::transcript::{Kind, tool_name};
+    use pier::session::transcript::{Kind, browser_action, tool_name};
     // Running, or waiting for the user's answer to one of its steps.
     if !matches!(tab.t.state(), State::Running | State::Blocked) {
         return false;
     }
     let Some(step) = tab.t.entries().iter().rev().find(|e| e.kind == Kind::Tool) else { return false };
-    let name = tool_name(&step.text);
-    name.starts_with("mcp__pier_browser__") || name.starts_with("mcp__pier-browser__")
+    browser_action(tool_name(&step.text)).is_some()
 }
 
 /// What the page said last, from WebView2's own thread of events.
@@ -145,6 +256,9 @@ struct Seen {
     blocked: Option<String>,
     /// A page asked for a new window: it opens here instead.
     popup: Option<String>,
+    /// The user points at an element of the page (`PICK` runs in it), then what they chose, in words.
+    picking: bool,
+    picked: Option<String>,
 }
 
 /// Where a page's window is.
@@ -513,6 +627,10 @@ impl Browsers {
             let place = place(rect.is_some(), covered, page.blank(), used);
             page.window.lay(ctx, place, rect, &over);
         }
+        let shown = self.pages.iter().filter(|p| p.window.place == Place::Shown);
+        *IN_SIGHT.lock().unwrap_or_else(|e| e.into_inner()) =
+            shown.filter_map(|p| holder(p.window.view.as_ref()?)).map(|hwnd| hwnd as isize).collect();
+        PICKING.store(self.pages.iter().any(|p| p.seen().picking), Ordering::Relaxed);
     }
 
     #[cfg(not(windows))]
@@ -634,6 +752,7 @@ fn build(
     let on_load = move |event: wry::PageLoadEvent, url: String| {
         let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
         s.loading = matches!(event, wry::PageLoadEvent::Started);
+        s.picking &= !s.loading; // the script that waited for the click is gone
         if !s.loading {
             pier::diag::info(pier::diag::Source::Browser, format!("loaded {}", site(&url)));
         }
@@ -650,6 +769,15 @@ fn build(
         seen.lock().unwrap_or_else(|e| e.into_inner()).popup = Some(url);
         repaint.request_repaint();
         wry::NewWindowResponse::Deny
+    };
+    let (seen, repaint) = (page.seen.clone(), ctx.clone());
+    let on_word = move |word: wry::http::Request<String>| {
+        let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
+        // Any page can speak here: it is heard only when the user points at something in it.
+        if std::mem::take(&mut s.picking) {
+            s.picked = picked(word.body());
+            repaint.request_repaint();
+        }
     };
     let (seen, repaint) = (page.seen.clone(), ctx.clone());
     let on_download = move |url: String, _: &mut std::path::PathBuf| {
@@ -680,6 +808,7 @@ fn build(
         .with_on_page_load_handler(on_load)
         .with_document_title_changed_handler(on_title)
         .with_new_window_req_handler(on_popup)
+        .with_ipc_handler(on_word)
         .with_download_started_handler(on_download)
         // Edge's defaults but SmartScreen kept on; no site may ask for the camera, the microphone or the location.
         // Drawn as usual behind another window (a game): as Playwright starts its own Chromium.
@@ -790,6 +919,88 @@ pub fn allowed(url: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Lets the user point at an element of the page: it is framed under the pointer, a click chooses it (the page does not
+/// see that click), Escape gives up. Run again, it stops.
+const PICK: &str = r#"(() => {
+  const key = Symbol.for('pier.pick');
+  if (window[key]) return window[key](null);
+  const host = document.createElement('div');
+  host.popover = 'manual';
+  Object.assign(host.style, { all: 'initial', position: 'fixed', inset: '0', width: 'auto', height: 'auto', margin: '0', padding: '0', border: '0', background: 'none', pointerEvents: 'none', zIndex: '2147483647' });
+  const root = host.attachShadow({ mode: 'closed' });
+  const make = (style) => { const el = document.createElement('div'); Object.assign(el.style, { position: 'absolute', display: 'none', ...style }); root.append(el); return el; };
+  const frame = make({ boxSizing: 'border-box', border: '2px solid #4c8dff', borderRadius: '4px', background: 'rgba(76,141,255,.12)' });
+  const label = make({ padding: '2px 6px', borderRadius: '6px', background: '#1d2430', color: '#fff', font: '12px/16px system-ui, sans-serif', whiteSpace: 'nowrap' });
+  const cursor = new CSSStyleSheet();
+  cursor.replaceSync('* { cursor: crosshair !important }');
+  document.documentElement.append(host);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, cursor];
+  try { host.showPopover(); } catch {}
+  let on = null;
+  const only = (selector) => { try { return document.querySelectorAll(selector).length === 1; } catch { return false; } };
+  const path = (el) => {
+    let tail = '';
+    for (let e = el; e && e !== document.documentElement; e = e.parentElement) {
+      const tag = CSS.escape(e.localName);
+      const test = e.getAttribute('data-testid');
+      const names = [e.id && `#${CSS.escape(e.id)}`, test && `[data-testid="${CSS.escape(test)}"]`, ...[...e.classList].slice(0, 4).map((c) => `${tag}.${CSS.escape(c)}`), tag];
+      for (const name of names) if (name && only(name + tail)) return name + tail;
+      const same = [...(e.parentElement?.children ?? [])].filter((s) => s.localName === e.localName);
+      tail = ` > ${tag}${same.length > 1 ? `:nth-of-type(${same.indexOf(e) + 1})` : ''}${tail}`;
+      if (only(tail.slice(3))) return tail.slice(3);
+    }
+    return tail.slice(3);
+  };
+  const words = (el) => (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('placeholder') || (el.localName === 'input' && ['button', 'submit'].includes(el.type) && el.value) || el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+  const look = (x, y) => {
+    on = document.elementFromPoint(x, y);
+    const b = on?.getBoundingClientRect();
+    frame.style.display = label.style.display = b ? 'block' : 'none';
+    if (!b) return;
+    Object.assign(frame.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.width}px`, height: `${b.height}px` });
+    label.textContent = `${on.localName}  ${Math.round(b.width)} × ${Math.round(b.height)}`;
+    label.style.left = `${Math.max(4, Math.min(b.x, innerWidth - label.offsetWidth - 4))}px`;
+    label.style.top = `${b.y > 26 ? b.y - 24 : Math.min(b.bottom + 4, innerHeight - 24)}px`;
+  };
+  const events = ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'auxclick', 'contextmenu', 'keydown', 'scroll'];
+  const end = (said) => {
+    for (const e of events) removeEventListener(e, heard, true);
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== cursor);
+    host.remove();
+    delete window[key];
+    window.ipc.postMessage(JSON.stringify(said));
+  };
+  const heard = (e) => {
+    if (e.type === 'scroll') { frame.style.display = label.style.display = 'none'; return; }
+    if (e.type === 'pointermove') return look(e.clientX, e.clientY);
+    if (e.type === 'keydown' && e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.type === 'keydown') return end(null);
+    if (e.type !== 'click') return;
+    look(e.clientX, e.clientY);
+    end(on && { tag: on.localName, words: words(on), path: path(on) });
+  };
+  for (const e of events) addEventListener(e, heard, { capture: true, passive: false });
+  window[key] = end;
+})()"#;
+
+/// The element `PICK` says was chosen, in words for the message; None when none was. The page wrote it: kept short, on
+/// one line, and between its own marks.
+fn picked(said: &str) -> Option<String> {
+    let said: serde_json::Value = serde_json::from_str(said).ok()?;
+    let part = |name: &str, most: usize| -> String {
+        let plain = said[name].as_str().unwrap_or_default().chars().map(|c| if c.is_whitespace() { ' ' } else { c });
+        plain.filter(|c| !c.is_control() && *c != '`').take(most).collect()
+    };
+    let (tag, words, path) = (part("tag", 40), part("words", 60).replace('"', "'"), part("path", 300));
+    if tag.is_empty() || path.is_empty() {
+        return None;
+    }
+    let named = if words.is_empty() { String::new() } else { format!(" \"{words}\"") };
+    Some(format!("the {tag}{named} (`{path}`)"))
+}
+
 pub(super) fn address_id(id: u64) -> egui::Id {
     egui::Id::NULL.with(("browser address", id))
 }
@@ -799,6 +1010,8 @@ pub(super) enum Asked {
     Nothing,
     /// To stop the Pi that drives it.
     Stop,
+    /// Pi waits (true), or goes on.
+    Pause(bool),
     /// To add these words to the message.
     Tell(String),
 }
@@ -807,11 +1020,11 @@ pub(super) enum Asked {
 /// `driver`: the conversation whose Pi drives the page now.
 /// `settled`: the panes are in place (while they move, the page hides).
 pub(super) fn show(page: &mut Page, ui: &mut egui::Ui, driver: Option<&str>, settled: bool) -> Asked {
-    let (mut stop, mut tell) = (false, false);
+    let (mut asked, mut tell) = (Asked::Nothing, false);
     let t = style::theme(ui);
-    let (url, loading, blocked) = {
-        let s = page.seen();
-        (s.url.clone(), s.loading, s.blocked.clone())
+    let (url, loading, blocked, picking, picked) = {
+        let mut s = page.seen();
+        (s.url.clone(), s.loading, s.blocked.clone(), s.picking, s.picked.take())
     };
     let going = page.going();
     let field_id = address_id(page.id);
@@ -851,6 +1064,14 @@ pub(super) fn show(page: &mut Page, ui: &mut egui::Ui, driver: Option<&str>, set
             {
                 tell = true;
             }
+            if width >= 320.0 && !page.blank() && style::icon_button(ui, icons::CROSSHAIR, "Point at something for Pi", picking).clicked() {
+                page.seen().picking = true;
+                page.script(PICK);
+                #[cfg(windows)]
+                if let Some(view) = page.window.view.as_ref().filter(|_| !picking) {
+                    let _ = view.focus(); // for Escape
+                }
+            }
             if width >= 360.0
                 && super::linkable(&going)
                 && style::icon_button(ui, icons::EXTERNAL_LINK, "Open in your browser", false).clicked()
@@ -887,18 +1108,30 @@ pub(super) fn show(page: &mut Page, ui: &mut egui::Ui, driver: Option<&str>, set
         page.seen().blocked = None;
     }
     if let Some(title) = driver {
-        // Pi at the wheel: whose, and the way to take it back.
+        // Pi at the wheel: whose, and the way to take the page for a moment, or for good.
+        let waits = paused();
         let band = egui::Frame::new().fill(t.tint(t.accent, 0.14)).inner_margin(egui::Margin::symmetric(12, 5));
         band.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.add(style::image(icons::BOT, 14.0).tint(t.accent));
-                // Take over first, on the right: the conversation's name gets what is left, cut short.
+                ui.add(style::image(if waits { icons::PAUSE } else { icons::BOT }, 14.0).tint(t.accent));
+                // The buttons first, on the right: the conversation's name gets what is left, cut short.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = egui::Button::new(RichText::new("Take over").small().color(t.accent)).frame_when_inactive(false);
-                    stop = ui.add(b).tip("Stops Pi's run: the page is yours").clicked();
+                    let mut press = |word: &str, hint: &str| {
+                        let b = egui::Button::new(RichText::new(word).small().color(t.accent)).frame_when_inactive(false);
+                        ui.add(b).tip(hint).clicked()
+                    };
+                    if press("Stop", "Ends what Pi is doing") {
+                        asked = Asked::Stop;
+                    }
+                    if waits && press("Continue", "Pi looks at the page again, then goes on") {
+                        asked = Asked::Pause(false);
+                    } else if !waits && press("Pause", "Pi waits, and keeps its work. A click in the page does it too") {
+                        asked = Asked::Pause(true);
+                    }
+                    let said = if waits { format!("The page is yours, Pi waits · {title}") } else { format!("Pi is driving · {title}") };
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(format!("Pi is driving · {title}")).small().color(t.accent)).truncate());
+                        ui.add(egui::Label::new(RichText::new(said).small().color(t.accent)).truncate());
                     });
                 });
             });
@@ -923,20 +1156,20 @@ pub(super) fn show(page: &mut Page, ui: &mut egui::Ui, driver: Option<&str>, set
     ui.allocate_rect(room, egui::Sense::hover());
     page.window.rect = settled.then(|| content.intersect(pane));
     page.window.radius = f32::from(radius);
-    if stop {
-        Asked::Stop
-    } else if tell {
+    if tell || picked.is_some() {
+        #[cfg(windows)]
+        page.window.give_back();
         // The page's own pixels are the screen's scale, without Pier's text size.
         let scale = ui.pixels_per_point() / ui.ctx().native_pixels_per_point().unwrap_or(1.0);
-        Asked::Tell(words_for(&going, content.size() * scale))
-    } else {
-        Asked::Nothing
+        asked = Asked::Tell(words_for(&going, content.size() * scale, picked.as_deref()));
     }
+    asked
 }
 
 /// What a message says of the page the user speaks of. Pi, which uses the same browser, looks at it by itself.
-fn words_for(url: &str, size: egui::Vec2) -> String {
-    format!("On {url} ({:.0} × {:.0}): ", size.x, size.y)
+fn words_for(url: &str, size: egui::Vec2, picked: Option<&str>) -> String {
+    let part = picked.map(|p| format!(", {p}")).unwrap_or_default();
+    format!("On {url} ({:.0} × {:.0}){part}: ", size.x, size.y)
 }
 
 /// The badge saying the page is apart, and what that means.
@@ -1056,7 +1289,8 @@ mod tests {
     #[test]
     fn pi_asks_once_and_hears_at_once_that_the_browser_cannot_start() {
         let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _pi = std::net::TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        let mut pi = std::net::TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        std::io::Write::write_all(&mut pi, b"GET /json/version HTTP/1.1\r\n\r\n").unwrap();
         let (stream, _) = door.accept().unwrap();
         let start = std::time::Instant::now();
         let waiting = std::thread::spawn(move || relay(stream));
@@ -1077,5 +1311,84 @@ mod tests {
         assert_eq!(browsers.visit("http://localhost:5173/about"), app);
         assert_eq!(browsers.pages[0].going(), "http://localhost:5173/about");
         assert_ne!(browsers.visit("http://localhost:3000/"), app);
+    }
+
+    #[test]
+    fn what_the_user_points_at_is_said_on_one_line_whatever_the_page_wrote() {
+        let said = picked(r##"{"tag":"button","words":"Save\nnow \"`x`\"","path":"#save > b"}"##).unwrap();
+        assert_eq!(said, "the button \"Save now 'x'\" (`#save > b`)");
+        assert_eq!(
+            words_for("http://localhost/", egui::vec2(800.0, 600.0), Some(&said)),
+            "On http://localhost/ (800 × 600), the button \"Save now 'x'\" (`#save > b`): "
+        );
+        assert_eq!(picked("null"), None, "given up");
+        assert_eq!(picked("not json"), None);
+        assert!(picked(&format!(r#"{{"tag":"p","words":"","path":"{}"}}"#, "a".repeat(5000))).unwrap().len() < 400);
+    }
+
+    #[test]
+    fn pi_waits_while_the_user_has_the_page() {
+        use std::io::{Read, Write};
+        static HELD: AtomicBool = AtomicBool::new(false);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || assert!(is_turn(&mut { stream }, &HELD)));
+            }
+        });
+        let ask = move |path: &str| {
+            let mut to = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(to, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            let mut said = String::new();
+            to.read_to_string(&mut said).unwrap();
+            said.rsplit("\r\n").next().unwrap().to_owned()
+        };
+        assert_eq!(ask("/pier/turn"), "go");
+        assert!(["yes", "no"].contains(&ask("/pier/moves").as_str()));
+        HELD.store(true, Ordering::Relaxed);
+        assert_eq!(ask("/pier/turn?now"), "wait");
+        let waits = std::thread::spawn(move || ask("/pier/turn"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!waits.is_finished());
+        HELD.store(false, Ordering::Relaxed);
+        assert_eq!(waits.join().unwrap(), "back");
+    }
+
+    /// A page of WebView2 in a window never shown, for `extension/check-browser.mjs` to drive: it starts this test, with the
+    /// port in `PIER_PORT`, and stops it.
+    #[test]
+    #[ignore = "started by extension/check-browser.mjs"]
+    #[cfg(windows)]
+    fn a_page_nobody_sees() {
+        use raw_window_handle::{RawWindowHandle, Win32WindowHandle, WindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DispatchMessageW, GetMessageW, MSG, WS_EX_NOACTIVATE};
+        use wry::WebViewBuilderExtWindows;
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let none = std::ptr::null_mut();
+        // SAFETY: a plain window of a class Windows has, never shown.
+        let window = unsafe {
+            CreateWindowExW(WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), 0, 0, 0, 900, 700, none, none, none, std::ptr::null())
+        };
+        let handle = Win32WindowHandle::new(std::num::NonZeroIsize::new(window as isize).unwrap());
+        // SAFETY: the window lives as long as this process.
+        let parent = unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) };
+        let mut context = wry::WebContext::new(Some(std::env::var_os("PIER_DATA").unwrap().into()));
+        let port = std::env::var("PIER_PORT").unwrap();
+        let _view = wry::WebViewBuilder::new_with_web_context(&mut context)
+            .with_url("about:blank")
+            .with_focused(false)
+            .with_additional_browser_args(format!(
+                "--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --remote-debugging-port={port}"
+            ))
+            .build(&parent)
+            .unwrap();
+        // SAFETY: the plain message loop of a thread that has a window.
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            while GetMessageW(&raw mut message, none, 0, 0) > 0 {
+                DispatchMessageW(&raw const message);
+            }
+        }
     }
 }

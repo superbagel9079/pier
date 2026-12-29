@@ -1,17 +1,20 @@
 //! An Excel file shown as a grid, and edited in place.
 
 use super::document_view::color;
-use super::style;
+use super::{icons, menu, style};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, pos2, vec2};
 use pier::document;
-use pier::document::sheet::edit::{Edit, Held, Way};
+use pier::document::sheet::edit::{Axis, Edit, Held, Way};
 use pier::document::sheet::{self, Area, Book, Place, State, Value};
+use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// An Excel row, and the head with its column's letters.
 const ROW: f32 = 22.0;
 const HEAD: f32 = 22.0;
+/// The line above the grid.
+const LINE: f32 = 20.0;
 /// The time a frame gives to the cells to work out again out of sight.
 const WORK: Duration = Duration::from_millis(2);
 
@@ -23,6 +26,29 @@ struct Draft {
     was: String,
     /// Begun by typing: the arrows go to another cell, not in the words.
     arrows: bool,
+    /// The line above the grid has the keyboard, not the field over the cell.
+    in_bar: bool,
+    /// The cell the pointer was pressed on, to put its name in the formula.
+    from: Option<Place>,
+    /// The formula with the last name put in so, and where it is: another takes its place until something is typed.
+    named: Option<(String, Range<usize>)>,
+}
+
+/// What Ctrl+F looks for in the book, a part of it at each frame.
+#[derive(Default)]
+struct Sought {
+    /// In lower case.
+    words: String,
+    /// The change of the book after which they were looked for.
+    now: u64,
+    /// The sheet and the row to go on from.
+    next: Place,
+    /// The sheet and the place of each cell that has them, in order.
+    found: Vec<(usize, Place)>,
+    /// The one shown.
+    current: usize,
+    /// The words are new: the first cell found from the selected one is to be shown.
+    jump: bool,
 }
 
 /// What a key does in the grid.
@@ -72,9 +98,18 @@ pub struct View {
     focus: bool,
     /// The cell to bring in sight.
     go: Option<Place>,
-    /// The rows and the columns that fill the window, and those one went to: the grid has them, empty or not.
+    /// The rows and the columns up to a page after those in sight, and those one went to: the grid has them, empty or not.
     fill: Place,
     reach: Place,
+    sought: Sought,
+    /// The column made wider or narrower by the pointer, and its width now.
+    sizing: Option<(usize, f32)>,
+    /// What the right-click menu is about: the rows, the columns, or both.
+    asked: (bool, bool),
+    /// The search is open.
+    finding: bool,
+    /// The last change of the book whose formulas are all worked out.
+    worked: Option<u64>,
 }
 
 impl View {
@@ -96,6 +131,11 @@ impl View {
             go: None,
             fill: (0, 0),
             reach: (0, 0),
+            sought: Sought::default(),
+            sizing: None,
+            asked: (true, true),
+            finding: false,
+            worked: None,
         }
     }
 
@@ -104,9 +144,12 @@ impl View {
         // A sheet may have been added before it.
         let now = |s: usize| self.edit.book.sheets.iter().position(|sheet| sheet.name == old.edit.book.sheets[s].name);
         let copied = old.copied.and_then(|c| Some(Copied { sheet: now(c.sheet)?, ..c }));
-        let at = now(old.at);
-        (self.copied, self.reach) = (copied, old.reach);
-        self.at = at.unwrap_or(old.at.min(self.edit.book.sheets.len() - 1));
+        // A formula may have been taken to another sheet than its own.
+        let from = old.draft.as_ref().map_or(old.at, |d| d.sheet);
+        let at = now(from);
+        (self.copied, self.reach, self.finding) = (copied, old.reach, old.finding);
+        self.sought.words = old.sought.words;
+        self.at = at.unwrap_or(from.min(self.edit.book.sheets.len() - 1));
         self.cells = old.cells.filter(|_| at.is_some());
         if old.draft.is_some() {
             self.begin(None);
@@ -152,14 +195,14 @@ impl View {
         (if sheet.cut { sheet.rows.len().max(1) } else { sheet::ROWS }, sheet::COLUMNS)
     }
 
-    /// The rows and the columns one scrolls through: some empty ones after the last, to go on writing.
+    /// The rows and the columns there are at least: some empty ones after the last, to go on writing.
     fn scrolled(&self) -> Place {
         let (sheet, most) = (&self.edit.book.sheets[self.at], self.most());
         let (lines, columns) = (sheet.rows.len().max(20) + 5, self.widest().max(8) + 2);
         (lines.max(self.reach.0).min(most.0), columns.max(self.reach.1).min(most.1))
     }
 
-    /// The rows and the columns drawn: up to the edges of the window at least.
+    /// The rows and the columns one scrolls through: always some after those in sight, as in Excel.
     fn size(&self) -> Place {
         let (scrolled, most) = (self.scrolled(), self.most());
         (scrolled.0.max(self.fill.0).min(most.0), scrolled.1.max(self.fill.1).min(most.1))
@@ -196,7 +239,7 @@ impl View {
         let Some((at, _)) = self.cells else { return };
         let was = self.edit.said(self.at, at);
         self.text = text.unwrap_or_else(|| was.clone());
-        self.draft = Some(Draft { sheet: self.at, at, was, arrows: false });
+        self.draft = Some(Draft { sheet: self.at, at, was, arrows: false, in_bar: false, from: None, named: None });
         self.said.clear();
         self.go = Some(at);
         self.reached(at);
@@ -211,10 +254,202 @@ impl View {
             self.focus = true;
             return false;
         }
-        if self.draft.take().is_some() {
-            self.text.clear();
-        }
+        self.leave();
         true
+    }
+
+    /// Nothing is being written any more. The sheet of the cell is shown again, when its formula was taken to another.
+    fn leave(&mut self) {
+        let Some(draft) = self.draft.take() else { return };
+        self.text.clear();
+        if draft.sheet != self.at {
+            (self.at, self.reach, self.go) = (draft.sheet, (0, 0), Some(draft.at));
+            self.reached(draft.at);
+        }
+    }
+
+    /// Whether the sheet in sight is not the one of the cell being written in.
+    fn is_away(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.sheet != self.at)
+    }
+
+    /// Where the name of a cell clicked goes in the formula being written, when one can go where its cursor is; `id`: the
+    /// field that has it.
+    fn slot(&self, ctx: &egui::Context, id: egui::Id) -> Option<Range<usize>> {
+        let (draft, text) = (self.draft.as_ref()?, self.text.as_str());
+        let cursor = egui::text_edit::TextEditState::load(ctx, id)?.cursor.char_range()?;
+        let byte = |c: egui::text::CCursor| text.char_indices().nth(c.index.0).map_or(text.len(), |(i, _)| i);
+        let [from, to] = cursor.sorted_cursors().map(byte);
+        let slot = match &draft.named {
+            Some((said, last)) if said == text && from == to && to == last.end => last.clone(),
+            _ if takes_name(&text[..from], &text[to..]) => from..to,
+            _ => return None,
+        };
+        // The other end of a range is on the sheet of the first.
+        if let Some(first) = text[..slot.start].trim_end().strip_suffix(':') {
+            let first = reads(first).pop().filter(|r| r.0.end == first.len())?;
+            return self.is_in_sight(first.1.as_deref()).then_some(slot);
+        }
+        Some(slot)
+    }
+
+    /// Whether what the formula being written reads is on the sheet in sight; `name`: the sheet it says.
+    fn is_in_sight(&self, name: Option<&str>) -> bool {
+        match name {
+            Some(name) => name.to_lowercase() == self.edit.book.sheets[self.at].name.to_lowercase(),
+            None => !self.is_away(),
+        }
+    }
+
+    /// Writes in the formula the name of the cells from one to the other, or of the whole columns or rows they are in.
+    fn point(&mut self, ctx: &egui::Context, id: egui::Id, (from, to): Area, (columns, rows): (bool, bool)) {
+        let Some(slot) = self.slot(ctx, id) else { return };
+        let (a, b) = (self.edit.whole(self.at, from), self.edit.whole(self.at, to));
+        let cell = |r: usize, c: usize| format!("{}{}", sheet::column(c), r + 1);
+        let mut name = match (columns, rows) {
+            (true, true) => format!("A:{}", sheet::column(sheet::COLUMNS - 1)),
+            (true, false) => format!("{}:{}", sheet::column(from.1.min(to.1)), sheet::column(from.1.max(to.1))),
+            (false, true) => format!("{}:{}", from.0.min(to.0) + 1, from.0.max(to.0) + 1),
+            _ if a == b => cell(a.0.0, a.0.1),
+            _ => {
+                let last = cell(a.1.0.max(b.1.0), a.1.1.max(b.1.1));
+                format!("{}:{last}", cell(a.0.0.min(b.0.0), a.0.1.min(b.0.1)))
+            }
+        };
+        if self.is_away() && !self.text[..slot.start].trim_end().ends_with(':') {
+            name = format!("{}!{name}", quoted(&self.edit.book.sheets[self.at].name));
+        }
+        if self.text[slot.clone()] == name {
+            return;
+        }
+        self.text.replace_range(slot.clone(), &name);
+        let slot = slot.start..slot.start + name.len();
+        let end = self.text[..slot.end].chars().count();
+        // Not a new state: Ctrl+Z goes back to what was typed.
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+        state.store(ctx, id);
+        if let Some(draft) = &mut self.draft {
+            draft.named = Some((self.text.clone(), slot));
+        }
+        self.said.clear();
+        ctx.request_repaint();
+    }
+
+    /// Looks for `words` from now on, in all the sheets.
+    fn seek(&mut self, words: &str) {
+        let words = words.trim().to_lowercase();
+        if self.sought.words != words {
+            self.sought = Sought { words, now: self.edit.now(), jump: true, ..Default::default() };
+        }
+    }
+
+    /// Looks for the words in some more cells; true when there are others to look in.
+    fn look(&mut self) -> bool {
+        let (sought, edit, now) = (&mut self.sought, &self.edit, self.edit.now());
+        if sought.words.is_empty() {
+            return false;
+        }
+        // Until it is worked out again, a formula shows what it gave before.
+        if self.worked != Some(now) {
+            return true;
+        }
+        if sought.now != now {
+            (sought.now, sought.next) = (now, (0, 0));
+            sought.found.clear();
+        }
+        let until = Instant::now() + WORK;
+        let has = |text: &str| text.to_lowercase().contains(&sought.words);
+        while let Some(sheet) = edit.book.sheets.get(sought.next.0) {
+            let (s, r) = sought.next;
+            let Some(row) = sheet.rows.get(r) else {
+                sought.next = (s + 1, 0);
+                continue;
+            };
+            for (c, cell) in row.iter().enumerate() {
+                // A number is shown in the way of its cell, not as it is written.
+                let holds = || cell.formula.is_some() || matches!(cell.value, Value::Number(_));
+                let shows = || !sheet.is_hidden(r) && sheet.widths.get(&c) != Some(&0.0) && edit.whole(s, (r, c)).0 == (r, c);
+                if (has(&cell.text) || holds() && has(&edit.said(s, (r, c)))) && shows() {
+                    sought.found.push((s, (r, c)));
+                }
+            }
+            sought.next.1 += 1;
+            if Instant::now() >= until {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Ctrl+F: Pier's search bar over the grid. `here`: the keyboard is in the grid or in the line above.
+    fn search(&mut self, ui: &mut egui::Ui, id: u64, here: bool) {
+        use super::search;
+        let ctx = ui.ctx().clone();
+        let mut find = search::get(&ctx, id);
+        // The search first: what is being written in a cell stays.
+        if find.open && here && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            find.open = false;
+        }
+        let place = (self.at, self.cells.map_or((0, 0), |c| c.0));
+        if let Ok(on) = self.sought.found.binary_search(&place) {
+            find.current = on;
+        }
+        let (before, query) = (find.current, find.query.clone());
+        search::set(&ctx, id, find);
+        let mut room = ui.available_rect_before_wrap();
+        room.min.y += LINE;
+        let mut find = search::bar(ui, id, "Find in the file", false, room, |words| {
+            self.seek(words);
+            self.sought.found.len()
+        });
+        if !find.open {
+            // One goes on from the cell found.
+            self.focus |= std::mem::take(&mut self.finding) && self.cells.is_some();
+            self.sought.jump = false;
+            return;
+        }
+        self.finding = true;
+        if find.query != query {
+            // New words, or the same with a space more: `seek` knows.
+            (find.jump, find.current) = (false, before);
+        }
+        // As many as the bar went through.
+        let shown = self.sought.found.len().max(1);
+        let more = self.look();
+        if more {
+            ctx.request_repaint();
+        }
+        let (found, count) = (&self.sought.found, self.sought.found.len());
+        // From the selected cell, wherever one clicked since.
+        let on = found.partition_point(|f| *f < place);
+        let is_on = found.get(on) == Some(&place);
+        let to = if find.jump && count > 0 {
+            let is_next = find.current == (before.min(shown - 1) + 1) % shown;
+            Some(if is_next { on + usize::from(is_on) } else { on + count - 1 } % count)
+        } else if self.sought.jump && (on < count || !more) {
+            self.sought.jump = false;
+            (count > 0).then(|| on % count)
+        } else {
+            None
+        };
+        if let Some(to) = to {
+            let (sheet, at) = found[to];
+            if self.commit() {
+                if sheet != self.at {
+                    (self.at, self.reach) = (sheet, (0, 0));
+                }
+                (self.cells, self.go, find.current) = (Some((at, at)), Some(at), to);
+                self.reached(at);
+            } else {
+                // A formula with a mistake is to be corrected first, but the words are typed to their end.
+                self.focus = find.jump;
+            }
+            ctx.request_repaint();
+        }
+        find.jump = false;
+        self.sought.current = find.current.min(count.saturating_sub(1));
+        search::set(&ctx, id, find);
     }
 
     fn act_of(&self, event: &egui::Event) -> Option<Act> {
@@ -258,7 +493,8 @@ impl View {
                 }
                 // Past the edge of the window, the grid goes on.
                 let (lines, columns) = self.most();
-                let at = if more { end } else { from };
+                let size = self.size();
+                let at = if more { (end.0.min(size.0 - 1), end.1.min(size.1 - 1)) } else { from };
                 let ((top, left), (bottom, last)) = self.edit.whole(self.at, at);
                 let next = |by: isize, now: usize, first: usize, last: usize, end: usize| match by {
                     0 => now,
@@ -287,8 +523,7 @@ impl View {
                 self.reached(to);
             }
             Act::Cancel => {
-                self.draft = None;
-                self.text.clear();
+                self.leave();
                 self.focus = true;
             }
             Act::Write => {
@@ -300,6 +535,9 @@ impl View {
             Act::Undo | Act::Redo => {
                 let done = if matches!(act, Act::Undo) { self.edit.undo() } else { self.edit.redo() };
                 if let Some((sheet, (a, b))) = done {
+                    if b.0 + 1 == sheet::ROWS || b.1 + 1 == sheet::COLUMNS {
+                        self.copied = None; // whole rows or columns came or went
+                    }
                     (self.at, self.cells, self.go) = (sheet, Some((a, b)), Some(a));
                 }
                 // The cells cut are back: pasted now, they are copied.
@@ -307,7 +545,7 @@ impl View {
                 self.copied.iter_mut().for_each(|c| c.cut = c.cut.filter(|cut| now >= *cut));
             }
             Act::All => {
-                let (lines, columns) = self.size();
+                let (lines, columns) = self.most();
                 self.cells = Some((self.first(), (lines - 1, columns - 1)));
             }
             Act::Copy(cut) => self.done(|view, area| {
@@ -333,6 +571,74 @@ impl View {
         {
             self.said = why;
         }
+    }
+
+    /// Puts rows or columns in, takes some out, or gives them a width: what is being written first.
+    fn shape(&mut self, change: impl FnOnce(&mut Edit) -> Result<(), String>) -> bool {
+        if !self.commit() {
+            return false;
+        }
+        self.said = change(&mut self.edit).err().unwrap_or_default();
+        // As in Excel, the cells copied are forgotten: they may be elsewhere now.
+        self.copied = None;
+        self.said.is_empty()
+    }
+
+    /// The right-click menu: rows and columns put in beside those selected, or taken out.
+    fn lines_menu(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        let Some((a, b)) = self.selected().filter(|_| !self.is_away()) else { return };
+        let mut asked = None;
+        menu::context(ui, response, 230.0, |ui| {
+            let both = self.asked == (true, true);
+            for (on, axis, one, (from, to), (before, after)) in [
+                (self.asked.0, Axis::Row, "row", (a.0, b.0), ("above", "below")),
+                (self.asked.1, Axis::Column, "column", (a.1, b.1), ("before", "after")),
+            ] {
+                if !on {
+                    continue;
+                }
+                if both && axis == Axis::Column {
+                    menu::separator(ui);
+                }
+                let count = to + 1 - from;
+                let lines = pier::text::count(count, one);
+                for (words, at) in [(before, from), (after, to + 1)] {
+                    if menu::Item::new(&format!("Insert {lines} {words}")).icon(icons::PLUS).show(ui).clicked() {
+                        asked = Some((axis, at, count, true));
+                    }
+                }
+                if menu::Item::new(&format!("Delete {lines}")).icon(icons::TRASH).danger().show(ui).clicked() {
+                    asked = Some((axis, from, count, false));
+                }
+            }
+            if asked.is_some() {
+                ui.close();
+            }
+        });
+        let Some((axis, at, count, is_in)) = asked else { return };
+        let s = self.at;
+        self.focus = true;
+        if self.shape(|edit| if is_in { edit.insert(s, axis, at, count) } else { edit.remove(s, axis, at, count) }) && is_in {
+            let (lines, columns) = self.most();
+            let area = match axis {
+                Axis::Row => ((at, 0), (at + count - 1, columns - 1)),
+                Axis::Column => ((0, at), (lines - 1, at + count - 1)),
+            };
+            self.cells = Some(area);
+        }
+    }
+
+    /// The column whose right edge is at `x` in the letters, `lefts`: where each starts.
+    fn edge(lefts: &[f32], x: f32) -> Option<usize> {
+        let c = lefts.partition_point(|left| *left < x - 4.0).checked_sub(1)?;
+        (c + 1 < lefts.len() && (lefts[c + 1] - x).abs() <= 4.0).then_some(c)
+    }
+
+    /// The width that shows all of column `c`, in letters.
+    fn fitted(&self, c: usize) -> f32 {
+        let letters = |row: &Vec<sheet::Cell>| row.get(c).map_or(0, |cell| cell.text.lines().next().unwrap_or_default().chars().count());
+        let most = self.edit.book.sheets[self.at].rows.iter().map(letters).max().unwrap_or(0);
+        if most == 0 { 9.0 } else { (most as f32 + 2.0).clamp(4.0, 60.0) }
     }
 
     /// What the cells that show hold, row by row.
@@ -444,7 +750,10 @@ impl View {
             ui.add(egui::Label::new(RichText::new(format!("{said}{hint}")).small().color(t.dim)).truncate());
             return;
         };
-        ui.label(RichText::new(format!("{}{}", sheet::column(at.1), at.0 + 1)).small().color(t.dim));
+        // Its sheet too, when its formula was taken to another.
+        let of = self.draft.as_ref().filter(|_| self.is_away()).map(|d| format!("{}!", quoted(&self.edit.book.sheets[d.sheet].name)));
+        let name = format!("{}{}{}", of.unwrap_or_default(), sheet::column(at.1), at.0 + 1);
+        ui.label(RichText::new(name).small().color(t.dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let cell = self.edit.book.sheets[self.at].rows.get(at.0).and_then(|row| row.get(at.1));
             let waits = cell.is_some_and(|c| c.state == State::Unknown) && self.draft.is_none();
@@ -488,25 +797,31 @@ impl View {
         });
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, path: &Path) {
+    /// `search`: the id of the file's search.
+    pub fn show(&mut self, ui: &mut egui::Ui, path: &Path, search: u64) {
         // The field has the file's own name for its text: Ctrl+S is for the file whose field has the keyboard.
         let field = egui::Id::NULL.with(("file_editor", path));
         let bar = egui::Id::NULL.with(("file_bar", path));
         let focus = ui.memory(|m| m.focused());
         let here = focus == Some(field) || focus == Some(bar);
+        self.search(ui, search, here);
+        if let Some(draft) = self.draft.as_mut().filter(|_| here) {
+            draft.in_bar = focus == Some(bar);
+        }
         if here {
             self.keys(ui, field);
         } else {
             self.later.clear();
         }
         // Of one height, whatever is in it: the grid under it does not move.
-        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), egui::Sense::hover());
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE), egui::Sense::hover());
         let line = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::left_to_right(egui::Align::Center));
         self.bar(&mut ui.new_child(line), bar);
-        self.grid(ui, path, field);
+        self.grid(ui, path, [field, bar]);
         // Last: a field leaves the keyboard to what is clicked, here the cells around it.
         if std::mem::take(&mut self.focus) {
-            ui.memory_mut(|m| m.request_focus(field));
+            let in_bar = self.draft.as_ref().is_some_and(|d| d.in_bar);
+            ui.memory_mut(|m| m.request_focus(if in_bar { bar } else { field }));
             ui.ctx().request_repaint();
         }
         // Left for something else in Pier: as a click on another cell.
@@ -517,7 +832,9 @@ impl View {
         }
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui, path: &Path, field: egui::Id) {
+    fn grid(&mut self, ui: &mut egui::Ui, path: &Path, [field, bar]: [egui::Id; 2]) {
+        let writer = if self.draft.as_ref().is_some_and(|d| d.in_bar) { bar } else { field };
+        let mut left = false;
         let t = style::theme(ui);
         let small = egui::TextStyle::Small.resolve(ui.style());
         let sheet = &self.edit.book.sheets[self.at];
@@ -528,29 +845,38 @@ impl View {
         let font = FontId::proportional((body.size - 0.5).max(9.0));
         let letter = font.size * 0.56;
         let scrolled = self.scrolled();
-        self.fill.0 = sheet.row((grid.height() / ROW).ceil().max(1.0) as usize - 1) + 1;
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(grid));
+        let salt = ("sheet", path, self.at);
+        let state = egui::scroll_area::State::load(ui.ctx(), inner.make_persistent_id(egui::IdSalt::new(salt)));
+        // A page more than what is in sight. Not while the button is down: the scroll bar would run away from the pointer.
+        let is_down = ui.input(|i| i.pointer.primary_down());
+        let end = state.map_or(egui::Vec2::ZERO, |s| s.clamped_offset()) + grid.size() * if is_down { 1.0 } else { 2.0 };
+        let fill = sheet.row((end.y / ROW).ceil().max(1.0) as usize - 1) + 1;
+        self.fill.0 = if is_down { fill.max(self.fill.0) } else { fill };
         let lines = self.size().0;
         // Where each column starts.
         let mut lefts = vec![0.0f32];
-        while lefts.len() <= sheet::COLUMNS && (lefts.len() <= scrolled.1 || lefts[lefts.len() - 1] < grid.width()) {
+        while lefts.len() <= sheet::COLUMNS
+            && (lefts.len() <= scrolled.1 || lefts[lefts.len() - 1] < end.x || is_down && lefts.len() <= self.fill.1)
+        {
             let c = lefts.len() - 1;
-            let width =
-                sheet.widths.get(&c).map_or(9.0 * letter + 8.0, |w| if *w == 0.0 { 0.0 } else { (w * letter + 8.0).clamp(18.0, 480.0) });
+            let sized = self.sizing.filter(|s| s.0 == c).map(|s| s.1);
+            let width = sized.unwrap_or_else(|| {
+                sheet.widths.get(&c).map_or(9.0 * letter + 8.0, |w| if *w == 0.0 { 0.0 } else { (w * letter + 8.0).clamp(18.0, 480.0) })
+            });
             lefts.push(lefts[c] + width);
         }
         self.fill.1 = lefts.len() - 1;
         let columns = self.size().1;
         let side = small.size * 0.62 * lines.to_string().len() as f32 + 16.0;
         let line = egui::Stroke::new(1.0, t.line);
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(grid));
-        let area = egui::ScrollArea::both().id_salt(("sheet", path, self.at)).auto_shrink(false);
+        let area = egui::ScrollArea::both().id_salt(salt).auto_shrink(false);
         inner.spacing_mut().scroll.fade.strength = 0.0;
         let out = area.show_viewport(&mut inner, |ui, view| {
             // A line is a row that shows: those hidden take no room.
             let sheet = &self.edit.book.sheets[self.at];
             let count = sheet.line(lines);
-            // What only fills the window is cut at its edge: there is nothing to scroll to.
-            let size = vec2(side + lefts[scrolled.1], HEAD + sheet.line(scrolled.0) as f32 * ROW);
+            let size = vec2(side + lefts[columns], HEAD + count as f32 * ROW);
             let (all, response) = ui.allocate_exact_size(size.max(view.size()), egui::Sense::click_and_drag());
             let origin = all.min + vec2(side, HEAD);
             let clip = ui.clip_rect();
@@ -561,22 +887,85 @@ impl View {
             let columns_shown: Vec<usize> = (0..columns).filter(shown).collect();
             // The pointer: a cell, then those up to where it is dragged; on a head, its whole column or row.
             let is_down = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-            // The other buttons do nothing here, the keyboard stays.
+            // The other buttons leave the keyboard here.
             self.focus |= response.secondary_clicked() || response.middle_clicked();
-            if let Some(p) = response.interact_pointer_pos().filter(|_| is_down || response.clicked()) {
+            let at = |sheet: &sheet::Sheet, p: egui::Pos2| {
+                let line = (((p.y - origin.y) / ROW).max(0.0) as usize).min(count.max(1) - 1);
+                let r = sheet.row(line).min(lines - 1);
+                (r, lefts.partition_point(|x| *x <= p.x - origin.x).saturating_sub(1).min(columns - 1))
+            };
+            // Between two letters: the edge of a column, to drag. Two clicks there fit it to what it holds.
+            let on_heads = |p: egui::Pos2| p.y < clip.top() + HEAD && p.x > clip.left() + side;
+            let edge = ui.input(|i| i.pointer.latest_pos()).filter(|p| response.contains_pointer() && on_heads(*p));
+            let edge = edge.and_then(|p| Self::edge(&lefts, p.x - origin.x));
+            if edge.is_some() || self.sizing.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            let mut wide = None;
+            if is_down && ui.input(|i| i.pointer.primary_pressed()) {
+                self.sizing = edge.map(|c| (c, lefts[c + 1] - lefts[c]));
+            }
+            let was_sizing = self.sizing.is_some();
+            self.focus |= was_sizing;
+            if let Some((c, width)) = &mut self.sizing {
+                let moved = ui.input(|i| i.pointer.total_drag_delta()).map_or(0.0, |d| d.x);
+                let was = sheet.widths.get(c).map_or(9.0 * letter + 8.0, |w| (w * letter + 8.0).clamp(18.0, 480.0));
+                if response.double_clicked() {
+                    wide = Some((*c, None));
+                } else if is_down && moved != 0.0 {
+                    *width = (was + moved).clamp(18.0, 480.0);
+                    ui.ctx().request_repaint();
+                } else if !is_down && (*width - was).abs() > 0.5 {
+                    wide = Some((*c, Some((*width - 8.0) / letter)));
+                }
+                if !is_down {
+                    self.sizing = None;
+                }
+            }
+            let clicked = response.interact_pointer_pos().filter(|_| response.secondary_clicked());
+            if let Some(p) = clicked.filter(|_| !self.is_away() && self.commit()) {
+                let (above, beside) = (p.y < clip.top() + HEAD, p.x < clip.left() + side);
+                let (r, c) = at(&self.edit.book.sheets[self.at], p);
+                // On those selected, it is for them all.
+                let in_rows = self.selected().is_some_and(|(a, b)| (a.0..=b.0).contains(&r));
+                let in_columns = self.selected().is_some_and(|(a, b)| (a.1..=b.1).contains(&c));
+                let (last, first) = ((self.most().0 - 1, self.most().1 - 1), self.first());
+                self.asked = (!above || beside, !beside || above);
+                let whole_columns = self.selected().is_some_and(|(a, b)| a.0 <= first.0 && b.0 + 1 >= lines);
+                let whole_rows = self.selected().is_some_and(|(a, b)| a.1 <= first.1 && b.1 + 1 >= columns);
+                match (above, beside) {
+                    (true, true) => self.cells = Some((first, last)),
+                    (true, false) if !(in_columns && whole_columns) => self.cells = Some(((first.0, c), (last.0, c))),
+                    (false, true) if !(in_rows && whole_rows) => self.cells = Some(((r, first.1), (r, last.1))),
+                    (false, false) if !(in_rows && in_columns) => self.cells = Some(((r, c), (r, c))),
+                    _ => {}
+                }
+            }
+            if let Some(p) = response.interact_pointer_pos().filter(|_| (is_down || response.clicked()) && !was_sizing) {
                 let (pressed, shift, start) = ui.input(|i| (i.pointer.primary_pressed(), i.modifiers.shift, i.pointer.press_origin()));
                 self.focus = true;
+                let start = start.unwrap_or(p);
+                let (above, beside) = (start.y < clip.top() + HEAD, start.x < clip.left() + side);
+                let (r, c) = at(&self.edit.book.sheets[self.at], p);
                 if pressed {
                     self.said.clear();
-                    self.commit();
+                    let is_pointing = self.slot(ui.ctx(), writer).is_some();
+                    // Beside the field, in the cell being written: neither its own name nor another cell.
+                    let own = self.cells.filter(|_| !above && !beside && !self.is_away()).map(|(at, _)| self.edit.whole(self.at, at));
+                    let is_own = own == Some(self.edit.whole(self.at, (r, c)));
+                    self.draft.iter_mut().for_each(|d| d.from = (is_pointing && !is_own).then_some((r, c)));
+                    if !is_pointing && self.is_away() {
+                        // Its own sheet comes back once this one is drawn.
+                        left = true;
+                    } else if !is_pointing {
+                        self.commit();
+                    }
                 }
-                if self.draft.is_none() {
-                    let start = start.unwrap_or(p);
-                    let (above, beside) = (start.y < clip.top() + HEAD, start.x < clip.left() + side);
-                    let line = (((p.y - origin.y) / ROW).max(0.0) as usize).min(count.max(1) - 1);
-                    let r = self.edit.book.sheets[self.at].row(line).min(lines - 1);
-                    let c = lefts.partition_point(|x| *x <= p.x - origin.x).saturating_sub(1).min(columns - 1);
-                    let far = (if above { lines - 1 } else { r }, if beside { columns - 1 } else { c });
+                if let Some(from) = self.draft.as_ref().and_then(|d| d.from) {
+                    self.point(ui.ctx(), writer, (from, (r, c)), (above, beside));
+                } else if self.draft.is_none() {
+                    let most = self.most();
+                    let far = (if above { most.0 - 1 } else { r }, if beside { most.1 - 1 } else { c });
                     let top = self.first();
                     let near = self.edit.whole(self.at, (if above { top.0 } else { r }, if beside { top.1 } else { c })).0;
                     let far = if above || beside { far } else { near };
@@ -588,15 +977,26 @@ impl View {
                     }
                 }
             }
+            if let Some((c, width)) = wide {
+                // With the other columns selected whole, when it is one of them.
+                let whole = self.selected().filter(|(a, b)| a.0 <= self.first().0 && b.0 + 1 >= lines && (a.1..=b.1).contains(&c));
+                let (s, columns) = (self.at, whole.map_or(c..c + 1, |(a, b)| a.1..b.1 + 1));
+                let width = width.unwrap_or_else(|| self.fitted(c));
+                self.shape(|edit| edit.widen(s, columns, width));
+            }
+            self.lines_menu(ui, &response);
             // What the last change asks for: first what shows.
             let shown = columns_shown.first().map_or(0..0, |first| *first..columns_shown.last().unwrap_or(first) + 1);
             let sight = rows.first().map_or(0..0, |first| *first..rows.last().unwrap_or(first) + 1);
-            if self.edit.work(Some((self.at, sight.clone(), shown)), Instant::now() + WORK) {
+            let is_left = self.edit.work(Some((self.at, sight.clone(), shown.clone())), Instant::now() + WORK);
+            self.worked = (!is_left).then(|| self.edit.now());
+            if is_left {
                 ui.ctx().request_repaint();
             }
             let book = &self.edit.book;
             let sheet = &book.sheets[self.at];
-            let selected = self.selected();
+            let away = self.is_away();
+            let selected = self.selected().filter(|_| !away);
             let place = |r: usize, c: usize| {
                 let (c, y) = (c.min(columns - 1), |r: usize| sheet.line(r) as f32 * ROW);
                 egui::Rect::from_min_max(origin + vec2(lefts[c], y(r)), origin + vec2(lefts[c + 1], y(r + 1)))
@@ -605,9 +1005,10 @@ impl View {
                 let (a, b) = self.edit.whole(self.at, at);
                 place(a.0, a.1).union(place(b.0, b.1))
             };
-            let active = self.cells.map(|(at, _)| whole(at));
+            let active = self.cells.filter(|_| !away).map(|(at, _)| whole(at));
             if let Some(mut to) = self.go.take().map(whole) {
-                to.min -= vec2(side, HEAD); // not under the letters and the numbers
+                // Not under the letters and the numbers, nor the search.
+                to.min -= vec2(side, HEAD + if self.finding { 48.0 } else { 0.0 });
                 ui.scroll_to_rect(to, None);
             }
             let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(clip.min + vec2(side, HEAD), clip.max));
@@ -637,6 +1038,24 @@ impl View {
                 let y = origin.y + under as f32 * ROW;
                 let over = areas.iter().filter(|a| a.top() < y - 0.5 && a.bottom() > y + 0.5).map(|a| a.x_range());
                 around(clip.x_range(), over.collect(), |x| _ = painter.hline(x, y, line));
+            }
+            let found = if self.finding { self.sought.found.as_slice() } else { &[] };
+            for &r in &rows {
+                let first = found.partition_point(|f| *f < (self.at, (r, shown.start)));
+                let here = found.iter().enumerate().skip(first).take_while(|(_, f)| **f < (self.at, (r, shown.end)));
+                for (i, (_, at)) in here {
+                    painter.rect_filled(whole(*at), 0, t.yellow.gamma_multiply(0.35));
+                    if i == self.sought.current {
+                        painter.rect_stroke(whole(*at), 0, egui::Stroke::new(2.0, t.yellow), egui::StrokeKind::Outside);
+                    }
+                }
+            }
+            // What the formula being written reads here.
+            if self.draft.is_some() && self.text.starts_with('=') {
+                let line = egui::Stroke::new(1.0, t.accent.gamma_multiply(0.6));
+                for (_, _, (a, b)) in reads(&self.text).into_iter().filter(|r| self.is_in_sight(r.1.as_deref())) {
+                    painter.rect_stroke(whole(a).union(whole(b)), 0, line, egui::StrokeKind::Inside);
+                }
             }
             if let Some((a, b)) = selected {
                 let rect = place(a.0, a.1).union(place(b.0, b.1));
@@ -739,6 +1158,9 @@ impl View {
             heads.vline(clip.left() + side, clip.y_range(), line);
         });
         style::scroll_rail(&inner, &out, [true, true]);
+        if left {
+            self.commit();
+        }
         if tabs > 0.0 {
             let place = egui::Rect::from_min_max(pos2(room.left(), room.bottom() - tabs + 6.0), room.max);
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place));
@@ -746,8 +1168,16 @@ impl View {
                 let names: Vec<(usize, &str)> = self.edit.book.sheets.iter().enumerate().map(|(i, s)| (i, s.name.as_str())).collect();
                 let mut at = self.at;
                 style::segmented(ui, &mut at, &names);
-                if at != self.at && self.commit() {
-                    (self.at, self.cells, self.reach) = (at, None, (0, 0));
+                if at == self.at {
+                    return;
+                }
+                // To point at its cells: the line above goes on with the formula.
+                if let Some(slot) = self.slot(ui.ctx(), writer) {
+                    end_of(ui.ctx(), bar, &self.text[..slot.end]);
+                    self.draft.iter_mut().for_each(|d| d.in_bar = true);
+                    (self.at, self.reach, self.focus) = (at, (0, 0), true);
+                } else if self.commit() {
+                    (self.at, self.cells, self.reach, self.go) = (at, None, (0, 0), None);
                 }
             });
         }
@@ -781,7 +1211,7 @@ impl View {
             .margin(egui::Margin::ZERO)
             .desired_rows(1)
             .desired_width(width)
-            .event_filter(egui::EventFilter { escape: writing, ..FILTER })
+            .event_filter(egui::EventFilter { escape: writing || self.finding, ..FILTER })
             .return_key(egui::KeyboardShortcut::new(egui::Modifiers::ALT, egui::Key::Enter))
             .show(&mut over);
         if writing {
@@ -812,6 +1242,100 @@ fn around(all: egui::Rangef, mut holes: Vec<egui::Rangef>, mut draw: impl FnMut(
     if from < all.max {
         draw(egui::Rangef::new(from, all.max));
     }
+}
+
+/// Whether the name of a cell can go between these two parts of what is written: in a formula, after a sign, out of
+/// quotes and brackets.
+fn takes_name(before: &str, after: &str) -> bool {
+    let (mut quote, mut open) = (None, 0);
+    for c in before.chars() {
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '[' | '{') => open += 1,
+            (None, ']' | '}') => open -= 1,
+            _ => {}
+        }
+    }
+    before.starts_with('=')
+        && quote.is_none()
+        && open == 0
+        && before.trim_end().ends_with(|c| "=+-*/^&<>(;,:".contains(c))
+        && !after.starts_with(|c: char| c.is_alphanumeric() || "$_.\"'([{".contains(c))
+}
+
+/// The cells a formula reads, as it is being written: where in it (in bytes), the sheet it says, and which ones.
+fn reads(formula: &str) -> Vec<(Range<usize>, Option<String>, Area)> {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '$' | '_' | '.' | '\\');
+    let word = |rest: &str| rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+    let is_name = |rest: &str| !rest.starts_with(['(', '[', '!']);
+    // `B2`, `B` or `2`; whole columns and rows only go by two.
+    let cell = |name: &str| sheet::place(name).map(|at| (at, at));
+    let column = |name: &str| {
+        let at = sheet::place(&format!("{name}1")).filter(|_| !name.contains(|c: char| c.is_ascii_digit()))?;
+        Some(((0, at.1), (sheet::ROWS - 1, at.1)))
+    };
+    let row = |name: &str| sheet::place(&format!("A{name}")).map(|(r, _)| ((r, 0), (r, sheet::COLUMNS - 1)));
+    let (mut out, mut at) = (vec![], 0);
+    // The sheet said before a cell, and where.
+    let mut named: Option<(usize, String)> = None;
+    while let Some(c) = formula[at..].chars().next() {
+        let (start, rest) = (at, &formula[at..]);
+        at += match c {
+            '"' | '\'' => {
+                // Twice, it is one of its letters.
+                let mut end = 1;
+                while let Some(i) = rest[end..].find(c) {
+                    end += i + 1;
+                    if !rest[end..].starts_with(c) {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end == 1 { rest.len() } else { end }
+            }
+            // The columns of a table, or another file.
+            '[' => rest.find(']').map_or(rest.len(), |i| i + 1),
+            c if is_word(c) => word(rest),
+            c => c.len_utf8(),
+        };
+        // Of several sheets, or of another file.
+        let is_far = formula[..start].ends_with([']', ':']);
+        if c != '"' && formula[at..].starts_with('!') {
+            let name = formula[start..at].trim_matches('\'').replace("''", "'");
+            named = Some((start, if is_far { "[".into() } else { name }));
+            at += 1;
+            continue;
+        }
+        let (first, before) = (&formula[start..at], named.take());
+        if !is_word(c) || is_far && before.is_none() || !is_name(&formula[at..]) {
+            continue;
+        }
+        let last = formula[at..].strip_prefix(':').map(|rest| &rest[..word(rest)]);
+        let last = last.filter(|last| is_name(&formula[at + 1 + last.len()..]));
+        let both = |of: &dyn Fn(&str) -> Option<Area>| Some((of(first)?, of(last?)?));
+        let area = match both(&cell).or_else(|| both(&column)).or_else(|| both(&row)) {
+            Some((a, b)) => {
+                at += 1 + last.map_or(0, str::len);
+                Some(((a.0.0.min(b.0.0), a.0.1.min(b.0.1)), (a.1.0.max(b.1.0), a.1.1.max(b.1.1))))
+            }
+            None => cell(first),
+        };
+        if let Some(area) = area {
+            let (start, sheet) = before.map_or((start, None), |(at, sheet)| (at, Some(sheet)));
+            out.push((start..at, sheet, area));
+        }
+    }
+    out
+}
+
+/// The name of a sheet as a formula says it: between quotes when it could be read as something else.
+fn quoted(name: &str) -> String {
+    let upper = name.to_uppercase();
+    let is_plain = name.chars().all(|c| c.is_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
+    // `R1C1` is a cell too, for Excel.
+    let is_other = ["R", "C", "RC", "TRUE", "FALSE", "VRAI", "FAUX"].contains(&upper.replace(|c: char| c.is_ascii_digit(), "").as_str());
+    if is_plain && !is_other && sheet::place(name).is_none() { name.to_owned() } else { format!("'{}'", name.replace('\'', "''")) }
 }
 
 /// The cursor after the last letter of a field.
@@ -863,6 +1387,8 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     const PATH: &str = "C:/work/teas.xlsx";
+    /// The id of the file's search.
+    const SEARCH: u64 = 7;
 
     fn file(text: &str) -> Vec<u8> {
         document::roomy(|| sheet::make(&Default::default(), text, false, "x", &mut vec![])).unwrap()
@@ -879,7 +1405,14 @@ mod tests {
             if ui.ctx().cumulative_pass_nr() == 0 {
                 style::apply(ui.ctx(), &Default::default());
             }
-            view.show(ui, Path::new(PATH));
+            let t = style::theme(ui);
+            let mut grid = ui.available_rect_before_wrap();
+            grid.min.y += LINE + ui.spacing().item_spacing.y;
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::NULL.with("test grid"), grid);
+                d.insert_temp(egui::Id::NULL.with("test colors"), (t.accent.gamma_multiply(0.6), t.yellow.gamma_multiply(0.35)));
+            });
+            view.show(ui, Path::new(PATH), SEARCH);
         };
         let mut h = Harness::builder().with_size([900.0, 600.0]).with_step_dt(1.0 / 60.0).build_ui_state(show, view);
         h.run_steps(2);
@@ -1007,7 +1540,7 @@ mod tests {
         let mut h = harness(view(&file(TEAS)));
         h.set_size(vec2(1600.0, 1200.0));
         h.run_steps(3);
-        // To the right and the bottom edges, with nothing more to scroll to.
+        // Past the right and the bottom edges.
         let (lines, columns) = h.state().size();
         assert!(lines >= 50 && columns >= 20 && h.state().scrolled() == (25, 10), "{lines} {columns}");
         assert!(h.query_by_label("Click a cell to see what it holds, type to change it, drag to select.").is_some());
@@ -1029,6 +1562,42 @@ mod tests {
     }
 
     #[test]
+    fn one_scrolls_on_past_the_last_cells() {
+        let mut h = harness(view(&file(TEAS)));
+        let first = h.state().size();
+        let wheel = |h: &mut Harness<'_, View>, delta: egui::Vec2| {
+            h.hover_at(pos2(400.0, 300.0));
+            for _ in 0..30 {
+                h.event(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                });
+                h.run_steps(4);
+            }
+        };
+        wheel(&mut h, vec2(-200.0, -200.0));
+        let far = h.state().size();
+        assert!(far.0 > first.0 + 200 && far.1 > first.1 + 40, "{first:?} {far:?}");
+        // The button down, the end stays where it is: the scroll bar does not run away.
+        h.drag_at(pos2(400.0, 300.0));
+        h.run_steps(5);
+        assert_eq!(h.state().size(), far);
+        h.drop_at(pos2(400.0, 300.0));
+        h.run_steps(3);
+        // A column selected whole stays so, and back at the start the grid is small again.
+        h.state_mut().cells = Some(((0, 1), (sheet::ROWS - 1, 1)));
+        h.state_mut().reach = (0, 0);
+        wheel(&mut h, vec2(200.0, 200.0));
+        let near = h.state().size();
+        assert!(near.0 <= first.0.max(far.0 / 2) && h.state().selected() == Some(((0, 1), (near.0 - 1, 1))), "{near:?}");
+        press(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+        assert!(h.state().size().0 < 2 * first.0 + 5, "not up to Excel's last row");
+    }
+
+    #[test]
     fn a_selection_is_written_in_where_it_began() {
         let mut h = harness(view(&file(TEAS)));
         click(&mut h, 1, 1);
@@ -1037,11 +1606,11 @@ mod tests {
         write(&mut h, "7");
         press(&mut h, Modifiers::NONE, Key::Enter);
         assert_eq!((text(&h, 1, 1), text(&h, 2, 1), h.state().cells), ("7".into(), "4".into(), Some(((2, 1), (2, 1)))));
-        // Another button of the mouse selects nothing, and the keyboard stays.
+        // The wheel's button selects nothing, and the keyboard stays.
         let at = h.get_by_label_contains("4").rect().left_bottom() + vec2(60.0, 120.0);
         h.hover_at(at);
         for pressed in [true, false] {
-            h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed, modifiers: Modifiers::NONE });
             h.run_steps(2);
         }
         press(&mut h, Modifiers::NONE, Key::Delete);
@@ -1117,6 +1686,18 @@ mod tests {
         let new = view(&file(&format!("## First\n|a|\n|-|\n|b|\n{TEAS}"))).after(old);
         assert_eq!((new.at, new.cells, new.text.as_str()), (1, Some(((1, 1), (1, 1))), "3"));
         assert!(new.draft.is_some() && !new.dirty());
+        // With a formula taken to the other sheet, and a search open: it goes on, and moves to no cell by itself.
+        let mut old = view(&file(TEAS));
+        old.cells = Some(((1, 1), (1, 1)));
+        old.begin(None);
+        (old.at, old.finding) = (1, true);
+        old.seek("mint");
+        let mut new = view(&file(TEAS)).after(old);
+        assert_eq!((new.at, new.cells, new.finding), (0, Some(((1, 1), (1, 1))), true));
+        new.seek("Mint ");
+        assert!(!new.sought.jump);
+        new.worked = Some(0);
+        assert!(!new.look() && new.sought.found == [(0, (1, 0))]);
     }
 
     #[test]
@@ -1176,7 +1757,7 @@ mod tests {
         assert_eq!((text(&h, 1, 0), h.state().cells), ("Mints".into(), Some(((2, 0), (2, 0)))));
         // A head: its whole column.
         click(&mut h, mint - vec2(0.0, ROW * 2.0));
-        assert_eq!(h.state().cells, Some(((0, 0), (h.state().size().0 - 1, 0))));
+        assert_eq!(h.state().cells, Some(((0, 0), (sheet::ROWS - 1, 0))));
         // The line above.
         click(&mut h, mint);
         let line = h.get_by_label("Mints").rect();
@@ -1208,15 +1789,335 @@ mod tests {
         assert_eq!((text(&h, 1, 0), text(&h, 1, 1), h.state().cells), (String::new(), "9".into(), Some(((2, 0), (2, 0)))));
     }
 
+    /// The middle of a cell in the window; -1: the heads. The columns have no width of their own here.
+    fn spot(h: &Harness<'_, View>, r: isize, c: isize) -> egui::Pos2 {
+        let size = |style: egui::TextStyle| style.resolve(&h.ctx.global_style()).size;
+        let wide = 9.0 * (size(egui::TextStyle::Body) - 0.5) * 0.56 + 8.0;
+        let digits = h.state().size().0.to_string().len() as f32;
+        let side = size(egui::TextStyle::Small) * 0.62 * digits + 16.0;
+        let x = if c < 0 { side / 2.0 } else { side + (c as f32 + 0.5) * wide };
+        let grid: egui::Rect = h.ctx.data(|d| d.get_temp(egui::Id::NULL.with("test grid"))).unwrap();
+        grid.min + vec2(x, (r + 1) as f32 * ROW + ROW / 2.0)
+    }
+
+    fn drag(h: &mut Harness<'_, View>, from: (isize, isize), to: (isize, isize)) {
+        let (from, to) = (spot(h, from.0, from.1), spot(h, to.0, to.1));
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.hover_at(from);
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        if from != to {
+            h.hover_at(to);
+            h.step();
+        }
+        h.event(button(to, false));
+        h.run_steps(3);
+    }
+
+    fn point(h: &mut Harness<'_, View>, r: isize, c: isize) {
+        drag(h, (r, c), (r, c));
+    }
+
+    /// `TEAS`, with columns as wide as those of an empty sheet.
+    fn teas(name: &str) -> Harness<'static, View> {
+        let mut view = view(&file(&TEAS.replace("## All", &format!("## {name}"))));
+        view.edit.book.sheets.iter_mut().for_each(|s| s.widths.clear());
+        harness(view)
+    }
+
     #[test]
-    fn ctrl_s_writes_every_sheet_in_the_file() {
+    fn a_formula_takes_the_name_of_the_cells_one_points_at() {
+        let mut h = teas("All");
+        click(&mut h, 4, 1);
+        point(&mut h, 4, 1);
+        assert_eq!(h.state().cells, Some(((4, 1), (4, 1))), "the places of the test are the grid's");
+        write(&mut h, "=");
+        let steps = [
+            ("", (1, 1), (1, 1), "=B2"),
+            // Another right after takes its place; the name of a range is written from its first cell.
+            ("", (2, 1), (2, 1), "=B3"),
+            ("+SUM(", (2, 2), (1, 1), "=B3+SUM(B2:C3"),
+            (";", (-1, 1), (-1, 1), "=B3+SUM(B2:C3;B:B"),
+            ("", (2, -1), (1, -1), "=B3+SUM(B2:C3;2:3"),
+            (";B2:", (2, 2), (2, 2), "=B3+SUM(B2:C3;2:3;B2:C3"),
+            (")*", (1, 1), (1, 1), "=B3+SUM(B2:C3;2:3;B2:C3)*B2"),
+        ];
+        for (typed, from, to, now) in steps {
+            if !typed.is_empty() {
+                write(&mut h, typed);
+            }
+            drag(&mut h, from, to);
+            assert_eq!(h.state().text, now);
+            assert!(h.state().draft.is_some() && h.state().cells == Some(((4, 1), (4, 1))));
+        }
+        // Undone, what was typed is there again; a name typed over is not replaced.
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(h.state().draft.is_none() && text(&h, 4, 1).is_empty());
+        write(&mut h, "=B2*C2");
+        // After a cell, no name can go: it is entered, and the click selects.
+        point(&mut h, 2, 0);
+        assert_eq!((text(&h, 4, 1), h.state().cells), ("18".into(), Some(((2, 0), (2, 0)))));
+        // In the middle, where its cursor is.
+        point(&mut h, 4, 1);
+        press(&mut h, Modifiers::NONE, Key::F2);
+        for _ in 0..2 {
+            press(&mut h, Modifiers::NONE, Key::ArrowLeft);
+        }
+        press(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+        press(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+        point(&mut h, 2, 2);
+        assert_eq!(h.state().text, "=B2*C3");
+        // Merged cells: the first one.
+        h.state_mut().edit.book.sheets[0].merges.push(((1, 1), (2, 2)));
+        point(&mut h, 2, 2);
+        assert_eq!(h.state().text, "=B2*B2");
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!((text(&h, 4, 1), h.state().cells), ("9".into(), Some(((5, 1), (5, 1)))));
+    }
+
+    #[test]
+    fn a_formula_goes_on_in_another_sheet() {
+        for (name, said, typed) in [("All", "=B2+All!A2", "*2"), ("It's all", "=B2+'It''s all'!A2", ""), ("AB12", "=B2+'AB12'!A2", "")] {
+            let mut h = teas(name);
+            click(&mut h, 4, 1);
+            write(&mut h, "=B2+");
+            h.get_by_label(name).click();
+            h.run_steps(4);
+            assert!(h.state().at == 1 && h.state().text == "=B2+" && h.state().draft.is_some());
+            point(&mut h, 1, 0);
+            assert_eq!(h.state().text, said);
+            // The keyboard is in the formula still.
+            if !typed.is_empty() {
+                write(&mut h, typed);
+            }
+            press(&mut h, Modifiers::NONE, Key::Enter);
+            let sum = if typed.is_empty() { "17" } else { "31" };
+            assert_eq!((h.state().at, text(&h, 4, 1), h.state().cells), (0, sum.into(), Some(((5, 1), (5, 1)))));
+            assert_eq!(h.state().edit.said(0, (4, 1)), format!("{said}{typed}"));
+            write(&mut h, "x");
+            assert_eq!(h.state().text, "x", "the grid has the keyboard again");
+        }
+        let mut h = teas("All");
+        click(&mut h, 4, 1);
+        write(&mut h, "=SUM(");
+        h.get_by_label("All").click();
+        h.run_steps(4);
+        drag(&mut h, (0, 0), (1, 0));
+        write(&mut h, ":");
+        point(&mut h, 2, 0);
+        assert_eq!(h.state().text, "=SUM(All!A1:A2:A3");
+        // Back on its own sheet: the other end of that range is not here. Then left as it was.
+        h.get_by_label("Teas").click();
+        h.run_steps(4);
+        point(&mut h, 1, 0);
+        assert_eq!((h.state().at, h.state().text.as_str()), (0, "=SUM(All!A1:A2:A3"));
+        assert!(h.state().said.contains("not complete"));
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        write(&mut h, "=");
+        h.get_by_label("All").click();
+        h.run_steps(4);
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(h.state().at == 0 && h.state().draft.is_none() && text(&h, 4, 1).is_empty());
+        // Where no name can go, a click enters it: its own sheet comes back.
+        write(&mut h, "=");
+        h.get_by_label("All").click();
+        h.run_steps(4);
+        point(&mut h, 1, 0);
+        write(&mut h, "+1");
+        point(&mut h, 0, 0);
+        assert_eq!((h.state().at, text(&h, 4, 1), h.state().draft.is_none()), (0, "15".into(), true));
+    }
+
+    #[test]
+    fn the_line_above_takes_names_too() {
+        let mut h = teas("All");
+        click(&mut h, 4, 1);
+        write(&mut h, "=B2");
+        let line = h.get_by_label("=B2").rect();
+        let button = |pressed| Event::PointerButton {
+            pos: line.right_center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.hover_at(line.right_center());
+        h.step();
+        for pressed in [true, false] {
+            h.event(button(pressed));
+            h.step();
+        }
+        h.run_steps(2);
+        write(&mut h, "+");
+        point(&mut h, 2, 1);
+        assert_eq!(h.state().text, "=B2+B3");
+        let bar = egui::Id::NULL.with(("file_bar", Path::new(PATH)));
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(bar));
+        write(&mut h, "+1");
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!(text(&h, 4, 1), "8");
+    }
+
+    #[test]
+    fn a_name_goes_after_a_sign_and_what_is_read_is_known() {
+        for yes in ["=", "= ", "=A1+", "=SUM(", "=IF(A1>", "=SUM(A1;", "=SUM(A1, ", "=\"a\"&", "='It''s'!B2:"] {
+            assert!(takes_name(yes, "") && takes_name(yes, ")"), "{yes}");
+        }
+        for (before, after) in
+            [("", ""), ("a", ""), ("1+", ""), ("=A1", ""), ("=SUM(A1)", ""), ("=\"a+", "\""), ("=", "B2"), ("=T[a,", "]")]
+        {
+            assert!(!takes_name(before, after), "{before}|{after}");
+        }
+        let read = |text: &str| -> Vec<String> {
+            let name = |(r, c): Place| format!("{}{}", sheet::column(c), r + 1);
+            let one = |(at, sheet, (a, b)): (Range<usize>, Option<String>, Area)| {
+                format!("{} {} {}:{}", &text[at], sheet.unwrap_or_default(), name(a), name(b))
+            };
+            reads(text).into_iter().map(one).collect()
+        };
+        assert_eq!(read("=$B$2+LOG10(C3:B1)*\"D4\"+D"), ["$B$2  B2:B2", "C3:B1  B1:C3"]);
+        assert_eq!(read("=SUM(B:C;2:3)+4"), ["B:C  B1:C1048576", "2:3  A2:XFD3"]);
+        assert_eq!(
+            read("='It''s'!B2+Teas!A1:B2+[1]Data!C3+T[B2]+Jan:Data!B2"),
+            ["'It''s'!B2 It's B2:B2", "Teas!A1:B2 Teas A1:B2", "Data!C3 [ C3:C3", "Data!B2 [ B2:B2"]
+        );
+        assert!(read("=\"B2").is_empty() && read("='B2").is_empty() && read("=[B2").is_empty());
+        assert_eq!(
+            ["Teas", "Été_2", "My sheet", "2026", "B2", "r1c1", "Vrai", "It's"].map(quoted),
+            ["Teas", "Été_2", "'My sheet'", "'2026'", "'B2'", "'r1c1'", "'Vrai'", "'It''s'"]
+        );
+    }
+
+    /// How many cells have the outline of what a formula reads, and the tint of what is found.
+    fn painted(h: &Harness<'_, View>) -> (usize, usize) {
+        let (outline, tint): (Color32, Color32) = h.ctx.data(|d| d.get_temp(egui::Id::NULL.with("test colors"))).unwrap();
+        (painted_in(h, outline), painted_in(h, tint))
+    }
+
+    fn painted_in(h: &Harness<'_, View>, color: Color32) -> usize {
+        let is_so =
+            |s: &&egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == color || r.stroke.color == color);
+        h.output().shapes.iter().filter(is_so).count()
+    }
+
+    #[test]
+    fn what_a_formula_reads_in_sight_has_an_outline() {
+        let mut h = teas("All");
+        click(&mut h, 4, 1);
+        write(&mut h, "=B2+SUM(C2:C3)+All!A2+teas!A1");
+        assert_eq!(painted(&h).0, 3);
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!(painted(&h).0, 0);
+    }
+
+    #[test]
+    fn ctrl_f_goes_through_all_the_sheets() {
+        let bytes =
+            file("## Teas\n|Tea|Price|Sum|\n|-|-|-|\n|Mint|3|=B2*2|\n|mint tea|4|=B3*2|\n## All\n|Mint|\n|-|\n|=SUM(Teas!C2:C3)|\n");
+        let mut h = harness(view(&bytes));
+        let find = |h: &mut Harness<'_, View>, words: &str| {
+            press(h, Modifiers::COMMAND, Key::F);
+            h.run_steps(2);
+            press(h, Modifiers::COMMAND, Key::A);
+            write(h, words);
+            h.run_steps(4);
+        };
+        // With no cell selected, whatever the case.
+        find(&mut h, "MINT");
+        assert!(h.query_by_label("1 / 3").is_some());
+        assert_eq!((h.state().at, h.state().cells, painted(&h).1), (0, Some(((1, 0), (1, 0))), 2));
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert!(h.query_by_label("3 / 3").is_some());
+        assert_eq!((h.state().at, h.state().cells, painted(&h).1), (1, Some(((0, 0), (0, 0))), 1));
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!((h.state().at, h.state().cells), (0, Some(((1, 0), (1, 0)))));
+        press(&mut h, Modifiers::SHIFT, Key::Enter);
+        assert_eq!(h.state().at, 1);
+        // Escape: the grid has the keyboard, on the cell found.
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(h.query_by_label("3 / 3").is_none() && painted(&h).1 == 0);
+        press(&mut h, Modifiers::NONE, Key::ArrowDown);
+        assert_eq!(h.state().cells, Some(((1, 0), (1, 0))));
+        // From the selected cell, in the formulas; from the grid's own field.
+        click(&mut h, 1, 0);
+        find(&mut h, "=sum(");
+        assert!(h.query_by_label("1 / 1").is_some());
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        find(&mut h, "nothing");
+        assert!(h.query_by_label("none").is_some() && h.state().cells == Some(((1, 0), (1, 0))));
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        // Typed in a cell meanwhile: found after the change, and what is being written stays.
+        find(&mut h, "14");
+        assert!(h.query_by_label("1 / 1").is_some());
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::NULL.with(("file_editor", Path::new(PATH)))));
+        h.run_steps(2);
+        write(&mut h, "=7*");
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(h.query_by_label("1 / 1").is_none() && h.state().draft.is_some() && h.state().text == "=7*");
+        write(&mut h, "2");
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        press(&mut h, Modifiers::COMMAND, Key::F);
+        h.run_steps(4);
+        assert!(h.query_by_label("1 / 1").is_some());
+    }
+
+    #[test]
+    fn a_search_begins_at_the_selected_cell_and_leaves_what_is_hidden() {
+        let mut view = view(&file("|Tea|Note|\n|-|-|\n|Mint|a|\n|Mint|mint|\n|Black|mint|\n"));
+        view.edit.book.sheets[0].widths.insert(1, 0.0);
+        let mut h = harness(view);
+        click(&mut h, 2, 0);
+        // A cell with a mistake is not left, and one types the words to their end.
+        write(&mut h, "=mint(");
+        press(&mut h, Modifiers::COMMAND, Key::F);
+        h.run_steps(2);
+        write(&mut h, "mi");
+        write(&mut h, "nt");
+        assert!(super::super::search::get(&h.ctx, SEARCH).query == "mint" && h.state().text == "=mint(");
+        assert!(h.query_by_label("2 / 2").is_some(), "column B is hidden");
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(h.state().draft.is_none());
+        press(&mut h, Modifiers::COMMAND, Key::F);
+        h.run_steps(2);
+        press(&mut h, Modifiers::COMMAND, Key::A);
+        write(&mut h, "Mint");
+        write(&mut h, "x");
+        press(&mut h, Modifiers::NONE, Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(h.state().cells, Some(((2, 0), (2, 0))));
+        assert!(h.query_by_label("2 / 2").is_some());
+    }
+
+    /// Its cells are looked in a part at a time: a frame gives them `WORK`.
+    #[test]
+    fn a_big_book_is_searched_over_several_frames() {
+        let rows: String = (0..20_000).map(|i| format!("|Name {i}|{i}|{}.5|a note of some words|=B{}*2|\n", i * 3, i + 2)).collect();
+        let mut view = view(&file(&format!("|Name|Count|Price|Note|Double|\n|-|-|-|-|-|\n{rows}")));
+        view.worked = Some(0);
+        view.seek("words");
+        let (mut parts, mut longest) = (0, Duration::ZERO);
+        loop {
+            let start = Instant::now();
+            let more = view.look();
+            longest = longest.max(start.elapsed());
+            parts += 1;
+            if !more {
+                break;
+            }
+        }
+        println!("{parts} parts, the longest {longest:?}");
+        assert_eq!(view.sought.found.len(), 20_000);
+        assert!(parts > 1 && !view.look());
+    }
+
+    /// A file in Pier's window, once it is read.
+    fn in_pier(path: &Path) -> (Harness<'static>, std::rc::Rc<std::cell::RefCell<super::super::PierApp>>) {
         use super::super::files_view::FilePage;
-        let dir = std::env::temp_dir().join(format!("pier-sheets-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("teas.xlsx");
-        std::fs::write(&path, file(TEAS)).unwrap();
-        let page = FilePage::open(path.clone(), dir.clone(), None);
-        let (mut h, _app) = super::super::preview::harness_app(
+        let page = FilePage::open(path.to_owned(), path.parent().unwrap().to_owned(), None);
+        let (mut h, app) = super::super::preview::harness_app(
             Harness::builder(),
             1.0,
             vec2(1200.0, 800.0),
@@ -1230,11 +2131,123 @@ mod tests {
         );
         for _ in 0..200 {
             h.run_steps(2);
-            if h.query_by_label_contains("Click a cell").is_some() {
+            if h.query_by_label("Find in the file (Ctrl+F)").is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        (h, app)
+    }
+
+    #[test]
+    fn the_search_of_a_file_is_closed_before_the_file() {
+        let dir = std::env::temp_dir().join(format!("pier-find-in-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "## Teas\n\nMint first\n\n## Second\n\nMint, and mint again\n").unwrap();
+        document::make(&dir.join("a.md"), &dir.join("talk.pptx")).unwrap();
+        std::fs::write(dir.join("teas.xlsx"), file(TEAS)).unwrap();
+        for (name, count) in [("teas.xlsx", "1 / 1"), ("talk.pptx", "1 / 3")] {
+            let (mut h, app) = in_pier(&dir.join(name));
+            let press = |h: &mut Harness<'_>, modifiers, key| {
+                h.key_press_modifiers(modifiers, key);
+                h.run_steps(4);
+            };
+            h.get_by_label("Find in the file (Ctrl+F)").click();
+            h.run_steps(4);
+            h.event(Event::Text("mint".into()));
+            // A few milliseconds of search a frame: more frames on a busy computer.
+            for _ in 0..100 {
+                h.run_steps(1);
+                if h.query_by_label(count).is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(h.query_by_label(count).is_some(), "{name}");
+            press(&mut h, Modifiers::NONE, Key::Escape);
+            assert!(h.query_by_label(count).is_none() && app.borrow().file_shown.is_some(), "{name}");
+            // With the keyboard nowhere.
+            press(&mut h, Modifiers::COMMAND, Key::F);
+            assert!(h.query_by_label(count).is_some(), "{name}: by its keys");
+            let focus = h.ctx.memory(|m| m.focused()).unwrap();
+            h.ctx.memory_mut(|m| m.surrender_focus(focus));
+            h.run_steps(2);
+            press(&mut h, Modifiers::NONE, Key::Escape);
+            assert!(h.query_by_label(count).is_none() && app.borrow().file_shown.is_some(), "{name}");
+            // The grid had it back: it is left, then the file.
+            press(&mut h, Modifiers::NONE, Key::Escape);
+            press(&mut h, Modifiers::NONE, Key::Escape);
+            assert!(app.borrow().file_shown.is_none(), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rows_and_columns_are_put_in_taken_out_and_made_wider() {
+        // The grid starts under the line above it: the letters, then the rows; the numbers beside.
+        let mut h = harness(view(&file("```csv\na,1,=B1*2\nb,2,=B2*2\nc,3,=SUM(B1:B3)\n```\n")));
+        let grid: egui::Rect = h.ctx.data(|d| d.get_temp(egui::Id::NULL.with("test grid"))).unwrap();
+        let width = |h: &Harness<'_, View>, c: usize| h.state().edit.book.sheets[0].widths.get(&c).copied().unwrap_or(9.0);
+        let choose = |h: &mut Harness<'_, View>, at: egui::Pos2, what: &str| {
+            super::super::behaviour::click_with(h, at, egui::PointerButton::Secondary);
+            h.run_steps(3);
+            h.get_by_label(what).click();
+            h.run_steps(4);
+        };
+        let row = |r: f32| grid.min + vec2(8.0, HEAD + (r + 0.5) * ROW);
+        choose(&mut h, row(1.0), "Insert 1 row above");
+        assert_eq!((text(&h, 1, 0), text(&h, 2, 0)), (String::new(), "b".into()));
+        assert_eq!(h.state().edit.said(0, (3, 2)), "=SUM(B1:B4)", "formulas follow");
+        // Several rows selected, on one of them.
+        h.state_mut().cells = Some(((1, 0), (2, sheet::COLUMNS - 1)));
+        h.run_steps(2);
+        choose(&mut h, row(2.0), "Delete 2 rows");
+        assert_eq!((text(&h, 0, 0), text(&h, 1, 0)), ("a".into(), "c".into()));
+        for _ in 0..2 {
+            press(&mut h, Modifiers::COMMAND, Key::Z);
+        }
+        assert_eq!((text(&h, 1, 0), h.state().edit.dirty()), ("b".into(), false));
+        // On a cell: both rows and columns.
+        click(&mut h, 0, 1);
+        super::super::behaviour::click_with(&mut h, row(0.0) + vec2(60.0, 0.0), egui::PointerButton::Secondary);
+        h.run_steps(3);
+        assert!(h.query_by_label("Insert 1 row below").is_some() && h.query_by_label("Delete 1 column").is_some());
+        press(&mut h, Modifiers::NONE, Key::Escape);
+
+        // The edge of the first column, dragged; then two clicks.
+        let font = h.ctx.global_style().text_styles[&egui::TextStyle::Body].size - 0.5;
+        let letter = font.max(9.0) * 0.56;
+        let small = h.ctx.global_style().text_styles[&egui::TextStyle::Small].size;
+        let side = small * 0.62 * h.state().size().0.to_string().len() as f32 + 16.0;
+        let (was, next) = (width(&h, 0), width(&h, 1));
+        let edge = grid.min + vec2(side + was * letter + 8.0, HEAD / 2.0);
+        h.hover_at(edge);
+        h.run_steps(2);
+        h.drag_at(edge);
+        h.run_steps(2);
+        h.hover_at(edge + vec2(10.0 * letter, 0.0));
+        h.run_steps(2);
+        h.drop_at(edge + vec2(10.0 * letter, 0.0));
+        h.run_steps(3);
+        assert!((width(&h, 0) - was - 10.0).abs() < 0.2, "{}", width(&h, 0));
+        assert_eq!(width(&h, 1), next);
+        let edge = edge + vec2(10.0 * letter, 0.0);
+        for _ in 0..2 {
+            super::super::behaviour::click_at(&mut h, edge);
+        }
+        h.run_steps(3);
+        assert_eq!(width(&h, 0), 4.0, "as wide as what it holds, no less than 4 letters");
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        assert!((width(&h, 0) - was - 10.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn ctrl_s_writes_every_sheet_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("pier-sheets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("teas.xlsx");
+        std::fs::write(&path, file(TEAS)).unwrap();
+        let (mut h, _app) = in_pier(&path);
         // Under the letters and the first row, after the numbers.
         let click_and_write = |h: &mut Harness<'_>, text: &str| {
             let at = h.get_by_label_contains("Click a cell").rect().left_bottom() + vec2(60.0, 57.0);

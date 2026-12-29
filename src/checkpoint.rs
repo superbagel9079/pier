@@ -3,6 +3,8 @@
 
 use crate::command::quiet_command;
 use crate::pi::process::fingerprint;
+use crate::session::diff;
+use crate::session::transcript::PATCH_MAX_LINES;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,6 +33,8 @@ const LAST_PACKED: &str = "pier-last-packed";
 const PACK_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Which message each checkpoint was taken before, one JSON line each: in the repository, so it goes with it.
 const POINTS: &str = "points.jsonl";
+const BEFORE: &str = "checkpoint";
+const AFTER: &str = "after";
 /// A repository being deleted by `prune` is first renamed with this extension.
 const DELETING: &str = "deleting";
 
@@ -167,6 +171,21 @@ pub struct Saved {
     pub locked: Vec<String>,
 }
 
+/// What a run changed in a document (Word, Excel, PowerPoint, PDF).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reworked {
+    /// From the folder, with `/`.
+    pub path: String,
+    pub diff: String,
+    /// Lines added and removed in `diff`.
+    pub counts: (usize, usize),
+}
+
+/// More documents than this in one run are listed, not compared.
+const COMPARED: usize = 30;
+/// Nor is a document of more bytes.
+const COMPARED_BYTES: usize = 30 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct Repo {
     git_dir: PathBuf,
@@ -247,6 +266,43 @@ impl Repo {
             Some((parts.next()?.to_owned(), added, removed))
         };
         Ok(out.split(|b| *b == 0).filter_map(read).collect())
+    }
+
+    /// Whether a document changed since checkpoint `from`.
+    fn documents_moved(&self, from: &str) -> Result<bool, String> {
+        self.init()?;
+        // Since the last checkpoint, then from `from` to it: another message may have been sent meanwhile.
+        let now = self.git(&["ls-files", "-z", "--modified", "--others", "--exclude-standard"], None)?;
+        let before = self.git(&["diff", "--cached", "--name-only", "-z", from], None)?;
+        Ok([now, before].iter().flat_map(|list| list.split(|b| *b == 0)).any(is_document))
+    }
+
+    /// The documents made or changed from checkpoint `a` to `b`.
+    fn reworked(&self, a: &str, b: &str) -> Result<Vec<Reworked>, String> {
+        let raw = self.git(&["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--diff-filter=AM", a, b], None)?;
+        let mut fields = raw.split(|b| *b == 0).filter(|f| !f.is_empty());
+        let mut out = vec![];
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            if !is_document(path) {
+                continue;
+            }
+            let (meta, path) = (String::from_utf8_lossy(meta), String::from_utf8_lossy(path).into_owned());
+            let ids: Vec<&str> = meta.split(' ').collect();
+            let [_, _, old, new, how] = ids[..] else { continue };
+            let old = (how != "A").then_some(old);
+            let size = |id: &str| self.text(&["cat-file", "-s", id])?.parse::<usize>().map_err(|e| e.to_string());
+            let bytes = |id: &str| self.git(&["cat-file", "blob", id], None);
+            let diff = if out.len() >= COMPARED {
+                "(Not compared: many documents changed at once.)".to_owned()
+            } else if size(new)?.max(old.map_or(Ok(0), size)?) > COMPARED_BYTES {
+                "(Not compared: it is too big.)".to_owned()
+            } else {
+                crate::document::compared(Path::new(&path), old.map(bytes).transpose()?, bytes(new)?)
+            };
+            let counts = diff::counts(&diff);
+            out.push(Reworked { path, counts, diff: diff::cap_lines(diff, PATCH_MAX_LINES) });
+        }
+        Ok(out)
     }
 
     /// Identifies the folder: two spellings of one folder give the same value.
@@ -416,19 +472,20 @@ impl Repo {
         Ok(Saved { id, locked })
     }
 
-    /// Writes down that checkpoint `id` was taken before the message Pi keeps with the time `sent_at`.
-    fn note(&self, sent_at: u64, id: &str) -> std::io::Result<()> {
+    /// Writes down that checkpoint `id` was taken before (`BEFORE`) the message Pi keeps with the time `sent_at`, or once its
+    /// run had ended (`AFTER`).
+    fn note(&self, sent_at: u64, when: &str, id: &str) -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(self.git_dir.join(POINTS))?;
-        file.write_all(format!("{}\n", serde_json::json!({ "message": sent_at, "checkpoint": id })).as_bytes())
+        file.write_all(format!("{}\n", serde_json::json!({ "message": sent_at, when: id })).as_bytes())
     }
 
-    /// The checkpoints written down and still there, by the time of their message.
+    /// The checkpoints written down (`when`: `BEFORE` or `AFTER`) and still there, by the time of their message.
     // shortcut: the lines of those dropped stay, about 80 bytes each; leave them out in `cleanup` if the file gets big.
-    fn points(&self) -> HashMap<u64, String> {
+    fn points(&self, when: &str) -> HashMap<u64, String> {
         let lines = std::fs::read_to_string(self.git_dir.join(POINTS)).unwrap_or_default();
         let read = |line: &str| {
             let v: serde_json::Value = serde_json::from_str(line).ok()?;
-            let id = v["checkpoint"].as_str().filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            let id = v[when].as_str().filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))?;
             Some((v["message"].as_u64()?, id.to_owned()))
         };
         let mut points: HashMap<u64, String> = lines.lines().filter_map(read).collect();
@@ -561,6 +618,13 @@ impl Repo {
     }
 }
 
+/// Whether git's `path` is of a document Pier reads. Not the `~$` Office keeps beside one that is open.
+fn is_document(path: &[u8]) -> bool {
+    let path = String::from_utf8_lossy(path);
+    let path = Path::new(&*path);
+    crate::document::kind(path).is_some() && !crate::text::file_name(path).starts_with("~$")
+}
+
 /// The file a line of `git checkout`'s errors says could not be written.
 fn not_written(line: &str) -> Option<&str> {
     let line = line.strip_prefix("error: ")?;
@@ -595,6 +659,14 @@ pub enum Job {
     },
     /// The checkpoints written down.
     Points,
+    /// The run of the message sent at `sent_at`, after checkpoint `from`, has ended: which documents changed? A program Pi
+    /// runs does not say. No answer when there are none.
+    Ran {
+        sent_at: Option<u64>,
+        from: String,
+    },
+    /// The same for the runs of a conversation opened again: their messages' times and checkpoints.
+    Documents(Vec<(u64, String)>),
     /// List the folder's files, for `@` mentions.
     ListFiles,
 }
@@ -611,6 +683,8 @@ pub enum Done {
     },
     /// The checkpoints still there, by the time of their message.
     Points(HashMap<u64, String>),
+    /// The documents a run changed, and the checkpoint before it.
+    Documents(String, Vec<Reworked>),
     Files(Result<Vec<String>, String>),
 }
 
@@ -625,6 +699,8 @@ impl Worker {
     /// `wake`: called after each job, so the UI picks up the result.
     pub fn start(repo: Repo, wake: impl Fn() + Send + 'static) -> Arc<Self> {
         let (jobs, todo) = channel::<(Job, Sender<Done>)>();
+        let wake = Arc::new(std::sync::Mutex::new(wake));
+        let wake = move || wake.lock().unwrap_or_else(|e| e.into_inner())();
         let ours = repo.clone();
         std::thread::spawn(move || {
             let mut too_big_since: Option<Instant> = None;
@@ -635,6 +711,20 @@ impl Worker {
                 let saved = repo.snapshot();
                 too_big_since = matches!(&saved, Err(e) if e.starts_with(TOO_BIG)).then(Instant::now);
                 saved
+            };
+            // Beside the other jobs: a long document must not hold back the next message.
+            let compare = |repo: &Repo, runs: Vec<(String, String)>, reply: Sender<Done>| {
+                let (repo, wake) = (repo.clone(), wake.clone());
+                std::thread::spawn(move || {
+                    // The last run first, each as it comes, until its tab is closed.
+                    for (from, to) in runs.into_iter().rev() {
+                        let changed = repo.reworked(&from, &to).unwrap_or_default();
+                        if !changed.is_empty() && reply.send(Done::Documents(from, changed)).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                });
             };
             for (job, reply) in todo {
                 let saves = matches!(job, Job::Snapshot | Job::Restore(_));
@@ -649,10 +739,30 @@ impl Worker {
                         Done::Restored { to, undo, result }
                     }
                     Job::Note { sent_at, id } => {
-                        let _ = repo.note(sent_at, &id); // lost, it only cannot be found again once Pier has closed
+                        let _ = repo.note(sent_at, BEFORE, &id); // lost, it only cannot be found again once Pier has closed
                         continue;
                     }
-                    Job::Points => Done::Points(repo.points()),
+                    Job::Points => Done::Points(repo.points(BEFORE)),
+                    Job::Ran { sent_at, from } => {
+                        if repo.documents_moved(&from).unwrap_or(false)
+                            // Not `snapshot`: refused, it would refuse the next message's too for a while.
+                            && let Ok(now) = repo.snapshot()
+                        {
+                            if let Some(at) = sent_at {
+                                let _ = repo.note(at, AFTER, &now.id); // as above
+                            }
+                            compare(&repo, vec![(from, now.id)], reply);
+                        }
+                        continue;
+                    }
+                    Job::Documents(messages) => {
+                        let mut after = repo.points(AFTER);
+                        let runs: Vec<_> = messages.into_iter().filter_map(|(at, from)| Some((from, after.remove(&at)?))).collect();
+                        if !runs.is_empty() {
+                            compare(&repo, runs, reply);
+                        }
+                        continue;
+                    }
                     Job::ListFiles => Done::Files(repo.list_files()),
                 };
                 let _ = reply.send(result); // the tab may have closed meanwhile
@@ -908,9 +1018,9 @@ mod tests {
 
         let now = repo.snapshot().unwrap().id;
         for (at, id) in ids.iter().enumerate() {
-            repo.note(at as u64, id).unwrap();
+            repo.note(at as u64, BEFORE, id).unwrap();
         }
-        let mut kept: Vec<u64> = repo.points().into_keys().collect();
+        let mut kept: Vec<u64> = repo.points(BEFORE).into_keys().collect();
         kept.sort();
         assert_eq!(kept, [1, 2, 3], "the one dropped is not offered");
         let gone = repo.restore(&ids[0], &now).unwrap_err();

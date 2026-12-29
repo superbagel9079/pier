@@ -61,25 +61,102 @@ struct Edit {
     away: bool,
 }
 
+/// What Ctrl+F looks for in the slides.
+#[derive(Default)]
+struct Found {
+    words: String,
+    /// The slides as they were then (`View::mark`).
+    mark: Mark,
+    /// Each time they are written: the text, and their letters in it. In order.
+    hits: Vec<(Spot, Range<usize>)>,
+    current: usize,
+    /// The current one is to be brought in sight.
+    jump: bool,
+}
+
+/// How many steps can be undone and done again, in the file then in the text being typed in, and when that one changed.
+type Mark = ([usize; 4], f64);
+
 /// An open PowerPoint file.
 pub struct View {
     deck: Deck,
     pictures: HashMap<String, Picture>,
     edit: Option<Box<Edit>>,
     past: Past<(Spot, Vec<Line>)>,
-    /// A slide to bring in sight: it changed.
+    /// A slide to bring in sight: it changed, or the search goes to it.
     go: Option<usize>,
+    found: Found,
 }
 
 impl View {
     pub fn new(deck: Deck) -> Self {
         let pictures = deck.pictures.iter().filter_map(|(name, bytes)| Some((name.clone(), Picture::new(bytes.clone())?))).collect();
-        Self { deck, pictures, edit: None, past: Past::new(true), go: None }
+        Self { deck, pictures, edit: None, past: Past::new(true), go: None, found: Found::default() }
     }
 
     /// Read again from the disk: at the same place as `old`.
     pub fn after(self, _old: Self) -> Self {
         self
+    }
+
+    /// Another one after each change.
+    fn mark(&self) -> Mark {
+        let edit = self.edit.as_ref();
+        let [undo, redo] = edit.map_or([0; 2], |e| [e.past.undo.len(), e.past.redo.len()]);
+        ([self.past.undo.len(), self.past.redo.len(), undo, redo], edit.map_or(0.0, |e| e.last.0))
+    }
+
+    /// Looks for `words` in the slides, again only when one of them changed; how many times they are there.
+    fn look(&mut self, words: &str) -> usize {
+        let mark = self.mark();
+        if self.found.words != words || self.found.mark != mark {
+            let mut hits = vec![];
+            let mut add = |at: Spot, text: &Text| {
+                hits.extend(super::search::hits_in_lines(&text.string(), words).into_iter().map(|letters| (at, letters)));
+            };
+            for (i, slide) in self.deck.slides.iter().enumerate() {
+                for (n, item) in slide.items.iter().enumerate() {
+                    match &item.what {
+                        What::Text(text) => add((i, n, None), text),
+                        What::Table { widths, rows } => {
+                            for (r, (_, cells)) in rows.iter().enumerate() {
+                                let shown = cells.iter().enumerate().take(widths.len()).filter(|(_, cell)| !cell.under);
+                                shown.for_each(|(c, cell)| add((i, n, Some((r, c))), &cell.text));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.found = Found { words: words.to_owned(), mark, hits, ..Default::default() };
+        }
+        self.found.hits.len()
+    }
+
+    /// Ctrl+F: Pier's search bar over the slides. `id`: the editor's, `search`: the search's.
+    fn search(&mut self, ui: &mut egui::Ui, id: egui::Id, search: u64) {
+        use super::search as bar;
+        let ctx = ui.ctx().clone();
+        let mut find = bar::get(&ctx, search);
+        // The search first: egui has just taken the keyboard from the text, which has it back.
+        let is_typed = self.edit.is_some() && ui.memory(|m| m.focused().is_none_or(|f| f == id));
+        if find.open && is_typed && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            find.open = false;
+            bar::set(&ctx, search, find);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let room = ui.available_rect_before_wrap();
+        let find = bar::bar(ui, search, "Find in the file", false, room, |words| self.look(words));
+        if !find.open {
+            self.found = Found::default();
+            return;
+        }
+        self.found.current = find.current.min(self.found.hits.len().saturating_sub(1));
+        if find.jump {
+            bar::jumped(&ctx, search);
+            self.go = self.found.hits.get(self.found.current).map(|hit| hit.0.0);
+            self.found.jump = true;
+        }
     }
 
     /// Whether it holds edits that are not in the file.
@@ -154,10 +231,11 @@ impl View {
         });
     }
 
-    /// The slide in sight, and how many there are.
-    pub fn show(&mut self, ui: &mut egui::Ui, zoom: &mut f32, path: &Path) -> (usize, usize) {
+    /// The slide in sight, and how many there are. `search`: the id of the file's search.
+    pub fn show(&mut self, ui: &mut egui::Ui, zoom: &mut f32, path: &Path, search: u64) -> (usize, usize) {
         // The id the page's Ctrl+S knows its editor by.
         let id = egui::Id::NULL.with(("file_editor", path));
+        self.search(ui, id, search);
         let focus = ui.memory(|m| m.focused());
         // Taken while typing with nothing to undo too: egui's editor has its own past, without the looks.
         if (focus == Some(id) || (focus.is_none() && !style::covered(ui.ctx())))
@@ -166,7 +244,7 @@ impl View {
         {
             self.undo(ui.ctx(), id, back);
         }
-        let Self { deck, pictures, edit, go, .. } = self;
+        let Self { deck, pictures, edit, go, found, .. } = self;
         let sizes: Vec<(f32, f32)> = deck.slides.iter().map(|_| (deck.width, deck.height)).collect();
         let (mut clicked, mut drawn) = (None, false);
         let at = paged(ui, &sizes, zoom, path, |ui, i, rect| {
@@ -178,7 +256,7 @@ impl View {
                 ui.scroll_to_rect(rect.translate(vec2(0.0, by)), None);
             }
             drawn |= edit.as_ref().is_some_and(|e| e.at.0 == i);
-            clicked = slide(ui, deck, i, rect, pictures, edit, id).or(clicked);
+            clicked = slide(ui, deck, (i, rect), pictures, edit, found, id).or(clicked);
         });
         Picture::let_go(pictures.values_mut());
         if let Some(edit) = &mut self.edit {
@@ -242,6 +320,7 @@ struct Page<'a> {
     k: f32,
     pictures: &'a mut HashMap<String, Picture>,
     edit: Option<&'a mut Edit>,
+    found: &'a mut Found,
     /// The editor's.
     id: egui::Id,
     /// The pointer, and the text under it.
@@ -253,10 +332,10 @@ struct Page<'a> {
 fn slide(
     ui: &mut egui::Ui,
     deck: &mut Deck,
-    i: usize,
-    rect: egui::Rect,
+    (i, rect): (usize, egui::Rect),
     pictures: &mut HashMap<String, Picture>,
     edit: &mut Option<Box<Edit>>,
+    found: &mut Found,
     id: egui::Id,
 ) -> Option<(Spot, egui::Pos2)> {
     let k = rect.width() / deck.width;
@@ -269,7 +348,7 @@ fn slide(
     // Pier's accent is nearly white in a dark theme: on white paper it would not show.
     let away = if document::is_dark(paper) { Color32::WHITE } else { Color32::BLACK };
     let accent = style::readable_on(style::theme(ui).accent, away, &[color(paper)]);
-    let mut page = Page { accent, painter, rect, k, pictures, edit, id, pointer: ground.hover_pos(), under: None };
+    let mut page = Page { accent, painter, rect, k, pictures, edit, found, id, pointer: ground.hover_pos(), under: None };
     for (n, item) in slide.items.iter_mut().enumerate() {
         page.item(ui, (i, n), item);
     }
@@ -360,7 +439,49 @@ impl Page<'_> {
         }
     }
 
+    /// Tints the words the search found in a text, and goes to the current ones when it asks so.
+    fn tint(&mut self, ui: &egui::Ui, spot: Spot, text: &Text, rect: egui::Rect) {
+        let hits = &self.found.hits;
+        let first = hits.partition_point(|hit| hit.0 < spot);
+        let here = hits[first..].iter().take_while(|hit| hit.0 == spot).count();
+        if here == 0 {
+            return;
+        }
+        let laid = placed(&self.painter, text, rect, self.k);
+        // Which one, and where.
+        let mut tinted: Vec<(usize, egui::Rect)> = vec![];
+        let mut start = 0;
+        for (at, galley, _) in &laid.lines {
+            for row in &galley.rows {
+                let end = start + row.char_count_excluding_newline().0;
+                let band = row.rect().translate(at.to_vec2());
+                let x = |letter: usize| band.left() + row.x_offset(letter.saturating_sub(start).into());
+                for (i, (_, hit)) in hits.iter().enumerate().skip(first).take(here).filter(|(_, (_, h))| h.start < end && h.end > start) {
+                    tinted.push((i, egui::Rect::from_x_y_ranges(x(hit.start)..=x(hit.end.min(end)), band.y_range())));
+                }
+                start = end + usize::from(row.ends_with_newline);
+            }
+            start += 1;
+        }
+        if laid.turn.is_some() {
+            // Words on their side: the box they are in.
+            tinted = vec![(self.found.current.clamp(first, first + here - 1), rect)];
+        }
+        let yellow = style::theme(ui).yellow;
+        for (i, words) in tinted {
+            self.painter.rect_filled(words, 2, yellow.gamma_multiply(0.35));
+            if i == self.found.current {
+                self.painter.rect_stroke(words, 2, egui::Stroke::new(1.5, self.accent), egui::StrokeKind::Outside);
+                if std::mem::take(&mut self.found.jump) {
+                    // Not at the edge, nor under the search.
+                    ui.scroll_to_rect(words.expand2(vec2(24.0, 60.0)), None);
+                }
+            }
+        }
+    }
+
     fn text(&mut self, ui: &mut egui::Ui, at: Spot, text: &mut Text, rect: egui::Rect) {
+        self.tint(ui, at, text, rect);
         if text.is_editable() {
             if self.edit.as_ref().is_some_and(|e| e.at == at) {
                 return self.editor(ui, text, rect);
@@ -651,6 +772,9 @@ mod tests {
 
     const TALK: &str = "## Teas\n\n- **Mint** is first\n- Black\n\n|Tea|Price|\n|-|-|\n|Mint|3|\n\n## Second\n\nWords\n";
 
+    /// The id of the file's search.
+    const SEARCH: u64 = 7;
+
     /// A window 928 points wide with `text` as slides: they are 900 wide.
     fn open(text: &str) -> (Harness<'static>, Rc<RefCell<View>>, Vec<u8>) {
         let dir = std::env::temp_dir().join(format!("pier-slides-view-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -667,7 +791,9 @@ mod tests {
                 style::apply(ui.ctx(), &Default::default());
             }
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.ctx().content_rect()));
-            shown.borrow_mut().show(&mut ui, &mut zoom, Path::new("a.pptx"));
+            let theme = style::theme(&ui);
+            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("test theme"), theme));
+            shown.borrow_mut().show(&mut ui, &mut zoom, Path::new("a.pptx"), SEARCH);
         });
         h.run_steps(4);
         (h, view, bytes)
@@ -746,6 +872,53 @@ mod tests {
         assert!(view.borrow().dirty());
         press(&mut h, Modifiers::COMMAND, Key::Y);
         assert!(!view.borrow().dirty());
+    }
+
+    #[test]
+    fn ctrl_f_goes_through_the_words_of_the_slides() {
+        let (mut h, view, _) = open(&format!("{TALK}\n## Third\n\nWords\n\n## Fourth\n\nWords of mint, and mint again\n"));
+        let tinted = |h: &Harness<'_>| {
+            let t: style::Theme = h.ctx.data(|d| d.get_temp(egui::Id::NULL.with("test theme"))).unwrap();
+            let is_so =
+                |s: &&egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.yellow.gamma_multiply(0.35));
+            let rects = h.output().shapes.iter().filter(is_so).map(|s| s.shape.visual_bounding_rect());
+            rects.filter(|r| h.ctx.content_rect().contains_rect(*r)).collect::<Vec<_>>()
+        };
+        press(&mut h, Modifiers::COMMAND, Key::F);
+        type_in(&mut h, "MINT");
+        h.run_steps(3);
+        assert!(h.query_by_label("1 / 4").is_some());
+        let first = tinted(&h);
+        // In the list and in the table, no wider than the word.
+        assert!(first.len() == 2 && first.iter().all(|r| r.width() < 80.0), "{first:?}");
+        for now in ["2 / 4", "3 / 4", "4 / 4"] {
+            press(&mut h, Modifiers::NONE, Key::Enter);
+            assert!(h.query_by_label(now).is_some());
+        }
+        h.run_steps(60);
+        assert!(tinted(&h).len() == 2 && tinted(&h) != first, "the last slide came in sight");
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        h.run_steps(60);
+        assert!(h.query_by_label("1 / 4").is_some() && tinted(&h).len() == 2);
+        h.hover_at(pos2(464.0, 350.0));
+        wheel(&mut h, 3000.0);
+        assert_eq!(tinted(&h), first);
+        // Typed in a text: counted again. Escape closes the search first, and one goes on typing.
+        click_at(&mut h, on(0, 600.0, 66.0));
+        type_in(&mut h, " mint");
+        h.run_steps(3);
+        assert!(h.query_by_label("1 / 5").is_some());
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(h.query_by_label("1 / 5").is_none() && tinted(&h).is_empty() && view.borrow().edit.is_some());
+        type_in(&mut h, "s");
+        press(&mut h, Modifiers::COMMAND, Key::F);
+        assert!(said(&view).starts_with("## Teas mints (slide 1)") && h.query_by_label("1 / 5").is_some());
+        // On its side, the box is tinted.
+        if let What::Text(title) = &mut view.borrow_mut().deck.slides[0].items.iter_mut().find(|i| i.place[1] < 60.0).unwrap().what {
+            title.turn = 1;
+        }
+        h.run_steps(3);
+        assert!(tinted(&h).iter().any(|r| r.width() > 200.0));
     }
 
     #[test]

@@ -28,11 +28,11 @@ fn press(h: &mut Harness<'_>, modifiers: Modifiers, key: Key) {
     h.run_steps(3);
 }
 
-pub(super) fn click_at(h: &mut Harness<'_>, pos: egui::Pos2) {
+pub(super) fn click_at<S>(h: &mut Harness<'_, S>, pos: egui::Pos2) {
     click_with(h, pos, egui::PointerButton::Primary);
 }
 
-pub(super) fn click_with(h: &mut Harness<'_>, pos: egui::Pos2, button: egui::PointerButton) {
+pub(super) fn click_with<S>(h: &mut Harness<'_, S>, pos: egui::Pos2, button: egui::PointerButton) {
     h.hover_at(pos);
     h.run_steps(2);
     for pressed in [true, false] {
@@ -218,6 +218,52 @@ fn the_questions_that_protect_work_are_left_without_losing_any() {
     press(&mut h, Modifiers::COMMAND, Key::W);
     assert!(app.borrow().ws.tabs.len() == 1 && h.query_by_label_contains("Save the changes to").is_some());
     remove(&folder);
+}
+
+#[test]
+fn closing_pier_while_pi_works_is_asked_about_and_so_is_signing_out() {
+    let (mut h, app) = window([1000.0, 700.0], |app| app.ws.tabs = vec![sample_tab(true), ready_tab()]);
+    // What the window's × does.
+    let close = |h: &mut Harness<'_>, app: &Rc<RefCell<PierApp>>| {
+        let asks = app.borrow().loses(&h.ctx);
+        app.borrow_mut().quit_ask = asks;
+        h.run_steps(3);
+    };
+    close(&mut h, &app);
+    assert!(h.query_by_label_contains("Pi is still working").is_some());
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(!app.borrow().quit_ask && !app.borrow().quitting);
+    close(&mut h, &app);
+    h.get_by_label("Stop and close").click();
+    h.run_steps(3);
+    assert!(app.borrow().quitting);
+    // Pi is done before the answer: closed, as asked.
+    app.borrow_mut().quitting = false;
+    app.borrow_mut().quit_ask = true;
+    app.borrow_mut().ws.tabs.remove(0);
+    h.run_steps(3);
+    assert!(app.borrow().quitting && !app.borrow().quit_ask);
+    // Nothing at work: closed with no question.
+    let (mut h, app) = window([1000.0, 700.0], |app| app.ws.tabs = vec![ready_tab()]);
+    close(&mut h, &app);
+    assert!(!app.borrow().quit_ask);
+
+    let account = pier::forge::Account {
+        forge: pier::forge::Forge::GitHub,
+        host: "example.test".into(),
+        user: "someone".into(),
+        active: true,
+        broken: false,
+        name: String::new(),
+    };
+    super::settings_page::open_at(&h.ctx, "accounts");
+    h.run_steps(3);
+    h.ctx.data_mut(|d| d.insert_temp(super::accounts_page::leaving_id(), account));
+    h.run_steps(3);
+    assert!(h.query_by_label("Sign out \"someone\" of example.test?").is_some());
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.query_by_label("Sign out \"someone\" of example.test?").is_none());
 }
 
 #[test]
@@ -2068,4 +2114,48 @@ fn a_document_opens_is_copied_from_and_follows_its_file() {
     let (mut h, _app) = open("broken.pptx");
     wait(&mut h, |h| h.query_by_label_contains("The file is damaged").is_some() || h.query_by_label_contains("of before 2007").is_some());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A click Pi asks for in its browser, on `sites`.
+pub(super) fn asked_on(tab: &mut Tab, id: &str, sites: &[&str]) {
+    // SAFETY: Windows guards the environment itself. The user's own list is not for tests.
+    unsafe { std::env::set_var("PIER_SITES", std::env::temp_dir().join("pier-no-sites.json")) };
+    let message = serde_json::json!({ "pier": 1, "tool": "mcp__pier_browser__browser_click", "detail": "Add to cart (e12)", "outside": [], "risks": [], "sites": sites });
+    let ask = serde_json::json!({ "type": "extension_ui_request", "id": id, "method": "confirm", "title": "Allow?", "message": message.to_string() });
+    tab.t.apply_event(&parse_line(ask.to_string().as_bytes()).unwrap().unwrap());
+}
+
+#[test]
+fn a_site_allowed_in_a_conversation_lets_the_next_gestures_pass() {
+    let mut tab = ready_tab();
+    asked_on(&mut tab, "a", &["shop.example"]);
+    asked_on(&mut tab, "b", &["shop.example"]);
+    asked_on(&mut tab, "c", &["shop.example", "bank.example"]);
+    let (mut h, app) = window([1200.0, 800.0], |app| app.ws.tabs = vec![tab]);
+    std::thread::sleep(std::time::Duration::from_millis(700)); // the buttons take no click at once
+    h.run_steps(4);
+    h.get_by_label("Allow site").click();
+    h.run_steps(8);
+    h.get_by_label("In this conversation").click();
+    h.run_steps(8);
+    let app = app.borrow();
+    let waiting: Vec<&str> = app.ws.tabs[0].t.approvals().iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(waiting, ["c"], "the next on that site passed; one on another site too asks");
+}
+
+#[test]
+fn what_waits_is_listed_under_the_rails_icon() {
+    let (mut h, app) = window([1200.0, 800.0], |app| {
+        let (mut asks, mut ended) = (ready_tab(), ready_tab());
+        asked_on(&mut asks, "a", &["shop.example"]);
+        ended.unread = true;
+        app.ws.tabs = vec![ready_tab(), asks, ended];
+        app.ws.active = 0;
+    });
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Waiting for you").click();
+    h.run_steps(8);
+    assert!(h.query_by_label_contains("Pi has finished").is_some());
+    h.get_all_by_label_contains("Click on shop.example").last().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(app.borrow().ws.active, 1);
 }

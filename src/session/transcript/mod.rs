@@ -52,6 +52,8 @@ pub struct Entry {
     /// For a checkpoint entry, or a message read back from a saved conversation: the checkpoint's id in the folder's
     /// checkpoint repository.
     pub checkpoint: Option<String>,
+    /// For a checkpoint: the documents changed by the run after it.
+    pub documents: Vec<crate::checkpoint::Reworked>,
     /// For a checkpoint taken before a message: that message's text (what Fork pairs it by).
     pub before: Option<String>,
     /// For a message of the user's: its time as Pi keeps it, the same once the conversation is reopened.
@@ -99,6 +101,7 @@ impl Entry {
             diff: None,
             diff_counts: (0, 0),
             checkpoint: None,
+            documents: vec![],
             before: None,
             sent_at: None,
             allowed: None,
@@ -143,7 +146,7 @@ const TRYING_AGAIN: &str = ". Trying again in ";
 const RETRY_REASON_CHARS: usize = 120;
 
 /// Lines of an edit's patch kept for the whole session (the full patch stays in Pi's session file).
-const PATCH_MAX_LINES: usize = 3000;
+pub(crate) const PATCH_MAX_LINES: usize = 3000;
 /// How the answers of extension/pier-approvals.ts to a call that may not run start.
 const REFUSALS: [&str; 3] = ["The user refused this.", "The user did not answer in time.", "Plan mode in Pier:"];
 /// Tool call text kept for display; the full arguments (a whole written file) stay in Pi's session file.
@@ -230,6 +233,8 @@ pub struct Transcript {
     pub(crate) just_read: Vec<usize>,
     /// A saved history has just come: the tab asks for the checkpoints of its messages.
     pub(crate) history_loaded: bool,
+    /// A run has just ended.
+    pub(crate) run_over: bool,
     /// contentIndex -> entry index, for the assistant message being streamed.
     blocks: HashMap<u64, usize>,
     /// State to return to once the approval queue empties (an approval can arrive outside a run).
@@ -349,6 +354,11 @@ pub fn tool_summary(text: &str) -> (&str, String) {
     const KEYS: [&str; 5] = ["command", "path", "pattern", "query", "url"];
     let (name, args) = text.split_once(' ').unwrap_or((text, ""));
     let value: Option<serde_json::Value> = serde_json::from_str(args).ok();
+    if let Some(action) = browser_action(name)
+        && !matches!(action, "navigate" | "find")
+    {
+        return (name, value.map(|v| browser_target(&v)).unwrap_or_default());
+    }
     let target = match &value {
         Some(v) => KEYS.iter().find_map(|k| v.get(k)?.as_str().map(str::to_owned)),
         // Still being written (or cut at the cap): the first known field as far as it goes.
@@ -362,6 +372,37 @@ pub fn tool_summary(text: &str) -> (&str, String) {
         None => args.to_owned(),
     };
     (name, target.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// What a tool of Pier's browser does (`click`); None for another tool.
+pub fn browser_action(tool: &str) -> Option<&str> {
+    let action = tool.strip_prefix("mcp__pier_browser__").or_else(|| tool.strip_prefix("mcp__pier-browser__"))?;
+    Some(action.strip_prefix("browser_").unwrap_or(action))
+}
+
+/// What a gesture in the browser is on, for the user: "Send", "\"Ada\" in Name", each of several steps. Not the page's
+/// own numbers (`e12`): they say nothing.
+fn browser_target(args: &serde_json::Value) -> String {
+    let one = |v: &serde_json::Value| {
+        let part = |key: &str| v.get(key).and_then(|p| p.as_str()).filter(|p| !p.is_empty());
+        let is_number = |p: &str| p.trim_start_matches(|c: char| c == 'f' || c == 'e' || c.is_ascii_digit()).is_empty();
+        let on = part("element").or_else(|| part("target").filter(|p| !is_number(p)));
+        match (part("text").map(|t| format!("\"{}\"", crate::text::shorten(t, 40))), on) {
+            (Some(text), Some(on)) => format!("{text} in {on}"),
+            (Some(said), None) => said,
+            (None, on) => on.or_else(|| part("key")).unwrap_or_default().to_owned(),
+        }
+    };
+    let said = match args.get("steps").and_then(|s| s.as_array()) {
+        Some(steps) => {
+            let step = |s: &serde_json::Value| {
+                format!("{} {}", s.get("do").and_then(|d| d.as_str()).unwrap_or_default(), one(s)).trim().to_owned()
+            };
+            steps.iter().map(step).collect::<Vec<_>>().join(", ")
+        }
+        None => one(args),
+    };
+    said.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The string value of `"key": "…"` in JSON that may stop anywhere, unescaped up to its closing quote or the end.
@@ -479,6 +520,28 @@ impl RunSummary {
     }
 }
 
+/// A gesture in Pier's browser: done, and under way.
+pub fn browser_verb(tool: &str) -> Option<(&'static str, &'static str)> {
+    Some(match browser_action(tool)? {
+        "navigate" => ("Opened", "Opening"),
+        "navigate_back" => ("Went back", "Going back"),
+        "click" => ("Clicked", "Clicking"),
+        "type" | "fill_form" => ("Typed", "Typing"),
+        "press_key" => ("Pressed", "Pressing"),
+        "select_option" => ("Chose", "Choosing"),
+        "hover" => ("Pointed at", "Pointing at"),
+        "drag" => ("Dragged", "Dragging"),
+        "snapshot" => ("Read the page", "Reading the page"),
+        "find" => ("Searched the page", "Searching the page"),
+        "take_screenshot" => ("Took a screenshot", "Taking a screenshot"),
+        "wait_for" => ("Waited for the page", "Waiting for the page"),
+        "evaluate" => ("Ran a script on the page", "Running a script on the page"),
+        "console_messages" | "network_requests" => ("Read what the page logged", "Reading what the page logged"),
+        "steps" => ("On the page:", "On the page:"),
+        _ => ("Used the browser", "Using the browser"),
+    })
+}
+
 /// A tool step in words: "Read", "Ran", "Edited"…, or the tool's own name.
 pub fn step_verb(tool: &str) -> &str {
     match tool {
@@ -490,7 +553,7 @@ pub fn step_verb(tool: &str) -> &str {
         "grep" => "Searched",
         "find" | "tool_search" => "Looked for",
         "ls" => "Listed",
-        other => other,
+        other => browser_verb(other).map_or(other, |(done, _)| done),
     }
 }
 
@@ -620,6 +683,7 @@ impl Transcript {
                 }
             }
             Incoming::Exited => {
+                self.run_over = true;
                 self.state = State::Crashed;
                 self.summarising = false;
                 self.drop_approvals(false);
@@ -666,6 +730,7 @@ impl Transcript {
         }
         self.state = self.state.on_event(ev, self.run_failed);
         if matches!(ev, Event::AgentSettled { .. }) {
+            self.run_over = true;
             // Pi no longer waits on these (abort or its own timeout); answering them later would be meaningless.
             self.drop_approvals(true);
             self.blocked_from = None;

@@ -265,6 +265,40 @@ fn help(cut: bool, title: &str, more: &str) -> String {
 use style::baseline;
 
 impl PierApp {
+    /// What waits for the user, under the rail's icon: what Pi asks, then the runs that ended out of sight (the dots of the
+    /// conversations). The conversation chosen.
+    fn inbox(&self, ui: &egui::Ui, button: egui::Response) -> Option<usize> {
+        let mut go = None;
+        super::menu::under(ui, button, |ui| {
+            ui.set_width(380.0);
+            let mut row = |ui: &mut egui::Ui, i: usize, words: &str| {
+                let title = pier::text::shorten(&self.ws.tabs[i].title(), 24);
+                if super::menu::Item::new(&pier::text::shorten(words, 44)).mark(&self.ws.tabs[i].folder).note(&title).show(ui).clicked() {
+                    go = Some(i);
+                    ui.close();
+                }
+            };
+            let tabs = || self.ws.tabs.iter().enumerate();
+            let asks: Vec<(usize, String)> =
+                tabs().filter_map(|(i, t)| Some((i, super::approvals::question(t.t.approvals().front()?)))).collect();
+            let ended: Vec<usize> = tabs().filter(|(_, t)| t.unread && t.t.approvals().is_empty()).map(|(i, _)| i).collect();
+            super::menu::heading(ui, "Waiting for you");
+            for (i, asked) in &asks {
+                row(ui, *i, asked);
+            }
+            if asks.is_empty() {
+                super::menu::note(ui, "Pi asks nothing for now.");
+            }
+            if !ended.is_empty() {
+                super::menu::heading(ui, "Finished");
+                for i in ended {
+                    row(ui, i, "Pi has finished");
+                }
+            }
+        });
+        go
+    }
+
     /// The rail: New conversation, Conversations, Search, Waiting for you (with its count); Settings at the bottom.
     pub(super) fn rail(&mut self, ui: &mut egui::Ui, sidebar_shown: bool) {
         let frame = style::clear(egui::Margin::symmetric(8, 6));
@@ -289,18 +323,10 @@ impl PierApp {
                 super::palette::open(ui.ctx());
             }
             let waiting = self.ws.waiting_approvals();
-            let hint = match waiting {
-                0 => "Waiting for you\nNothing for now".to_owned(),
-                1 => "Waiting for you\n1 conversation".to_owned(),
-                n => format!("Waiting for you\n{n} conversations"),
-            };
-            let inbox = style::icon_button(ui, icons::INBOX, &hint, false);
+            let inbox = style::icon_button(ui, icons::INBOX, "Waiting for you", false);
             style::badge(ui, inbox.rect, waiting);
-            if inbox.clicked()
-                && let Some(i) = self.ws.tabs.iter().position(|t| !t.t.approvals().is_empty())
-            {
+            if let Some(i) = self.inbox(ui, inbox) {
                 self.show_tab(i);
-                super::info::show_overview(ui);
             }
             let bottom = ui.max_rect().bottom() - 28.0 - 16.0;
             if !sidebar_shown {

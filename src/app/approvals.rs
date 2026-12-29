@@ -3,7 +3,7 @@
 //! row when it can, a ring that empties and plain words, no coloured frame.
 
 use super::style::Tip;
-use super::{diff_view, icons, style};
+use super::{diff_view, icons, menu, style};
 use eframe::egui::{self, RichText};
 use pier::session::transcript::{ARM_DELAY, Approval, Ask};
 use pier::workspace::Tab;
@@ -12,6 +12,11 @@ use std::time::{Duration, Instant};
 pub enum Answer {
     Allow,
     AllowAlways,
+    /// A gesture in the browser, and those to come on its sites: `always`, or in this conversation; on `all` sites.
+    AllowSites {
+        always: bool,
+        all: bool,
+    },
     Deny,
     /// An answer to an extension's question.
     Say(String),
@@ -82,6 +87,8 @@ fn card(tab: &Tab, ui: &mut egui::Ui, keys: bool) -> Option<(String, Answer)> {
         Some(Answer::Deny)
     } else if always && a.allow_as.is_some() {
         Some(Answer::AllowAlways)
+    } else if always && !a.sites.is_empty() {
+        Some(Answer::AllowSites { always: false, all: false })
     } else if allow {
         Some(Answer::Allow)
     } else {
@@ -121,7 +128,7 @@ fn card(tab: &Tab, ui: &mut egui::Ui, keys: bool) -> Option<(String, Answer)> {
                 let small = egui::TextStyle::Small.resolve(ui.style());
                 ui.painter().layout_no_wrap(format!("{waiting} more waiting"), small, t.dim)
             });
-            let labels = [Some("Deny"), a.allow_as.as_ref().map(|_| "Always"), Some("Allow")];
+            let labels = [Some("Deny"), a.allow_as.as_ref().map(|_| "Always"), (!a.sites.is_empty()).then_some("Allow site"), Some("Allow")];
             let pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
             let buttons: f32 = labels
                 .iter()
@@ -146,6 +153,30 @@ fn card(tab: &Tab, ui: &mut egui::Ui, keys: bool) -> Option<(String, Answer)> {
                     if ui.add_enabled(armed, quiet("Always")).tip(hint).clicked() {
                         answer = Some(Answer::AllowAlways);
                     }
+                }
+                if !a.sites.is_empty() {
+                    let names = match a.sites.as_slice() {
+                        [one] => pier::text::shorten(one, 40),
+                        several => format!("these {} sites", several.len()),
+                    };
+                    let hint = format!("Pi goes on by itself on {} ({})", a.sites.join(", "), ALWAYS_KEY.1);
+                    let button = ui.add_enabled(armed, quiet("Allow site")).tip(hint);
+                    menu::under(ui, button, |ui| {
+                        ui.set_min_width(250.0);
+                        menu::heading(ui, &format!("On {names}"));
+                        for (words, always) in [("In this conversation", false), ("Always", true)] {
+                            if menu::Item::new(words).show(ui).clicked() {
+                                answer = Some(Answer::AllowSites { always, all: false });
+                                ui.close();
+                            }
+                        }
+                        menu::separator(ui);
+                        if menu::Item::new("Always, on all sites").danger().show(ui).clicked() {
+                            answer = Some(Answer::AllowSites { always: true, all: true });
+                            ui.close();
+                        }
+                        menu::note(ui, "To change it: Settings, Approvals.");
+                    });
                 }
                 if ui.add_enabled(armed, quiet("Deny")).tip(format!("Pi is told it was refused ({})", DENY_KEY.1)).clicked() {
                     answer = Some(Answer::Deny);
@@ -332,10 +363,15 @@ fn phrase(a: &Approval, target: bool) -> String {
                 "handle_dialog" => "Answer a dialog",
                 "wait_for" => "Wait for the page",
                 "tabs" => "Use the tabs",
+                "steps" => "Do several things",
+                "resize" => "Change the size of the page",
                 "console_messages" | "network_requests" => "Read what the page logged",
                 _ => &format!("Use {action}"),
             };
-            format!("{what} in the browser")
+            match a.sites.as_slice() {
+                [site] => format!("{what} on {}", pier::text::shorten(site, 40)),
+                _ => format!("{what} in the browser"),
+            }
         }
         // Another MCP server's tool: the tool, and the server it comes from.
         Some(tool) if tool.starts_with("mcp__") => {
@@ -418,6 +454,7 @@ pub fn apply(tab: &mut Tab, (id, answer): (String, Answer)) {
     match answer {
         Answer::Allow => tab.approve(&id, true),
         Answer::AllowAlways => tab.approve_always(&id),
+        Answer::AllowSites { always, all } => tab.approve_sites(&id, always, all),
         Answer::Deny => tab.approve(&id, false),
         Answer::Say(value) => tab.answer(&id, value),
     }

@@ -93,6 +93,14 @@ pub struct Sheet {
     arrays: HashMap<Place, Place>,
     /// The headings and the totals of tables, whose words are in the table's own part too.
     heads: Vec<Area>,
+    /// Tables, whole.
+    tables: Vec<Area>,
+    /// Where a filter is, and its columns that hide rows.
+    filters: Vec<(Area, Vec<usize>)>,
+    /// The last row and the last column with a comment or a link.
+    noted: Place,
+    /// Why its rows and columns can only be moved in Excel.
+    fixed: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -136,7 +144,7 @@ fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
 }
 
 /// `BC12` as its row and column, from 0.
-fn place(name: &str) -> Option<(usize, usize)> {
+pub fn place(name: &str) -> Option<(usize, usize)> {
     let name = name.replace('$', "");
     let split = name.find(|c: char| c.is_ascii_digit())?;
     let (letters, digits) = name.split_at(split);
@@ -164,6 +172,47 @@ fn range(first: &str, last: &str) -> Option<Area> {
     Some(((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1))))
 }
 
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '$' | '_' | '.' | '\\')
+}
+
+/// Where the first thing written in a formula ends: a text or the name of a sheet in its quotes, the columns of a table or
+/// another file between brackets, an error, a word, or one sign.
+fn piece(rest: &str) -> usize {
+    let Some(c) = rest.chars().next() else { return 0 };
+    match c {
+        '"' | '\'' => {
+            let mut end = 1;
+            while let Some(i) = rest[end..].find(c) {
+                end += i + 1;
+                if !rest[end..].starts_with(c) {
+                    return end;
+                }
+                end += 1;
+            }
+            rest.len()
+        }
+        '[' => {
+            // `'[` is a letter of a column's name.
+            let (mut open, mut is_letter) = (0, false);
+            let close = rest.find(|c| {
+                if !std::mem::take(&mut is_letter) {
+                    is_letter = c == '\'';
+                    open += i32::from(c == '[') - i32::from(c == ']');
+                }
+                open == 0
+            });
+            close.map_or(rest.len(), |i| i + 1)
+        }
+        '#' => ["#REF!", "#N/A", "#NAME?", "#DIV/0!", "#VALUE!", "#NULL!", "#NUM!"]
+            .iter()
+            .find(|e| rest.starts_with(**e))
+            .map_or(1, |e| e.len()),
+        c if is_word(c) => rest.find(|c| !is_word(c)).unwrap_or(rest.len()),
+        c => c.len_utf8(),
+    }
+}
+
 /// `formula` as it is so many cells further, as Excel copies one: `$A1` keeps its column.
 pub fn moved(formula: &str, down: isize, right: isize) -> String {
     let shift = |n: usize, by: isize, end: usize| (n as isize + by).rem_euclid(end as isize) as usize;
@@ -171,21 +220,7 @@ pub fn moved(formula: &str, down: isize, right: isize) -> String {
     let mut at = 0;
     while let Some(c) = formula[at..].chars().next() {
         let rest = &formula[at..];
-        let is_word = |c: char| c.is_alphanumeric() || matches!(c, '$' | '_' | '.' | '\\');
-        let end = match c {
-            '"' | '\'' => rest[1..].find(c).map_or(rest.len(), |i| i + 2),
-            // The columns of a table, or another file.
-            '[' => {
-                let mut open = 0;
-                let close = rest.find(|c| {
-                    open += i32::from(c == '[') - i32::from(c == ']');
-                    open == 0
-                });
-                close.map_or(rest.len(), |i| i + 1)
-            }
-            c if is_word(c) => rest.find(|c| !is_word(c)).unwrap_or(rest.len()),
-            c => c.len_utf8(),
-        };
+        let end = piece(rest);
         let (word, next) = (&rest[..end], rest[end..].chars().next());
         at += end;
         let split = word.find(|c: char| c.is_ascii_digit()).unwrap_or(word.len());
@@ -246,11 +281,17 @@ pub fn read(zip: &Zip) -> Result<Book, String> {
     book.mac = mac;
     book.names = xml.descendants().filter(|n| is(n, "sheet")).filter_map(|n| n.attribute("name")).map(str::to_owned).collect();
     let mut room = CELLS;
+    // What stands for the same cell of several sheets does not follow when the rows of one of them move.
+    let mut spans = is_across(&text);
     // shortcut: a hidden sheet is not read, so a formula that reads one waits for Excel; when someone misses it.
-    for sheet in xml.descendants().filter(|n| is(n, "sheet") && !matches!(n.attribute("state"), Some("hidden" | "veryHidden"))) {
+    for sheet in xml.descendants().filter(|n| is(n, "sheet")) {
         let id = sheet.attributes().find(|a| a.name() == "id").map(|a| a.value()).unwrap_or_default();
         let Some((kind, to)) = links.get(id) else { continue };
         if kind != "worksheet" {
+            continue;
+        }
+        if matches!(sheet.attribute("state"), Some("hidden" | "veryHidden")) {
+            spans |= zip.text(to).is_some_and(|t| is_across(&t));
             continue;
         }
         let mut out = Sheet { name: sheet.attribute("name").unwrap_or_default().to_owned(), part: to.clone(), ..Default::default() };
@@ -265,8 +306,44 @@ pub fn read(zip: &Zip) -> Result<Book, String> {
     if book.sheets.is_empty() {
         return Err("There is no sheet in this file.".into());
     }
+    let has = |kind: &str| links.values().any(|(k, _)| k == kind);
+    let why = match () {
+        _ if spans => Some("a formula or a name that reads several sheets at once"),
+        _ if has("xlMacrosheet") || has("xlIntlMacrosheet") => Some("macros of Excel 4"),
+        _ if has("revisionHeaders") => Some("a list of its changes"),
+        _ if has("volatileDependencies") || part("connections").is_some_and(|t| t.contains("parameter ")) => {
+            Some("data that comes from elsewhere")
+        }
+        _ => None,
+    };
+    for sheet in book.sheets.iter_mut().filter(|s| s.fixed.is_none()) {
+        sheet.fixed = why.map(|why| format!("This book has {why}: {IN_EXCEL}"));
+    }
+    for (_, to) in links.values().filter(|(k, _)| k == "pivotCacheDefinition") {
+        let text = zip.text(to).unwrap_or_default();
+        let Ok(xml) = super::xml(&text) else { continue };
+        for from in xml.descendants().filter(|n| n.has_attribute("ref")).filter_map(|n| n.attribute("sheet")) {
+            for sheet in book.sheets.iter_mut().filter(|s| s.name.to_lowercase() == from.to_lowercase()) {
+                sheet.fixed = Some(format!("A pivot table is made from this sheet: {IN_EXCEL}"));
+            }
+        }
+    }
     calculate(&mut book, mac, &mut room);
     Ok(book)
+}
+
+/// Whether a formula in `text` reads the same cell of several sheets, as `Jan:Mar!B2` does.
+fn is_across(text: &str) -> bool {
+    let word = |text: &str| text.len() - text.trim_end_matches(is_word).len();
+    text.match_indices('!').any(|(at, _)| {
+        let before = &text[..at];
+        if let Some(name) = before.strip_suffix('\'') {
+            return name.rfind('\'').is_some_and(|start| name[start..].contains(':'));
+        }
+        let Some(first) = before[..at - word(before)].strip_suffix(':').filter(|_| word(before) > 0) else { return false };
+        let first = &first[first.len() - word(first)..];
+        !first.is_empty() && place(first).is_none()
+    })
 }
 
 fn strings(text: &str) -> Vec<String> {
@@ -342,21 +419,93 @@ fn builtin(id: &str) -> &'static str {
     }
 }
 
-/// What says which cells may be changed, and how.
+const IN_EXCEL: &str = "add or take out its rows and columns in Excel";
+
+/// What says which cells may be changed, and how. What Pier does not know may name cells: then none is moved.
 fn rules(xml: &roxmltree::Document, zip: &Zip, out: &mut Sheet) {
     let areas = |n: Node| n.children().filter_map(|n| area(n.attribute("ref")?)).collect();
-    for node in xml.root_element().children() {
+    let mut fixed = None;
+    let furthest = |a: Place, b: Place| (a.0.max(b.0), a.1.max(b.1));
+    for node in xml.root_element().children().filter(Node::is_element) {
         match node.tag_name().name() {
             "sheetProtection" => out.protected = is_on(&node, "sheet"),
             "mergeCells" => out.merges = areas(node),
-            _ => {}
+            "hyperlinks" => out.noted = areas(node).into_iter().fold(out.noted, |last, a: Area| furthest(last, a.1)),
+            "autoFilter" => {
+                if let Some(all) = node.attribute("ref").and_then(area) {
+                    let id = |n: Node| Some(all.0.1 + n.attribute("colId")?.parse::<usize>().ok()?);
+                    out.filters.push((all, node.children().filter_map(id).collect()));
+                }
+            }
+            "extLst" => {
+                let known = ["conditionalFormattings", "dataValidations", "sparklineGroups", "slicerList", "PLV"];
+                let is_known = |n: Node| n.children().filter(Node::is_element).all(|n| known.contains(&n.tag_name().name()));
+                if !node.children().filter(Node::is_element).all(is_known) {
+                    fixed = Some("something Pier does not know");
+                }
+            }
+            "sheetPr"
+            | "dimension"
+            | "sheetViews"
+            | "sheetFormatPr"
+            | "cols"
+            | "sheetData"
+            | "sheetCalcPr"
+            | "protectedRanges"
+            | "sortState"
+            | "phoneticPr"
+            | "conditionalFormatting"
+            | "dataValidations"
+            | "printOptions"
+            | "pageMargins"
+            | "pageSetup"
+            | "headerFooter"
+            | "rowBreaks"
+            | "colBreaks"
+            | "customProperties"
+            | "ignoredErrors"
+            | "drawing"
+            | "drawingHF"
+            | "legacyDrawing"
+            | "legacyDrawingHF"
+            | "picture"
+            | "tableParts" => {}
+            "controls" | "oleObjects" | "AlternateContent" => fixed = Some("buttons or other objects"),
+            "customSheetViews" => fixed = Some("custom views"),
+            "scenarios" => fixed = Some("scenarios"),
+            _ => fixed = Some("something Pier does not know"),
         }
     }
+    for (kind, to) in zip.links(&out.part).values() {
+        match kind.as_str() {
+            "table" | "drawing" | "hyperlink" | "printerSettings" | "image" | "customProperty" | "slicer" => {}
+            "comments" | "threadedComment" | "vmlDrawing" => {
+                let text = zip.text(to).unwrap_or_default();
+                match super::xml(&text) {
+                    Ok(xml) if kind == "vmlDrawing" => {
+                        if xml.descendants().filter(|n| is(n, "ClientData")).any(|n| n.attribute("ObjectType") != Some("Note")) {
+                            fixed = Some("buttons or other objects");
+                        }
+                    }
+                    Ok(xml) => {
+                        let places = xml.descendants().filter_map(|n| place(n.attribute("ref")?));
+                        out.noted = places.fold(out.noted, furthest);
+                    }
+                    Err(_) => fixed = Some("comments Pier cannot read"),
+                }
+            }
+            "pivotTable" => fixed = Some("a pivot table"),
+            "ctrlProp" | "oleObject" | "package" | "control" => fixed = Some("buttons or other objects"),
+            _ => fixed = Some("something Pier does not know"),
+        }
+    }
+    out.fixed = fixed.map(|what| format!("This sheet has {what}: {IN_EXCEL}"));
     for (_, to) in zip.links(&out.part).values().filter(|(kind, _)| kind == "table") {
         let Some(text) = zip.text(to) else { continue };
         let Ok(xml) = super::xml(&text) else { continue };
         let table = xml.root_element();
         let Some((from, to)) = table.attribute("ref").and_then(area) else { continue };
+        out.tables.push((from, to));
         if table.attribute("headerRowCount") != Some("0") {
             out.heads.push((from, (from.0, to.1)));
         }
@@ -453,11 +602,17 @@ fn cells(xml: &roxmltree::Document, words: &[String], looks: &[CellLook], mac: b
                     && let Some((from, to)) = f.attribute("ref").and_then(area)
                 {
                     out.arrays.insert(from, to);
+                    if f.attribute("t") == Some("dataTable") {
+                        out.fixed = Some(format!("This sheet has a what-if table: {IN_EXCEL}"));
+                    }
                 }
                 let formula: Option<Box<str>> = f.and_then(|f| match f.text().filter(|f| !f.is_empty()) {
                     Some(own) => Some(unmarked(own).into()),
                     None => {
-                        let (from, first) = shared.get(f.attribute("si")?)?;
+                        let Some((from, first)) = shared.get(f.attribute("si")?) else {
+                            out.fixed = Some(format!("This sheet has a formula Pier cannot read: {IN_EXCEL}"));
+                            return None;
+                        };
                         Some(unmarked(&moved(first, r as isize - from.0 as isize, at as isize - from.1 as isize)).into())
                     }
                 });
@@ -852,6 +1007,9 @@ fn value_at(book: &Book, at: At, known: &mut Known, depth: u32) -> Option<Value>
     value
 }
 
+/// What a formula reads once its cell is no more.
+const GONE: &str = "#REF!";
+
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
     Number(f64),
@@ -879,6 +1037,9 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
             let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
             out.push(Token::Number(rest[..end].parse().ok()?));
             end
+        } else if rest.starts_with(GONE) {
+            out.push(Token::Name(GONE.into()));
+            GONE.len()
         } else if c.is_alphabetic() || c == '$' || c == '_' {
             let end = rest.find(|c: char| !c.is_alphanumeric() && !matches!(c, '$' | '_' | '.')).unwrap_or(rest.len());
             out.push(Token::Name(rest[..end].to_owned()));
@@ -1126,6 +1287,7 @@ impl Sum<'_, '_> {
                 match first.to_uppercase().as_str() {
                     "TRUE" => return Some(vec![Value::Yes(true)]),
                     "FALSE" => return Some(vec![Value::Yes(false)]),
+                    GONE => return Some(vec![Value::Error(GONE.into())]),
                     _ => {}
                 }
                 let (from, to) = if self.sign(&[":"]).is_some() {

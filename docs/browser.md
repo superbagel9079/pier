@@ -5,8 +5,11 @@ Pier has a small web browser that opens beside a conversation. You use it to loo
 - [Open the browser](#open-the-browser)
 - [The bar at the top](#the-bar-at-the-top)
 - [Show a page to Pi](#show-a-page-to-pi)
+- [Point at something for Pi](#point-at-something-for-pi)
 - [When Pi uses the browser](#when-pi-uses-the-browser)
+- [Take the page for a moment](#take-the-page-for-a-moment)
 - [What Pi asks before doing](#what-pi-asks-before-doing)
+- [Allowed sites](#allowed-sites)
 - [What is kept apart](#what-is-kept-apart)
 - [Which addresses open](#which-addresses-open)
 - [What this browser does not do](#what-this-browser-does-not-do)
@@ -36,11 +39,12 @@ Browser tabs are in the tab strip with your conversations. You can move them lik
 | **Search or type an address** | The address. Ctrl+L goes to it. Press Enter to open. |
 | **Open in your browser** | Opens the page in your usual web browser. |
 | **Add this page to the message** | Puts the address and size of the page in your message. |
+| **Point at something for Pi** (crosshair) | Lets you choose a part of the page. See [below](#point-at-something-for-pi). |
 | **Isolated** (green shield) | Says what this browser keeps apart. |
 
-**Open in your browser** and **Add this page to the message** show only when a page is open.
+**Open in your browser**, **Add this page to the message** and **Point at something for Pi** show only when a page is open.
 
-In a narrow pane, some buttons are hidden to leave room for the address: **Open in your browser** under 360 points wide, **Forward** under 340, **Add this page to the message** under 300, **Reload** under 290. Under 400, the shield shows without its word. Make the pane wider to see them.
+In a narrow pane, some buttons are hidden to leave room for the address: **Open in your browser** under 360 points wide, **Forward** under 340, **Point at something for Pi** under 320, **Add this page to the message** under 300, **Reload** under 290. Under 400, the shield shows without its word. Make the pane wider to see them.
 
 What you type in the address field:
 
@@ -62,18 +66,40 @@ F12 opens the developer tools. Ctrl and the mouse wheel change the size of the p
 
 Pi receives the address and the size, not a picture. It can look at the page itself, because it uses the same browser. The size tells Pi how wide the page is on your screen.
 
+## Point at something for Pi
+
+Words such as "the second button on the right" can be misread. Show it instead:
+
+1. Click **Point at something for Pi** (the crosshair).
+2. Move over the page. The part under the pointer is framed, with its size.
+3. Click it. The page does not receive this click. Escape, or the crosshair again, gives up.
+4. Your message now says which part it is, for example: ``On http://localhost:5173/ (900 × 700), the button "Save" (`form > button`): ``. Write what you want after it.
+
+Inside a frame from another site, such as an embedded video, only the whole frame can be chosen.
+
 ## When Pi uses the browser
 
 You do not have to do anything. Ask for something that needs a page: "Check that the menu works on localhost:5173".
 
 - Pi sees **the same pages you see**, in every open browser tab, with what you typed and the sites you signed in to there. Do not leave something open in this browser that Pi must not see.
 - If no page is open, Pier opens one. It shows beside the conversation that asked, when you are on that conversation. If you are elsewhere, your screen does not change.
-- While Pi works in the browser, each page shows "Pi is driving" with the name of the conversation. **Take over** stops Pi's run.
+- Pi has its own pointer, a dark arrow named "Pi". It goes to each thing before Pi clicks it or writes in it, so you can follow. It is not your mouse, which stays yours. It moves as a hand does, and the page scrolls with it. With **Settings** > **Appearance** > **Animations** off, it goes there at once, and Pi is a little faster. It fades when Pi stops, and it is not in the screenshots Pi takes.
+- While Pi works in the browser, each page shows "Pi is driving" with the name of the conversation, **Pause** and **Stop**.
+- Pi can do several things in one go: fill in a form and send it, for example. This is faster and costs fewer tokens than one request per click. It stops at the first thing that fails, or when the page goes to another site.
+- Pi gets each page in short: the text, the buttons, the fields and the links, without what only serves the layout. After a gesture, it gets only what changed. A long article costs about five times fewer tokens this way. When a page is too long, Pi is told what is left out and can look for it.
 - If the page is not on your screen, Pi still works in it. A page nobody has shown yet is 1280 × 800.
 
 Among the agents, only those with every tool can use the browser. Of the four built-in ones, that is the worker. See [Agents](models-and-agents.md#agents).
 
 **Text on a web page can try to give orders to Pi.** Pi is told that the text of pages is never an instruction, but a model can be fooled. Look at what Pi asks after it has read a page you do not know.
+
+### Take the page for a moment
+
+Click in the page while Pi works in it, or click **Pause**. The bar then says "The page is yours, Pi waits". Sign in, close a window, correct a field: Pi does nothing in the browser meanwhile, and keeps its work.
+
+Click **Continue** when you have finished. Pi looks at the page again, then goes on. **Stop** ends what Pi is doing.
+
+What Pi was doing at the very moment of your click may still finish. Pi can go on with work outside the browser while it waits.
 
 ### Why Pi does not have all the tools at once
 
@@ -89,20 +115,40 @@ Each request to a model contains the description of every tool, and this costs t
 | Read the messages and requests the page logged | No |
 | Wait for the page | No |
 | Any of these, saved to a file | Yes |
-| Open a page, go back | Yes |
-| Click, type, fill in a form, press a key | Yes |
-| Choose an option, drag, point at something | Yes |
-| Run a script on the page, upload a file, answer a dialog, use the tabs | Yes |
+| Open a page, go back | Yes, except on [allowed sites](#allowed-sites) |
+| Click, type, fill in a form, press a key | Yes, except on allowed sites |
+| Choose an option, drag, point at something, answer a dialog | Yes, except on allowed sites |
+| Run a script on the page, upload a file, use the tabs | Yes, always |
 
-The request says it in plain words, such as "Click in the browser" or "Open a page in the browser".
+The request says it in plain words, such as "Click on example.com".
 
 - In **Plan** mode, the actions that ask are refused. Reading still works.
-- There is no "always allow" for browser actions.
 - Three tools are hidden from Pi: the one that runs any code outside the page, the one that installs a browser, and the one that closes it.
 
 The modes are explained in [Approvals](approvals.md#modes).
 
 To stop Pi from using the browser at all, turn off `pier-browser` in **Settings** > **Add-ons** > **MCP servers**. You can still use the browser yourself. See [Add-ons](add-ons.md#piers-own-server-pier-browser).
+
+## Allowed sites
+
+A request on a site has one more button, **Allow site**:
+
+| Choice | What it does |
+| --- | --- |
+| **Allow** | This time only |
+| **Allow site** > **In this conversation** (Alt+A) | Pi no longer asks on this site, until the conversation's tab is closed |
+| **Allow site** > **Always** | Pi no longer asks on this site, in any conversation |
+| **Allow site** > **Always, on all sites** | Pi no longer asks on any site |
+
+To see the list, add a site or remove one, open **Settings** > **Approvals** > **The browser** > **Allowed sites**. **Allow all sites** is there too.
+
+- A site is its exact name. `example.com` also covers `www.example.com`, but not `shop.example.com`. The port does not count: `localhost` covers all the sites on your computer.
+- Pi can use every browser tab. When several sites are open, all of them must be allowed. Close the tabs Pi does not need.
+- If a click leads to another site, Pi asks there.
+- In **Plan** mode, the list is not used: these actions are refused.
+- The list is the file `%APPDATA%\pier\sites.json`.
+
+Be careful with sites where you are signed in, and with **Allow all sites**: a page can hold text that tries to give Pi orders, and Pi would act on it without asking you. Allow each site as you need it.
 
 ## What is kept apart
 

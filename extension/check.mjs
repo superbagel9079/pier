@@ -1,6 +1,7 @@
 // Self-check of Pier's three extensions: `node --experimental-strip-types extension/check.mjs` (Node 22+).
 // Drives their handlers and tools with a fake Pi, no model called.
 "use strict";
+import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
@@ -40,7 +41,7 @@ let searchPath = "builtin:tool-search";
 const tools = {};
 let documentPath = fileURLToPath(new URL("./pier-approvals.ts", import.meta.url));
 let connectPath = fileURLToPath(new URL("./pier-approvals.ts", import.meta.url));
-const mcpTools = ["mcp__pier_browser__browser_snapshot", "mcp__pier_browser__browser_click", "mcp__other__browser_snapshot"];
+const mcpTools = ["mcp__pier_browser__browser_snapshot", "mcp__pier_browser__browser_click", "mcp__other__browser_snapshot", "mcp__pier_browser__browser_navigate", "mcp__pier_browser__browser_steps", "mcp__pier_browser__browser_evaluate", "mcp__pier_browser__browser_file_upload", "mcp__pier_browser__browser_drop"];
 mod.default({
   on: (name, fn) => ((handlers[name] = fn), (every[name] ??= []).push(fn)),
   registerCommand: (name, spec) => (commands[name] = spec),
@@ -175,6 +176,86 @@ mcpPath = "extension:/x/fake.ts";
 b = await browse("mcp__pier_browser__browser_snapshot");
 check(b.asked, "a browser read registered by an extension: asks");
 mcpPath = "builtin:mcp";
+// Gestures say the sites they are on, for Pier to pass those the user allowed; a script or a file sent never does. While
+// the user has the page, Pi waits, then looks again before it goes on.
+{
+  let open = ["https://www.shop.example/cart?id=1", "about:blank"];
+  let turns = [];
+  const pier = createServer((q, r) => r.end(q.url === "/json/list" ? JSON.stringify(open.map((url) => ({ type: "page", url }))) : (turns.shift() ?? "go")));
+  await new Promise((done) => pier.listen(0, "127.0.0.1", done));
+  process.env.PIER_BROWSER = `http://127.0.0.1:${pier.address().port}`;
+  const ask = async (tool, input = {}, answer = false) => {
+    let env = null;
+    const ctx = { cwd, ui: { confirm: async (_t, m) => ((env = JSON.parse(m)), answer), notify: () => {} } };
+    const result = await handlers.tool_call({ toolName: `mcp__pier_browser__browser_${tool}`, input }, ctx);
+    return { sites: env?.sites.join(), detail: env?.detail, reason: result?.reason };
+  };
+  let g = await ask("click", { target: "e5", element: "Buy" });
+  check(g.sites === "shop.example" && g.detail === "Buy (e5)", "a click says its site, in words");
+  g = await ask("navigate", { url: "localhost:5173/a" });
+  check(g.sites === "localhost" && g.detail === "localhost:5173/a", "an address says where it goes");
+  g = await ask("steps", { steps: [{ do: "type", target: "e1", text: "Ada", enter: true }, { do: "open", text: "https://evil.example" }] });
+  check(g.sites === "evil.example,shop.example" && g.detail === '1. type "Ada" in e1, then Enter\n2. open https://evil.example', "several steps say every site and every step");
+  g = await ask("steps", { steps: [{ do: "click", target: "e1", hidden: "x" }] });
+  check(g.detail.includes('"hidden": "x"'), "a step with more in it is shown whole");
+  for (const [tool, input] of [["evaluate", { function: "() => 1" }], ["file_upload", { paths: ["a"] }], ["click", { target: "e1", filename: "a" }], ["drop", {}]])
+    check((await ask(tool, input)).sites === "", `browser_${tool} ${Object.keys(input)}: no site to allow`);
+  open.push("chrome-error://x/");
+  check((await ask("click", { target: "e5" })).sites === "", "a page that is not the web's: it asks each time");
+  open[2] = "http://127.0.0.1:3000/";
+  check((await ask("click", { target: "e5" })).sites === "shop.example,127.0.0.1", "every open page counts");
+  open = [];
+  check((await ask("click", { target: "e5" })).sites === "", "no page to name: it asks each time");
+  mcpPath = "extension:/x/fake.ts";
+  check((await ask("navigate", { url: "localhost" })).sites === "", "a look-alike tool has no site");
+  mcpPath = "builtin:mcp";
+  turns = ["wait", "back"];
+  g = await ask("click", { target: "e5" }, true);
+  check(g.reason?.includes("take a new snapshot") && turns.length === 0, "the user took the page: Pi waits, then looks again");
+  turns = ["back"];
+  check((await ask("snapshot")).reason === undefined, "looking waits too, and goes on");
+  turns = ["go", "back"];
+  check((await ask("click", { target: "e5" }, true)).reason?.includes("take a new snapshot"), "taken while the request waited");
+  check((await ask("click", { target: "e5" }, true)).reason === undefined, "allowed: done");
+  delete process.env.PIER_BROWSER;
+  pier.closeAllConnections();
+  pier.close();
+}
+// A page in short, for Pi: the boxes that say nothing go, a sentence and its links are a line, what Pi works with stays.
+{
+  const { brief, cut, keyed } = (await import("node:module")).createRequire(import.meta.url)("./pier-browser.cjs");
+  const lines = brief(`- generic [active] [ref=e1]:
+  - generic [ref=e2]:
+    - button "Menu" [ref=e3] [cursor=pointer]
+    - generic [ref=e4]: Menu
+  - generic [ref=e5] [cursor=pointer]: Card
+  - main [ref=e6]:
+    - paragraph [ref=e7]:
+      - text: In
+      - link "a \\"b\\"" [ref=e8] [cursor=pointer]:
+        - /url: /x
+      - text: ", then."
+    - 'heading "Title: two" [level=2] [ref=e9]'
+    - textbox "Name" [ref=e10]: Ada
+    - list [ref=e11]:
+      - listitem [ref=e12]: One
+      - listitem [ref=e13]: Two
+    - ??? odd`);
+  const text = lines.map((l) => l.text).join("\n");
+  const wanted = `- button "Menu" [ref=e3]
+- generic [ref=e5]: Card
+- main [ref=e6]
+  - In "a \\"b\\"" [ref=e8] , then.
+  - heading "Title: two" [level=2] [ref=e9]
+  - textbox "Name" [ref=e10]: Ada
+  - One
+  - Two
+  - ??? odd`;
+  check(text === wanted, `a page in short${text === wanted ? "" : `\n${text}`}`);
+  const small = cut(lines, 130);
+  check(small.includes("textbox") && small.includes('button "Menu"') && !small.includes("One") && small.includes("left out"), "a long page keeps what Pi works with, and says what is left out");
+  check(keyed("Return") === "Enter" && keyed("ctrl+a") === "Control+a" && keyed("+") === "+" && keyed("é") === "é", "keys under the names models give them");
+}
 // Pi's search for the tools it has not shown the model (the browser's) only finds them: using one still asks.
 r = await call("tool_search", { query: "browser" });
 check(r.title === null && r.result === undefined, "Pi's own tool search: no dialog");

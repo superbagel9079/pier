@@ -86,7 +86,7 @@ With **Send with** on **Ctrl+Enter** (**Settings** > **Conversations**), Ctrl+En
 | Keys | What they do |
 |---|---|
 | Alt+Y | **Allow** |
-| Alt+A | **Always**, when the card offers it |
+| Alt+A | **Always**, or **Allow site** for this conversation, when the card offers it |
 | Alt+N | **Deny**, or **Skip** on a question |
 | Enter, in the field of a question | **Send**, when the field has one line |
 

@@ -371,7 +371,7 @@ You can ask for a summary yourself, and see how full the context is. See [Contex
 
 You do not have to watch. When a conversation you are not looking at needs you, the taskbar flashes. If Pier is not in front, a Windows notification also says which conversation and why: a request that waits, or a run that is done, stopped, or failed. Click the notification to go there.
 
-The title of the window, in the taskbar, says how many conversations wait for an approval. **Waiting for you** in the rail counts them too: click it to go to the first one.
+The title of the window, in the taskbar, says how many conversations wait for an approval. **Waiting for you** in the rail counts them too: click it to see what each one asks, and go to it.
 
 In **Settings** > **Conversations**, under **Call me back**:
 
@@ -387,13 +387,12 @@ With the last one, Windows does not go to sleep during a run. The screen can sti
 
 When you close Pier, every Pi stops, with all it started.
 
-> **Closing the window does not ask when Pi is working.** Runs in progress stop. The conversations are saved and you can open them again, but the work of the current step is lost. Closing a single tab does ask.
-
 Pier asks first only when something would be lost:
 
 | Question | When | Choices |
 |---|---|---|
 | **Save the changes to "x" before closing Pier?** With several files, their number | A file or a project's instructions are edited and not saved | **Save all**, **Don't save**, **Cancel** |
+| **Close Pier?** | Pi is working. The conversations are saved and you can open them again, but the work of the current step is lost | **Stop and close**, **Cancel** |
 | **Close Pier?** | A message not sent has images or files, or cannot be kept, or a worktree is being made | **Close Pier**, **Cancel** |
 
 If a file cannot be saved, Pier stays open. If files are being put back at that moment, Pier waits for the end, then closes.

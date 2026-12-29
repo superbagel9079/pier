@@ -394,7 +394,7 @@ pub struct PierApp {
     file_shown: Option<usize>,
     /// A file tab whose × waits on Save / Don't save / Cancel.
     closing_file: Option<usize>,
-    /// Pier asked to close with files edited and not saved: the question is up (`quit_ask`), or answered (`quitting`).
+    /// Pier asked to close with files edited and not saved, or Pi at work: the question is up (`quit_ask`), or answered (`quitting`).
     quit_ask: bool,
     quitting: bool,
     /// Closing was asked for while files were being put back: done right after.
@@ -639,6 +639,7 @@ impl eframe::App for PierApp {
             self.browser_for_pi();
         }
         let used = self.pi_uses_browser();
+        browser::turn(self.ws.tabs.iter().any(browser::driving), used);
         self.browsers.tend(ctx, frame, used);
         self.ws.flush();
     }
@@ -939,7 +940,17 @@ impl PierApp {
         self.ws.tabs.iter().filter(|t| self.ws.loses(t)).map(|t| t.title()).chain(page).collect()
     }
 
-    /// Closing Pier with something not saved is held back, and asked about. Before anything is drawn: a minimised window
+    /// The conversations Pi works in, by title: closing Pier stops it.
+    fn working(&self) -> Vec<String> {
+        self.ws.tabs.iter().filter(|t| t.busy()).map(|t| t.title()).collect()
+    }
+
+    /// Whether closing Pier now would lose something.
+    fn loses(&self, ctx: &egui::Context) -> bool {
+        !(self.unsaved(ctx).is_empty() && self.unsent().is_empty() && self.working().is_empty())
+    }
+
+    /// Closing Pier with something not saved, or Pi at work, is held back, and asked about. Before anything is drawn: a minimised window
     /// closes without being drawn again, so it is brought back.
     fn hold_close(&mut self, ctx: &egui::Context) {
         let restoring = self.ws.tabs.iter().any(|t| t.restoring());
@@ -958,7 +969,7 @@ impl PierApp {
         }
         // Written now, to ask about the messages if they cannot be kept.
         self.ws.left.finish();
-        if self.quitting || (self.unsaved(ctx).is_empty() && self.unsent().is_empty()) {
+        if self.quitting || !self.loses(ctx) {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1061,10 +1072,11 @@ impl PierApp {
         if !self.quit_ask {
             return;
         }
-        let (edited, unsent) = (self.unsaved(&ctx), self.unsent());
-        if edited.is_empty() && unsent.is_empty() {
-            self.quit_ask = false;
-            pier::updates::relaunch_at_exit(None);
+        let (edited, unsent, working) = (self.unsaved(&ctx), self.unsent(), self.working());
+        if edited.is_empty() && unsent.is_empty() && working.is_empty() {
+            // Pi is done meanwhile: nothing is left to ask about, and closing was asked for.
+            (self.quit_ask, self.quitting) = (false, true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         let why_id = egui::Id::NULL.with("quit not saved");
@@ -1078,6 +1090,12 @@ impl PierApp {
             egui::Id::NULL.with("quit_unsaved"),
             title,
             |ui| {
+                let named = |titles: &[String]| titles.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ");
+                if !working.is_empty() {
+                    let of = named(&working);
+                    let what = format!("Pi is still working: {of}. Closing stops it. You can open the conversation again later.");
+                    ui.label(egui::RichText::new(what).weak());
+                }
                 if edited.len() > 1 {
                     ui.label(egui::RichText::new(edited.join(", ")).weak());
                 }
@@ -1085,7 +1103,7 @@ impl PierApp {
                     ui.label(egui::RichText::new("If you don't save, they are lost.").weak());
                 }
                 if !unsent.is_empty() {
-                    let of = unsent.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ");
+                    let of = named(&unsent);
                     let s = if unsent.len() == 1 { "A message not sent is lost" } else { "Messages not sent are lost" };
                     ui.label(egui::RichText::new(format!("{s}: {of}.")).weak());
                 }
@@ -1096,7 +1114,7 @@ impl PierApp {
             },
             |ui, answer| {
                 if edited.is_empty() {
-                    if ui.add(style::primary(ui, "Close Pier")).clicked() {
+                    if ui.add(style::primary(ui, if working.is_empty() { "Close Pier" } else { "Stop and close" })).clicked() {
                         *answer = Some(Some(false));
                     }
                 } else {

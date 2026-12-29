@@ -83,7 +83,7 @@ pub fn counts(diff: &str) -> (usize, usize) {
 
 /// Lines kept around each change in `unified`.
 const CONTEXT: usize = 3;
-/// Past this many differing lines (after the common start and end), the change is shown whole, not compared.
+/// Past this many differing lines (after the common start and end), only those between lines found once are compared.
 const COMPARED_MAX: usize = 3000;
 
 /// How to go from `a` to `b`: each piece kept (' '), removed ('-') or added ('+'). The pieces common to both ends are
@@ -125,9 +125,61 @@ fn script<'a>(a: &[&'a str], b: &[&'a str], most: usize) -> Vec<(char, &'a str)>
     ops
 }
 
+/// `script` for texts of any length: one too long to be compared whole is, between the lines each has once.
+fn long_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (ma, mb) = (&a[start..a.len() - end], &b[start..b.len() - end]);
+    let anchors = if ma.len().max(mb.len()) > COMPARED_MAX { anchors(ma, mb) } else { vec![] };
+    if anchors.is_empty() {
+        return script(a, b, COMPARED_MAX);
+    }
+    let kept = |lines: &[&'a str]| lines.iter().map(|l| (' ', *l)).collect::<Vec<_>>();
+    let mut ops = kept(&a[..start]);
+    let (mut i, mut j) = (0, 0);
+    for (x, y) in anchors {
+        ops.extend(long_script(&ma[i..x], &mb[j..y]));
+        ops.push((' ', ma[x]));
+        (i, j) = (x + 1, y + 1);
+    }
+    ops.extend(long_script(&ma[i..], &mb[j..]));
+    ops.extend(kept(&a[a.len() - end..]));
+    ops
+}
+
+/// The lines found once in `a` and once in `b`, in the same order in both, as many as can be: their places.
+fn anchors(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+    use std::collections::HashMap;
+    // How many times in each, and where.
+    let mut seen: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+    for line in a {
+        seen.entry(line).or_default().0 += 1;
+    }
+    for (j, line) in b.iter().enumerate() {
+        if let Some(s) = seen.get_mut(line) {
+            (s.1, s.2) = (s.1 + 1, j);
+        }
+    }
+    let once: Vec<(usize, usize)> =
+        a.iter().enumerate().filter_map(|(i, line)| if let (1, 1, j) = seen[line] { Some((i, j)) } else { None }).collect();
+    // The longest rising run of places in `b`: `ends[n]` is the pair a run of n + 1 best ends with.
+    let (mut ends, mut before): (Vec<usize>, Vec<Option<usize>>) = (vec![], vec![]);
+    for (k, (_, j)) in once.iter().enumerate() {
+        let n = ends.partition_point(|e| once[*e].1 < *j);
+        before.push(n.checked_sub(1).map(|n| ends[n]));
+        match ends.get_mut(n) {
+            Some(end) => *end = k,
+            None => ends.push(k),
+        }
+    }
+    let mut out: Vec<_> = std::iter::successors(ends.last().copied(), |k| before[*k]).map(|k| once[k]).collect();
+    out.reverse();
+    out
+}
+
 /// `old` to `new` as a unified diff (hunks only, no file header), or "" when they are the same.
 pub fn unified(old: &str, new: &str) -> String {
-    let ops = script(&old.lines().collect::<Vec<_>>(), &new.lines().collect::<Vec<_>>(), COMPARED_MAX);
+    let ops = long_script(&old.lines().collect::<Vec<_>>(), &new.lines().collect::<Vec<_>>());
     // Hunks: each change with CONTEXT lines around it, nearby changes merged.
     let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, (k, _))| *k != ' ').map(|(i, _)| i).collect();
     let mut out = String::new();
@@ -145,6 +197,8 @@ pub fn unified(old: &str, new: &str) -> String {
         let new_at = ops[..from].iter().filter(|(k, _)| *k != '-').count() + 1;
         let old_n = ops[from..to].iter().filter(|(k, _)| *k != '+').count();
         let new_n = ops[from..to].iter().filter(|(k, _)| *k != '-').count();
+        // As git: a side with nothing in it starts at 0 (a file made, or emptied).
+        let (old_at, new_at) = (if old.is_empty() { 0 } else { old_at }, if new.is_empty() { 0 } else { new_at });
         out.push_str(&format!("@@ -{old_at},{old_n} +{new_at},{new_n} @@\n"));
         for (kind, line) in &ops[from..to] {
             out.push(*kind);
@@ -330,6 +384,14 @@ mod tests {
     #[test]
     fn unified_shows_each_change_with_its_context() {
         assert_eq!(unified("a\nb\n", "a\nb\n"), "");
+        assert_eq!(unified("", "a\nb\n"), "@@ -0,0 +1,2 @@\n+a\n+b\n", "a file made");
+        // Changed near both ends of a long text: all that is between them is not said to be new.
+        let long = (0..20_000).map(|n| format!("row {n}")).collect::<Vec<_>>();
+        let mut other = long.clone();
+        (other[10], other[19_990]) = ("ten".into(), "last".into());
+        other.insert(9_000, "put in".into());
+        other.remove(15_000);
+        assert_eq!(counts(&unified(&long.join("\n"), &other.join("\n"))), (3, 3));
         let old = (1..=20).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
         let new = old.replace("10", "ten").replace("\n20", "");
         let d = unified(&old, &new);

@@ -158,7 +158,7 @@ The model must read images, as for any image.
 
 ## Add a browser page
 
-When a page is open in Pier's browser, click **Add this page to the message** in its bar (the paper clip). Its address and its size go in the box of the active conversation, after what you had written. Write your remark after them. See [Show a page to Pi](browser.md#show-a-page-to-pi).
+When a page is open in Pier's browser, click **Add this page to the message** in its bar (the paper clip). Its address and its size go in the box of the active conversation, after what you had written. Write your remark after them. The crosshair beside it adds one part of the page, that you click. See [Show a page to Pi](browser.md#show-a-page-to-pi).
 
 ## Mode
 

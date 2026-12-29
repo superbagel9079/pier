@@ -63,6 +63,8 @@ struct Edit {
 pub struct Tab {
     /// Unique for the life of Pier; keys the tab's UI state.
     pub id: u64,
+    /// The sites where Pi clicks and types without asking, in this conversation while it is open.
+    pub sites: std::collections::HashSet<String>,
     /// A resumed or forked conversation's title, last write and size, read from its file: shown while it opens.
     pub opening: Option<(String, std::time::SystemTime, u64)>,
     proc: Option<Process>,
@@ -95,6 +97,8 @@ pub struct Tab {
     orphan_snapshots: usize,
     /// The last `@` query and its matches, so typing elsewhere does not filter 20 000 paths each frame.
     file_matches: Option<(String, Vec<String>, usize)>,
+    /// The checkpoint before the run under way, or before the last one (true: it is over).
+    ran_from: Option<(String, bool)>,
     restoring: bool,
     /// A fork (entry id) to send once its files are restored.
     fork_after_restore: Option<String>,
@@ -212,6 +216,8 @@ impl Tab {
             waiting: VecDeque::new(),
             orphan_snapshots: 0,
             file_matches: None,
+            ran_from: None,
+            sites: Default::default(),
             restoring: false,
             fork_after_restore: None,
             images: vec![],
@@ -299,6 +305,7 @@ impl Tab {
                 self.t.apply(msg);
             }
         }
+        self.pass_sites();
         self.keep_checkpoints();
         if self.edit_pending.is_some() {
             self.edit_ready();
@@ -707,6 +714,32 @@ impl Tab {
         self.approve(id, true);
     }
 
+    /// Allows the shown gesture in the browser, and those to come on its sites: in this conversation, `always`, or on
+    /// every site (`all`). Only the sites the extension itself said.
+    pub fn approve_sites(&mut self, id: &str, always: bool, all: bool) {
+        let Some(sites) = self.t.approvals.front().filter(|a| a.id == id && !a.sites.is_empty()).map(|a| a.sites.clone()) else { return };
+        if always || all {
+            let kept = crate::sites::change(&crate::sites::path(), |known| {
+                known.all |= all;
+                known.sites.extend(sites.iter().filter(|_| !all).cloned());
+            });
+            if let Err(e) = kept {
+                self.t.error(format!("{} was not added to the allowed sites: {e}", sites.join(", ")));
+            }
+        }
+        self.sites.extend(sites);
+        self.approve(id, true);
+        self.pass_sites();
+    }
+
+    /// The gestures that wait on sites already allowed go on.
+    fn pass_sites(&mut self) {
+        if self.t.approvals.front().is_some_and(|a| !a.sites.is_empty()) {
+            let known = crate::sites::current().unwrap_or_default();
+            self.t.pass_sites(|s| known.all || known.sites.iter().any(|k| k == s) || self.sites.contains(s));
+        }
+    }
+
     /// Asks Pi for its model list (the model menu shows it).
     pub fn refresh_models(&mut self) {
         self.send(Command::GetAvailableModels);
@@ -782,6 +815,8 @@ impl Tab {
             waiting: VecDeque::new(),
             orphan_snapshots: 0,
             file_matches: None,
+            ran_from: None,
+            sites: Default::default(),
             restoring: false,
             fork_after_restore: None,
             images: vec![],

@@ -863,7 +863,10 @@ impl PierApp {
                     super::files_view::show(&mut self.files[j], ui, &diffs, false);
                 } else if let Some(k) = self.browsers.index(*id) {
                     // Pi drives every page of the browser: the band shows on each.
-                    let driver = self.ws.tabs.iter().position(super::browser::driving);
+                    let driver = self.ws.tabs.iter().position(super::browser::driving).or_else(|| {
+                        // Paused, Pi may do something else meanwhile: the way to go on stays.
+                        self.ws.tabs.iter().position(|t| super::browser::paused() && t.t.state().is_running())
+                    });
                     let title = driver.map(|i| self.ws.tabs[i].title());
                     match super::browser::show(&mut self.browsers.pages[k], ui, title.as_deref(), !moving) {
                         super::browser::Asked::Stop => {
@@ -871,6 +874,7 @@ impl PierApp {
                                 self.ws.tabs[i].stop();
                             }
                         }
+                        super::browser::Asked::Pause(on) => super::browser::pause(on),
                         super::browser::Asked::Tell(words) => {
                             let tab = &mut self.ws.tabs[self.ws.active];
                             if !tab.input.is_empty() && !tab.input.ends_with('\n') {

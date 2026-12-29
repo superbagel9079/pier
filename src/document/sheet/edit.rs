@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+mod lines;
+
+pub use lines::Axis;
+use lines::{Change, Lines, Turns};
+
 /// Excel's longest formula.
 const FORMULA: usize = 8192;
 /// A formula that reads more columns than this is left to Excel.
@@ -268,36 +273,13 @@ fn signed(text: &str) -> Option<String> {
 /// `formula`, of a cell of the sheet `own`, once the cells `area` of the sheet `from` are in the sheet `to`, so many rows
 /// and columns further, and the formula itself in the sheet `home`: what it read there, it still reads.
 fn followed(formula: &str, own: &str, home: &str, (from, area): (&str, Area), (to, down, right): (&str, isize, isize)) -> String {
-    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '$' | '_' | '.' | '\\');
     let mut out = String::with_capacity(formula.len());
     let mut at = 0;
     // The sheet written before a cell, and where in `out`.
     let mut named: Option<(String, usize)> = None;
     while let Some(c) = formula[at..].chars().next() {
         let rest = &formula[at..];
-        let mut end = match c {
-            '"' | '\'' => {
-                let mut end = 1;
-                while let Some(i) = rest[end..].find(c) {
-                    end += i + 1;
-                    if !rest[end..].starts_with(c) {
-                        break;
-                    }
-                    end += 1;
-                }
-                if end == 1 { rest.len() } else { end }
-            }
-            '[' => {
-                let mut open = 0;
-                let close = rest.find(|c| {
-                    open += i32::from(c == '[') - i32::from(c == ']');
-                    open == 0
-                });
-                close.map_or(rest.len(), |i| i + 1)
-            }
-            c if is_word(c) => rest.find(|c| !is_word(c)).unwrap_or(rest.len()),
-            c => c.len_utf8(),
-        };
+        let mut end = piece(rest);
         // Of several sheets, or of another file: not followed.
         let is_far = out.ends_with([']', ':']);
         if c != '"' && rest[end..].starts_with('!') {
@@ -569,7 +551,7 @@ fn read_by(book: &Book, sheet: usize, formula: &str) -> Option<Vec<(usize, Area)
             let Some(Token::Name(cell)) = tokens.get(at + 1) else { return None };
             (first, at) = (cell, at + 2);
         }
-        if matches!(first.to_uppercase().as_str(), "TRUE" | "FALSE") {
+        if matches!(first.to_uppercase().as_str(), "TRUE" | "FALSE" | GONE) {
             continue;
         }
         let mut last = first;
@@ -613,6 +595,21 @@ fn hits(list: &[Reads], row: u32, out: &mut Vec<At>) {
 }
 
 impl Readers {
+    fn of_all(book: &Book) -> Self {
+        let mut readers = Self::default();
+        for (s, sheet) in book.sheets.iter().enumerate() {
+            for (r, row) in sheet.rows.iter().enumerate() {
+                for c in (0..row.len()).filter(|c| row[*c].formula.is_some()) {
+                    readers.add(book, (s, r, c));
+                }
+            }
+            // A data table: its first cell has no formula to read.
+            let tables = sheet.arrays.keys().map(|&(r, c)| (s, r, c)).filter(|at| book.cell(*at).is_none_or(|c| c.formula.is_none()));
+            readers.unknown.extend(tables);
+        }
+        readers
+    }
+
     /// The formula of a cell is new. What it read before stays: at worst it is worked out once too often.
     fn add(&mut self, book: &Book, at: At) {
         self.unknown.remove(&at);
@@ -647,9 +644,29 @@ impl Readers {
 
 // ------------------------------------------------------------------------------------------------------------ the changes
 
+impl Sheet {
+    /// The look of a cell that has none of its own: that of its row, or of its column.
+    fn look_under(&self, (r, c): Place) -> u32 {
+        let column = || self.column_looks.iter().find(|(from, to, _)| (*from..=*to).contains(&c)).map(|l| l.2);
+        self.row_looks.get(&r).copied().or_else(column).unwrap_or(0)
+    }
+}
+
 impl Book {
     fn cell(&self, (s, r, c): At) -> Option<&Cell> {
         self.sheets[s].rows.get(r)?.get(c)
+    }
+
+    /// The same, made when it was not there.
+    fn cell_mut(&mut self, (s, r, c): At) -> &mut Cell {
+        let rows = &mut self.sheets[s].rows;
+        if rows.len() <= r {
+            rows.resize_with(r + 1, Vec::new);
+        }
+        if rows[r].len() <= c {
+            rows[r].resize_with(c + 1, Cell::default);
+        }
+        &mut rows[r][c]
     }
 
     /// The look of a cell, an empty one too: its own, or that of its row or column.
@@ -657,8 +674,7 @@ impl Book {
         let sheet = &self.sheets[s];
         let own = self.cell((s, r, c)).filter(|c| c.value != Value::Empty || c.formula.is_some() || c.look != 0).map(|c| c.look);
         let blank = || sheet.blanks.binary_search_by_key(&(r, c), |b| b.0).ok().map(|i| sheet.blanks[i].1);
-        let column = || sheet.column_looks.iter().find(|(from, to, _)| (*from..=*to).contains(&c)).map(|l| l.2);
-        own.or_else(blank).or_else(|| sheet.row_looks.get(&r).copied()).or_else(column).unwrap_or(0)
+        own.or_else(blank).unwrap_or_else(|| sheet.look_under((r, c)))
     }
 
     fn format(&self, look: u32) -> &str {
@@ -679,6 +695,15 @@ struct Step {
     /// How many of those are where the change was made: the others are formulas that follow a cell moved.
     here: usize,
     cells: Vec<(At, Cell)>,
+    /// Rows or columns put in, taken out or made wider: `cells` are where they are after that.
+    lines: Option<Box<Lines>>,
+}
+
+impl Step {
+    /// How many cells it keeps.
+    fn room(&self) -> usize {
+        self.cells.len() + self.lines.as_ref().map_or(0, |l| l.room())
+    }
 }
 
 /// What goes in a cell: as one types it, or copied from another, with its value and its format, which typing would not
@@ -704,8 +729,8 @@ pub struct Edit {
     due: VecDeque<(At, bool)>,
     done: Vec<Step>,
     undone: Vec<Step>,
-    /// The cells of the steps too old to be kept, and the number of the last one.
-    kept: (BTreeMap<At, bool>, u64),
+    /// The cells of the steps too old to be kept, what they did to rows and columns, and the number of the last one.
+    kept: (BTreeMap<At, bool>, Vec<(usize, Change)>, u64),
     count: u64,
     /// The step that is on the disk.
     saved: u64,
@@ -716,20 +741,9 @@ pub struct Edit {
 
 impl Edit {
     pub fn new(book: Book, way: Way) -> Self {
-        let mut readers = Readers::default();
-        for (s, sheet) in book.sheets.iter().enumerate() {
-            for (r, row) in sheet.rows.iter().enumerate() {
-                for c in (0..row.len()).filter(|c| row[*c].formula.is_some()) {
-                    readers.add(&book, (s, r, c));
-                }
-            }
-            // A data table: its first cell has no formula to read.
-            let tables = sheet.arrays.keys().map(|&(r, c)| (s, r, c)).filter(|at| book.cell(*at).is_none_or(|c| c.formula.is_none()));
-            readers.unknown.extend(tables);
-        }
         Self {
+            readers: Readers::of_all(&book),
             book,
-            readers,
             due: VecDeque::new(),
             done: vec![],
             undone: vec![],
@@ -743,7 +757,7 @@ impl Edit {
 
     /// The number of the last change.
     pub fn now(&self) -> u64 {
-        self.done.last().map_or(self.kept.1, |s| s.id)
+        self.done.last().map_or(self.kept.2, |s| s.id)
     }
 
     pub fn dirty(&self) -> bool {
@@ -1031,25 +1045,23 @@ impl Edit {
         if new.is_empty() {
             return;
         }
-        let mut step = Step { id: self.count + 1, typed: new.len(), here: here.max(1), cells: Vec::with_capacity(new.len()) };
-        self.count += 1;
+        let (typed, mut cells) = (new.len(), Vec::with_capacity(new.len()));
         let mut seen: HashSet<At> = new.iter().map(|n| n.0).collect();
         let mut next: VecDeque<At> = VecDeque::new();
         for (at, cell) in new {
-            let rows = &mut self.book.sheets[at.0].rows;
-            if rows.len() <= at.1 {
-                rows.resize_with(at.1 + 1, Vec::new);
-            }
-            if rows[at.1].len() <= at.2 {
-                rows[at.1].resize_with(at.2 + 1, Cell::default);
-            }
             if cell.state == State::Due {
                 self.due.push_back((at, false));
             }
-            step.cells.push((at, std::mem::replace(&mut rows[at.1][at.2], cell)));
+            cells.push((at, std::mem::replace(self.book.cell_mut(at), cell)));
             self.readers.add(&self.book, at);
             next.push_back(at);
         }
+        self.spread(&mut cells, &mut seen, next);
+        self.push(typed, here.max(1), cells, None);
+    }
+
+    /// What reads the cells `next` is to be worked out again: each goes in `cells` as it was, but those `seen` already.
+    fn spread(&mut self, cells: &mut Vec<(At, Cell)>, seen: &mut HashSet<At>, mut next: VecDeque<At>) {
         // What Pier cannot work out, any change may be for it: its value is Excel's until then. So for all an array fills.
         for &at in &self.readers.unknown {
             let to = self.book.sheets[at.0].arrays.get(&(at.1, at.2)).copied().unwrap_or((at.1, at.2));
@@ -1058,7 +1070,7 @@ impl Edit {
                 if let Some(cell) = cell.filter(|c| c.state != State::Unknown)
                     && seen.insert(of)
                 {
-                    step.cells.push((of, cell.clone()));
+                    cells.push((of, cell.clone()));
                     cell.state = State::Unknown;
                     next.push_back(of);
                 }
@@ -1066,59 +1078,159 @@ impl Edit {
         }
         while let Some(at) = next.pop_front() {
             for by in self.readers.of(at) {
-                // What an array fills waits for Excel, once one cell it reads has changed.
-                let to = self.book.sheets[by.0].arrays.get(&(by.1, by.2)).copied().filter(|to| *to != (by.1, by.2));
-                let cells = to.map_or(vec![by], |to| (by.1..=to.0).flat_map(|r| (by.2..=to.1).map(move |c| (by.0, r, c))).collect());
-                for of in cells {
-                    let cell = self.book.sheets[of.0].rows.get_mut(of.1).and_then(|r| r.get_mut(of.2));
-                    if let Some(cell) = cell.filter(|c| to.is_some() || c.formula.is_some())
-                        && seen.insert(of)
-                    {
-                        step.cells.push((of, cell.clone()));
-                        cell.state = if to.is_some() { State::Unknown } else { State::Due };
-                        if to.is_none() {
-                            self.due.push_back((of, false));
-                        }
-                        next.push_back(of);
-                    }
-                }
+                self.wait(by, cells, seen, &mut next);
             }
         }
-        self.undone.clear();
-        self.done.push(step);
-        // The oldest steps go, when they take as much room as two books.
-        let mut size: usize = self.done.iter().map(|s| s.cells.len()).sum();
-        while size > 2 * CELLS && self.done.len() > 1 {
-            let old = self.done.remove(0);
-            size -= old.cells.len();
-            self.kept.1 = old.id;
-            keep(&mut self.kept.0, &old);
+    }
+
+    /// The formula at `by` has to be worked out again.
+    fn wait(&mut self, by: At, cells: &mut Vec<(At, Cell)>, seen: &mut HashSet<At>, next: &mut VecDeque<At>) {
+        // What an array fills waits for Excel, once one cell it reads has changed.
+        let to = self.book.sheets[by.0].arrays.get(&(by.1, by.2)).copied().filter(|to| *to != (by.1, by.2));
+        let all = to.map_or(vec![by], |to| (by.1..=to.0).flat_map(|r| (by.2..=to.1).map(move |c| (by.0, r, c))).collect());
+        for of in all {
+            let cell = self.book.sheets[of.0].rows.get_mut(of.1).and_then(|r| r.get_mut(of.2));
+            if let Some(cell) = cell.filter(|c| to.is_some() || c.formula.is_some())
+                && seen.insert(of)
+            {
+                cells.push((of, cell.clone()));
+                cell.state = if to.is_some() { State::Unknown } else { State::Due };
+                if to.is_none() {
+                    self.due.push_back((of, false));
+                }
+                next.push_back(of);
+            }
         }
+    }
+
+    /// Keeps a change just made, as one step.
+    fn push(&mut self, typed: usize, here: usize, cells: Vec<(At, Cell)>, lines: Option<Box<Lines>>) {
+        self.count += 1;
+        self.undone.clear();
+        self.done.push(Step { id: self.count, typed, here, cells, lines });
+        // The oldest steps go, when they take as much room as two books.
+        let mut size: usize = self.done.iter().map(Step::room).sum();
+        while size > 2 * CELLS && self.done.len() > 1 {
+            size -= self.forget();
+        }
+    }
+
+    /// The oldest step cannot be taken back any more; the room it took.
+    fn forget(&mut self) -> usize {
+        let old = self.done.remove(0);
+        let (cells, changes, id) = &mut self.kept;
+        *id = old.id;
+        if let Some(lines) = &old.lines {
+            let landed = |(at, typed)| Some((lines.change.landed(lines.s, at)?, typed));
+            *cells = std::mem::take(cells).into_iter().filter_map(landed).collect();
+            changes.push((lines.s, lines.change.clone()));
+        }
+        keep(cells, &old, Some);
+        old.room()
+    }
+
+    /// Puts `count` empty rows (or columns) before `at`, which look like the one before them. Every formula of the book
+    /// goes on reading the cells it read.
+    pub fn insert(&mut self, s: usize, axis: Axis, at: usize, count: usize) -> Result<(), String> {
+        self.shape(s, Change::In(axis, at, count))
+    }
+
+    /// Takes out `count` rows (or columns) from `at`.
+    pub fn remove(&mut self, s: usize, axis: Axis, at: usize, count: usize) -> Result<(), String> {
+        self.shape(s, Change::Out(axis, at, count.min(axis.count().saturating_sub(at))))
+    }
+
+    /// The width of these columns, in letters as `Sheet::widths`; 0 hides them.
+    pub fn widen(&mut self, s: usize, columns: Range<usize>, width: f32) -> Result<(), String> {
+        self.shape(s, Change::Wide(columns, width))
+    }
+
+    fn shape(&mut self, s: usize, change: Change) -> Result<(), String> {
+        if change.is_nothing() {
+            return Ok(());
+        }
+        self.book.fits(s, &change)?;
+        // The new formulas, and those to work out again. Nothing has changed yet: one may be refused.
+        let (texts, wait) = self.book.formulas_after(s, &change)?;
+        let mut lines = Lines { s, change, texts, ..Default::default() };
+        let mut cells = vec![];
+        self.book.lay(&mut lines);
+        lines.swap_texts(&mut self.book);
+        if lines.change.moves() {
+            self.readers = Readers::of_all(&self.book);
+            let (mut seen, mut next) = (HashSet::new(), VecDeque::new());
+            for at in wait {
+                self.wait(at, &mut cells, &mut seen, &mut next);
+            }
+            self.spread(&mut cells, &mut seen, next);
+            self.queue();
+        }
+        self.push(0, 0, cells, Some(Box::new(lines)));
+        Ok(())
+    }
+
+    /// The cells to work out, where they are now.
+    fn queue(&mut self) {
+        let sheets = self.book.sheets.iter().enumerate();
+        let rows = sheets.flat_map(|(s, sheet)| sheet.rows.iter().enumerate().map(move |(r, row)| (s, r, row)));
+        let cells = rows.flat_map(|(s, r, row)| row.iter().enumerate().map(move |(c, cell)| ((s, r, c), cell)));
+        self.due = cells.filter(|(_, cell)| cell.state == State::Due).map(|(at, _)| (at, false)).collect();
     }
 
     /// Takes back the last change; the sheet and the cells it was in.
     pub fn undo(&mut self) -> Option<(usize, Area)> {
         let mut step = self.done.pop()?;
-        let at = self.swap(&mut step);
+        let at = match step.lines.take() {
+            Some(mut lines) => {
+                self.swap_cells(&mut step);
+                lines.swap_texts(&mut self.book);
+                self.book.unlay(&mut lines);
+                self.laid(&mut step, lines)
+            }
+            None => self.swap(&mut step),
+        };
         self.undone.push(step);
         Some(at)
     }
 
     pub fn redo(&mut self) -> Option<(usize, Area)> {
         let mut step = self.undone.pop()?;
-        let at = self.swap(&mut step);
+        let at = match step.lines.take() {
+            Some(mut lines) => {
+                self.book.lay(&mut lines);
+                lines.swap_texts(&mut self.book);
+                self.swap_cells(&mut step);
+                self.laid(&mut step, lines)
+            }
+            None => self.swap(&mut step),
+        };
         self.done.push(step);
         Some(at)
     }
 
-    fn swap(&mut self, step: &mut Step) -> (usize, Area) {
+    /// The rows and columns of a step are as they were, or as they were made.
+    fn laid(&mut self, step: &mut Step, lines: Box<Lines>) -> (usize, Area) {
+        if lines.change.moves() {
+            self.readers = Readers::of_all(&self.book);
+            self.queue();
+        }
+        let at = (lines.s, lines.change.area());
+        step.lines = Some(lines);
+        at
+    }
+
+    fn swap_cells(&mut self, step: &mut Step) {
         for (at, cell) in &mut step.cells {
-            let now = &mut self.book.sheets[at.0].rows[at.1][at.2];
+            let now = self.book.cell_mut(*at);
             std::mem::swap(now, cell);
             if now.state == State::Due {
                 self.due.push_back((*at, false));
             }
         }
+    }
+
+    fn swap(&mut self, step: &mut Step) -> (usize, Area) {
+        self.swap_cells(step);
         let typed = step.cells[..step.typed].iter().map(|c| c.0);
         typed.clone().for_each(|at| self.readers.add(&self.book, at));
         let typed = typed.take(step.here);
@@ -1183,10 +1295,12 @@ impl Edit {
     }
 }
 
-/// The cells of a step; true for those written, false for those that only read them.
-fn keep(cells: &mut BTreeMap<At, bool>, step: &Step) {
+/// The cells of a step, each at the place `now` gives; true for those written, false for those that only read them.
+fn keep(cells: &mut BTreeMap<At, bool>, step: &Step, now: impl Fn(At) -> Option<At>) {
     for (i, (at, _)) in step.cells.iter().enumerate() {
-        *cells.entry(*at).or_default() |= i < step.typed;
+        if let Some(at) = now(*at) {
+            *cells.entry(at).or_default() |= i < step.typed;
+        }
     }
 }
 
@@ -1269,21 +1383,44 @@ impl Edit {
         super::super::roomy(|| self.written(bytes))
     }
 
+    /// All that changed since the book was read: the cells, where they are now, and what was done to rows and columns.
+    fn since(&self) -> (BTreeMap<At, bool>, Turns) {
+        let mut changes = self.kept.1.clone();
+        let mut counts = vec![];
+        for step in &self.done {
+            changes.extend(step.lines.iter().map(|l| (l.s, l.change.clone())));
+            counts.push(changes.len());
+        }
+        let turns = |from: usize| Turns::new(&self.book, &changes[from..]);
+        let (mut cells, mut last) = (BTreeMap::new(), (self.kept.1.len(), turns(self.kept.1.len())));
+        for (at, typed) in &self.kept.0 {
+            cells.extend(last.1.landed(*at).map(|at| (at, *typed)));
+        }
+        for (step, count) in self.done.iter().zip(counts) {
+            if count != last.0 {
+                last = (count, turns(count));
+            }
+            keep(&mut cells, step, |at| last.1.landed(at));
+        }
+        (cells, turns(0))
+    }
+
     fn written(&self, bytes: &[u8]) -> Result<Vec<u8>, String> {
         const DAMAGED: &str = "The file is damaged.";
         let zip = Zip::new(bytes.to_vec())?;
-        let mut cells = self.kept.0.clone();
-        self.done.iter().for_each(|step| keep(&mut cells, step));
+        let (cells, turns) = self.since();
+        // First each part as if the rows and the columns had always been so, then the cells.
+        let mut texts = if turns.is_empty() { BTreeMap::new() } else { turns.carried(&zip, &self.book)? };
         let mut sheets: BTreeMap<usize, BTreeMap<Place, bool>> = BTreeMap::new();
         for ((s, r, c), typed) in cells {
             sheets.entry(s).or_default().insert((r, c), typed);
         }
         let mut parts: Vec<(String, Option<String>)> = vec![];
         // Whether a formula came or went.
-        let mut formulas = false;
+        let mut formulas = turns.moves();
         for (s, cells) in &sheets {
             let part = &self.book.sheets[*s].part;
-            let text = zip.text(part).ok_or(DAMAGED)?;
+            let text = texts.remove(part).or_else(|| zip.text(part)).ok_or(DAMAGED)?;
             let (new, other_formulas) = self.sheet(*s, &text, cells)?;
             formulas |= other_formulas;
             parts.push((part.clone(), Some(new)));
@@ -1296,8 +1433,9 @@ impl Edit {
             let new = self.styles(&zip.text(&name).ok_or(DAMAGED)?)?;
             parts.push((name, Some(new)));
         }
-        let text = zip.text(&main).ok_or(DAMAGED)?;
+        let text = texts.remove(&main).or_else(|| zip.text(&main)).ok_or(DAMAGED)?;
         parts.push((main.clone(), Some(calculated_again(&text)?)));
+        parts.extend(texts.into_iter().map(|(name, text)| (name, Some(text))));
         // Excel's list of the formulas, wrong now: it makes it again.
         if let Some(chain) = part("calcChain").filter(|_| formulas) {
             let (folder, file) = main.rsplit_once('/').unwrap_or(("", &main));
@@ -1504,7 +1642,7 @@ mod tests {
     use super::*;
 
     /// A file as Excel writes one: shared words and formulas, a list of formulas, a table, comments, two sheets.
-    fn like_excel() -> Vec<u8> {
+    pub(super) fn like_excel() -> Vec<u8> {
         const MAIN: &str = r#"xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
         const TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
         const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -1603,22 +1741,22 @@ mod tests {
         pack(&files.map(|(name, text)| (name.to_owned(), text.into_bytes())))
     }
 
-    fn open(bytes: &[u8]) -> Edit {
+    pub(super) fn open(bytes: &[u8]) -> Edit {
         super::super::super::roomy(|| Ok(Edit::new(read(&Zip::new(bytes.to_vec())?)?, Way::default()))).unwrap()
     }
 
-    fn put(edit: &mut Edit, s: usize, cells: &[(&str, &str)]) -> Result<(), String> {
+    pub(super) fn put(edit: &mut Edit, s: usize, cells: &[(&str, &str)]) -> Result<(), String> {
         let done = edit.put(s, cells.iter().map(|(at, text)| (place(at).unwrap(), (*text).to_owned())));
         assert!(!edit.work(None, Instant::now() + Duration::from_secs(60)));
         done
     }
 
-    fn cell<'a>(edit: &'a Edit, s: usize, at: &str) -> &'a Cell {
+    pub(super) fn cell<'a>(edit: &'a Edit, s: usize, at: &str) -> &'a Cell {
         let (r, c) = place(at).unwrap();
         edit.book.cell((s, r, c)).unwrap()
     }
 
-    fn texts(edit: &Edit, s: usize, all: &str) -> String {
+    pub(super) fn texts(edit: &Edit, s: usize, all: &str) -> String {
         all.split(' ').map(|at| cell(edit, s, at).text.clone()).collect::<Vec<_>>().join("|")
     }
 

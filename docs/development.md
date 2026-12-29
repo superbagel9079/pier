@@ -77,6 +77,7 @@ The tests below are ignored by default. Run them by name:
 | `$env:PIER_TEST_MODEL = 'provider/model'; cargo test --test live -- --ignored --test-threads=1` | Drives the real Pi with a real model. **Each test costs a little money.** One at a time. |
 | `cargo test --lib live_catalogs -- --ignored --nocapture` | Asks the catalogs of add-ons on the network |
 | `cargo test --lib live_browser_server -- --ignored` | Starts the real browser server |
+| `npx -y -p @playwright/mcp@0.0.86 node extension/check-browser.mjs <test program>` | Drives a page nobody sees through `pier-browser.cjs`: the pointer, several steps in one call, pointing at an element. The test program is the one `cargo test --bin pier --no-run` names. |
 
 The live tests cover: a prompt, a steer and Stop; an approval allowed and refused; two conversations at once; opening a conversation again; presets; the warning for a path outside the folder; the model and thinking; closing with no process left; names; the context gauge; the list of commands; the preview of a change; restore points; a fork with its files; an image; the queue; the modes; the allowed commands.
 
@@ -212,6 +213,7 @@ They are TypeScript files that Pi loads as they are: there is no build step. Aft
 | File | What it does |
 |---|---|
 | `extension/pier-approvals.ts` | Decides what asks, what passes and what is refused; makes the preview; keeps the mode; gives Pi the `pier_connect` tool, which asks you to sign in to a forge, and the `make_document` tool; gives the text of a document in place of its bytes when Pi reads one. If anything in the approval of a call fails, the call is refused. |
+| `extension/pier-browser.cjs` | Not an extension: stands before Playwright's MCP server. Draws Pi's pointer in the page and adds `browser_steps`, several gestures in one call |
 | `extension/pier-agents.ts` | Gives Pi the `subagent` tool: scout, planner, worker, reviewer and your own agents. Each is a Pi in RPC mode with the approval extension. 8 tasks at most in one parallel call, 4 at once; the answer given back to the model is cut at 50 KB. In a parallel call, an agent that can write gets a git worktree of its own. It follows the conversation's mode, even when that changes. Without the approval extension, no agent starts. |
 | `extension/pier-models.ts` | Adds your extra accounts (`anthropic~work`) and the models `pier/auto` and `pier/<role>`, which choose the model of each request and pass to the next when one runs out. The one left aside comes back after 30 minutes (`RESTING_MS`). |
 

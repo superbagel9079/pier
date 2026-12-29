@@ -18,6 +18,23 @@ const BROWSER_READS = new Set([
 	"browser_network_requests",
 	"browser_wait_for",
 ]);
+// Those that only do on the page what a user's hand does: the user may allow them for a site (Pier decides). Not a script,
+// nor a file sent: these ask each time.
+const BROWSER_GESTURES = new Set([
+	"browser_navigate",
+	"browser_navigate_back",
+	"browser_click",
+	"browser_type",
+	"browser_fill_form",
+	"browser_press_key",
+	"browser_select_option",
+	"browser_hover",
+	"browser_drag",
+	"browser_handle_dialog",
+	"browser_resize",
+	"browser_emulate_media",
+	"browser_steps",
+]);
 // Shell tools: their paths can only be guessed from the command text.
 const SHELLS = new Set(["bash", "powershell"]);
 // Pi auto-resolves the dialog to "not confirmed" after this; Pier shows the countdown. Pier's setting, passed in the
@@ -85,7 +102,31 @@ function detail(toolName: string, input: Record<string, unknown>, hasDiff: boole
 	if (SHELLS.has(toolName) && typeof input.command === "string") return input.command;
 	if ((toolName === "write" || toolName === "edit") && hasDiff && typeof input.path === "string") return input.path;
 	if (toolName === "make_document") return `${input.path} from ${input.from}`;
+	const m = /^mcp__pier[-_]browser__browser_(.+)$/.exec(toolName);
+	const said = m && (m[1] === "steps" ? stepsInWords(input) : gestureInWords(m[1], input));
+	if (said) return said;
 	return JSON.stringify(input, null, 2);
+}
+
+/** A gesture in the browser, in a few words; null when there is more in it than they would say. */
+function gestureInWords(what: string, input: Record<string, any>): string | null {
+	const { target, element, text, url, key, submit, enter, do: _do, ...more } = input;
+	if (Object.keys(more).length || [target, element, text, url, key].some((v) => v !== undefined && typeof v !== "string")) return null;
+	const on = element ? `${element} (${target})` : target;
+	if (what === "navigate" || what === "open") return url ?? text ?? null;
+	if (what === "press_key" || what === "press") return key ?? text ?? null;
+	if (what === "type") return on && text !== undefined ? `${JSON.stringify(text)} in ${on}${submit || enter ? ", then Enter" : ""}` : null;
+	if (what === "select") return on && text !== undefined ? `${JSON.stringify(text)} in ${on}` : null;
+	if (what === "wait") return text ?? null;
+	return ["click", "hover", "check", "uncheck"].includes(what) && on && text === undefined ? on : null;
+}
+
+/** `browser_steps`, a line each; null when one is not understood. */
+function stepsInWords(input: Record<string, any>): string | null {
+	const { steps, ...more } = input;
+	if (!Array.isArray(steps) || !steps.length || Object.keys(more).length) return null;
+	const lines = steps.map((s) => (s && typeof s.do === "string" ? gestureInWords(s.do, s) : null));
+	return lines.some((l) => l === null) ? null : lines.map((l, i) => `${i + 1}. ${steps[i].do} ${l}`).join("\n");
 }
 
 /** UNC shares and device paths (`\\server\x`, `\\.\pipe\x`, `//server/x`, and the mixed `/\server\x`, `\/server/x`
@@ -463,12 +504,61 @@ function deepFreeze<T>(value: T): T {
 
 /** One of Pier's browser tools that only look, registered by Pi's own MCP support (not an extension's look-alike).
  *  Given a `filename`, it writes what it read over that file of the project: no longer only a look. */
-function isBrowserRead(pi: any, name: string, input: any): boolean {
-	const m = /^mcp__pier[-_]browser__(.+)$/.exec(name);
-	if (!m || !BROWSER_READS.has(m[1]) || input.filename !== undefined) return false;
-	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
-	return tool?.sourceInfo?.source === "builtin" && tool?.sourceInfo?.path === "builtin:mcp";
+function isBrowserRead(tool: string | null, input: any): boolean {
+	return tool !== null && BROWSER_READS.has(tool) && input.filename === undefined;
 }
+
+/** The tool of Pier's browser called `name`, registered by Pi's own MCP support; null for any other. */
+function browserTool(pi: any, name: string): string | null {
+	const m = /^mcp__pier[-_]browser__(.+)$/.exec(name);
+	if (!m) return null;
+	const tool = (pi.getAllTools?.() ?? []).find((t: any) => t.name === name);
+	return tool?.sourceInfo?.source === "builtin" && tool?.sourceInfo?.path === "builtin:mcp" ? m[1] : null;
+}
+
+/** The site of an address as the browser takes it, `www.` left out; null when it is not one of the web. */
+function siteOf(address: unknown): string | null {
+	if (typeof address !== "string") return null;
+	try {
+		const url = new URL(address.includes("://") ? address.trim() : `http://${address.trim()}`);
+		if (!/^https?:$/.test(url.protocol)) return null;
+		return url.hostname.replace(/\.$/, "").replace(/^www\./, "") || null;
+	} catch {
+		return null;
+	}
+}
+
+/** The sites a gesture in the browser is on, for the user to allow; null when it asks each time.
+ *  Pi works in one of the open pages, not said which: all their sites count. */
+async function gestureSites(tool: string | null, input: any): Promise<string[] | null> {
+	if (tool === null || !BROWSER_GESTURES.has(tool) || input.filename !== undefined) return null;
+	const steps = tool === "browser_steps" && Array.isArray(input.steps) ? input.steps : [];
+	const goes = tool === "browser_navigate" ? [input.url] : steps.filter((s: any) => s?.do === "open").map((s: any) => s.text ?? s.key ?? s.url ?? s.value); // as pier-browser.cjs reads it
+	const sites = goes.map(siteOf);
+	if (tool !== "browser_navigate" && steps[0]?.do !== "open") {
+		try {
+			const pages = await (await fetch(`${process.env.PIER_BROWSER}/json/list`, { signal: AbortSignal.timeout(3000) })).json();
+			sites.push(...pages.filter((p: any) => p.type === "page" && p.url !== "about:blank").map((p: any) => siteOf(p.url)));
+		} catch {
+			return null;
+		}
+	}
+	return sites.length && !sites.includes(null) ? [...new Set(sites as string[])] : null;
+}
+
+/** Waits while the user has the page (they clicked in it: Pier says so). Whether it waited. */
+async function waitForPage(signal: AbortSignal | undefined): Promise<boolean> {
+	let waited = false;
+	// Pier answers within a minute: "wait" to be asked again.
+	while (process.env.PIER_BROWSER) {
+		const said = await fetch(`${process.env.PIER_BROWSER}/pier/turn`, { signal }).then((r) => r.text(), () => "go");
+		if (signal?.aborted || said === "go") return waited;
+		waited = true;
+		if (said !== "wait") return waited;
+	}
+	return waited;
+}
+const PAGE_BACK = "Not done: the user took the page for a moment, and gave it back. It may have changed: take a new snapshot, then go on.";
 
 /** Pi's own search for tools the model has not been shown (Pier's browser's): it only finds them, using one still asks. */
 function isToolSearch(pi: any, name: string): boolean {
@@ -766,8 +856,10 @@ export default function (pi: any) {
 			// Asking to sign in asks the user by itself (even in plan mode: it changes nothing in the folder).
 			if (isOwn(pi, event.toolName, "pier_connect")) return undefined;
 			const what = detail(event.toolName, input, true);
+			const browser = browserTool(pi, event.toolName);
+			const waited = browser !== null && (await waitForPage(ctx.signal));
 			// Looking at the page in Pier's browser: shown as allowed, never asked, in every mode.
-			if (isBrowserRead(pi, event.toolName, input)) {
+			if (isBrowserRead(browser, input)) {
 				tellPier(ctx, "allowed", event.toolName, what, "read-only");
 				return undefined;
 			}
@@ -775,6 +867,7 @@ export default function (pi: any) {
 				tellPier(ctx, "denied", event.toolName, what, MODES[mode]);
 				return { block: true, reason: "Plan mode in Pier: read-only. Do not change anything; describe the change instead." };
 			}
+			if (waited) return { block: true, reason: PAGE_BACK };
 			const isFileEdit = (event.toolName === "write" || event.toolName === "edit") && isBuiltin(pi, event.toolName);
 			// Not in .git, .pi and the like: a write there would make a later allowed command (git status) run code.
 			const plainEdit = isFileEdit && outsideTargets(event.toolName, input, ctx.cwd)?.length === 0 && !isProtected(ctx.cwd, input.path) &&
@@ -815,11 +908,14 @@ export default function (pi: any) {
 				risks: shellCommand !== null ? risks(shellCommand) : isMake && there ? ["replaces the file that is there"] : isMake && onNetwork(ctx.cwd, input.path) ? ["on the network: may replace a file"] : [],
 				// What Pier's "always allow" button would add; null when this command can never be allowlisted.
 				allowAs: ownShell ? allowAs(shellCommand, ctx.cwd) : null,
+				// The sites a gesture in the browser is on: Pier answers by itself where the user allowed them all.
+				sites: (await gestureSites(browser, input)) ?? [],
 			});
 			const asked = Date.now();
 			// With Pi's own signal: Stop would wait for the answer otherwise.
 			const ok = await ctx.ui.confirm(`Allow ${event.toolName}?`, message, { timeout: TIMEOUT_MS, signal: ctx.signal });
 			if (ok !== true) return { block: true, reason: unanswered(asked) ? NO_ANSWER : "The user refused this." };
+			if (browser !== null && (await waitForPage(ctx.signal))) return { block: true, reason: PAGE_BACK };
 			// The user can take hours: a whole file written over what changed meanwhile would lose it, unseen on the card.
 			// An edit only replaces the text it still finds.
 			if ((event.toolName === "write" || isMake) && stamp(ctx.cwd, input.path) !== asIs) {

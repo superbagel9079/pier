@@ -675,6 +675,48 @@ fn conversation_rows() -> Vec<Row> {
     ]
 }
 
+/// How many sites are allowed; under it, each with a way to take it out, and a field to add one.
+fn site_list(ui: &mut egui::Ui, error: &mut Option<String>) {
+    let sites = match pier::sites::current() {
+        Ok(known) => known.sites,
+        Err(e) => {
+            *error = Some(format!("The allowed sites cannot be read: {e}"));
+            return;
+        }
+    };
+    let label = if sites.is_empty() { "None yet".to_owned() } else { pier::text::count(sites.len(), "site") };
+    let mut change: Option<(String, bool)> = None;
+    let button = ui.add(style::button(ui, &label));
+    super::menu::under(ui, button, |ui| {
+        ui.set_width(280.0);
+        let id = egui::Id::NULL.with("site to allow");
+        let mut written: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let field = super::menu::field(ui, &mut written, "Add a site: example.com", icons::PLUS, 200);
+        if field.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && let Some(name) = pier::sites::name(&written)
+        {
+            change = Some((name, true));
+            written.clear();
+            field.request_focus();
+        }
+        ui.data_mut(|d| d.insert_temp(id, written));
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for site in &sites {
+                if super::menu::Item::new(site).icon(icons::GLOBE).note("Remove").show(ui).tip("Pi asks there again").clicked() {
+                    change = Some((site.clone(), false));
+                }
+            }
+        });
+    });
+    if let Some((site, add)) = change {
+        let done = pier::sites::change(&pier::sites::path(), |s| if add { s.sites.push(site) } else { s.sites.retain(|k| *k != site) });
+        if let Err(e) = done {
+            *error = Some(format!("The allowed sites were not saved: {e}"));
+        }
+    }
+}
+
 fn approval_rows() -> Vec<Row> {
     vec![
         row("", "Deny a request left unanswered after", "In conversations started from now on.", |ui, s, _| {
@@ -688,6 +730,22 @@ fn approval_rows() -> Vec<Row> {
                 *error = Some(format!("Cannot open the allowed commands: {e}"));
             }
         }),
+        row("The browser", "Allowed sites", "Pi clicks and types there without asking, except in Plan.", |ui, _, error| {
+            site_list(ui, error)
+        }),
+        row(
+            "The browser",
+            "Allow all sites",
+            "A page can hold text that tries to give Pi orders. Safer: allow each site.",
+            |ui, _, error| {
+                let mut all = pier::sites::current().is_ok_and(|s| s.all);
+                if style::switch(ui, &mut all, "Allow all sites").changed()
+                    && let Err(e) = pier::sites::change(&pier::sites::path(), |s| s.all = all)
+                {
+                    *error = Some(format!("The allowed sites were not saved: {e}"));
+                }
+            },
+        ),
         row("", "Presets", "A name plus Pi options: model, thinking, tools, folder.", |ui, _, error| {
             if ui.add(style::button(ui, "Edit…")).clicked()
                 && let Err(e) = pier::presets::ensure_file().and_then(|p| open_in_editor(&p))

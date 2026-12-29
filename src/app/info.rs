@@ -572,7 +572,22 @@ pub(super) fn touched<'a>(folder: &std::path::Path, entries: &'a [pier::session:
         })
     };
     let mut touched: Vec<Touched> = Vec::new();
-    for e in entries.iter().filter(|e| e.kind == Kind::Tool) {
+    let add = |f: &mut Touched<'a>, diff: &'a str, (added, removed): (usize, usize)| {
+        f.new |= f.diffs.is_empty() && f.removed == 0 && diff.contains("@@ -0,0 ");
+        f.added += added;
+        f.removed += removed;
+        f.diffs.push(diff);
+    };
+    for e in entries {
+        // Whatever changed them: Pi's tool, or a program it ran.
+        for d in &e.documents {
+            let at = place(&mut touched, &d.path);
+            touched[at].edits += 1;
+            add(&mut touched[at], &d.diff, d.counts);
+        }
+        if e.kind != Kind::Tool {
+            continue;
+        }
         // The files Pier's agents changed in the folder itself (an agent in a worktree changes its own copy).
         if let Some(call) = &e.agents {
             for agent in call.agents.iter().filter(|a| a.worktree.is_none()) {
@@ -594,10 +609,7 @@ pub(super) fn touched<'a>(folder: &std::path::Path, entries: &'a [pier::session:
         let f = &mut touched[at];
         f.edits += 1;
         if let Some(diff) = &e.diff {
-            f.new |= f.diffs.is_empty() && f.removed == 0 && diff.contains("@@ -0,0 ");
-            f.added += e.diff_counts.0;
-            f.removed += e.diff_counts.1;
-            f.diffs.push(diff);
+            add(f, diff, e.diff_counts);
         }
     }
     touched
@@ -769,7 +781,15 @@ mod tests {
             call(r#"edit {"path":"b.rs"}"#, Some("@@ -1 +1,2 @@\n-b\n+B\n+C")),
             call(r#"edit {"path":"C:/work/a.rs"}"#, Some("@@ -1 +1 @@\n-A\n+z")),
         ];
+        let mut entries = entries.to_vec();
+        entries.push(call(r#"make_document {"from":"t.md","path":"t.docx"}"#, None));
+        entries.insert(0, Entry::new(Kind::Checkpoint, "Files saved"));
+        let of = |path: &str, diff: &str, counts| pier::checkpoint::Reworked { path: path.into(), diff: diff.into(), counts };
+        entries[0].documents = vec![of("t.docx", "@@ -0,0 +1,1 @@\n+Tea", (1, 0)), of("p.xlsx", "(The same words)", (0, 0))];
         let touched = touched(std::path::Path::new("C:/work"), &entries);
+        let documents: Vec<_> = touched[..2].iter().map(|f| (f.path.as_str(), f.new, f.diffs.len(), f.added)).collect();
+        assert_eq!(documents, [("t.docx", true, 1, 1), ("p.xlsx", false, 1, 0)]);
+        let touched = &touched[2..];
         let seen: Vec<_> = touched.iter().map(|f| (f.path.as_str(), f.diffs.len(), f.added, f.removed)).collect();
         assert_eq!(seen, [("a.rs", 2, 2, 2), ("b.rs", 1, 2, 1)]);
         assert!(touched[0].diffs[0].contains("+A"));

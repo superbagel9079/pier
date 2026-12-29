@@ -136,6 +136,64 @@ pub fn text_of(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
     roomy(|| said(path, bytes))
 }
 
+/// Longer lines of a document's text are cut in several, to be compared and read.
+const LINE: usize = 120;
+
+/// What changed in the words of the document `path`, as a diff: a sentence a line, a row of cells a line. `old`: `None`
+/// for one just made.
+pub fn compared(path: &Path, old: Option<Vec<u8>>, new: Vec<u8>) -> String {
+    let words = |bytes| text_of(path, bytes).map(|text| laid(&text, kind(path) == Some(Kind::Excel)));
+    let is_new = old.is_none();
+    match (old.map_or(Ok(String::new()), words), words(new)) {
+        (Ok(old), Ok(new)) => match crate::session::diff::unified(&old, &new) {
+            same if same.is_empty() && is_new => "(New, with no words in it.)".into(),
+            // Its looks, or what Pier does not read: the top and the foot of Word's pages, hidden sheets…
+            same if same.is_empty() => "(Changed, but not in the words Pier reads.)".into(),
+            diff => diff,
+        },
+        (Err(why), _) | (_, Err(why)) => format!("(Not compared: {why})"),
+    }
+}
+
+/// A document's text in short lines: a paragraph is one line of it, where one word changed would be lost.
+fn laid(text: &str, cells: bool) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(formulas) = line.strip_prefix("Formulas: ").filter(|_| cells) {
+            out.push_str("Formulas:\n");
+            formulas.split("; ").for_each(|f| out.extend([f, "\n"]));
+            continue;
+        }
+        let mut from = 0;
+        let mut put = |to: usize| {
+            out.push_str(line[from..to].trim_end());
+            out.push('\n');
+            from = to;
+        };
+        // Where the line began, where it may be cut last, and how many letters it has.
+        let (mut cut, mut letters) = (0, 0);
+        for (i, c) in line.char_indices() {
+            letters += 1;
+            let end = i + c.len_utf8();
+            let before = line[..i].chars().next_back();
+            // Not after the number of a list, nor a short "Mr.".
+            let ended = !cells && letters > 20 && matches!(before, Some('.' | '!' | '?'));
+            if c == ' ' && ended {
+                put(end);
+                (cut, letters) = (end, 0);
+            } else if matches!(c, ' ' | ',') {
+                if letters > LINE && cut > 0 {
+                    put(cut);
+                    letters = line[cut..end].chars().count();
+                }
+                cut = end;
+            }
+        }
+        put(line.len());
+    }
+    out
+}
+
 /// Whether the Office file `bytes` has a digital signature.
 pub fn is_signed(bytes: &[u8]) -> bool {
     zip::Zip::new(bytes.to_vec()).is_ok_and(|zip| zip.has("_xmlsignatures/"))
@@ -236,6 +294,39 @@ mod tests {
         assert!(roomy(|| xml(&nested(400)).map(|_| ())).is_ok());
         assert_eq!(xml(&nested(200_000)).unwrap_err(), "The file is damaged.");
         assert!(roomy(|| -> Result<(), String> { panic!("a defect") }).is_err());
+    }
+
+    #[test]
+    fn a_document_is_compared_by_sentences_and_by_rows() {
+        let dir = std::env::temp_dir().join(format!("pier-compared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = |name: &str, from: &str, text: &str| {
+            std::fs::write(dir.join(from), text).unwrap();
+            make(&dir.join(from), &dir.join(name)).unwrap();
+            std::fs::read(dir.join(name)).unwrap()
+        };
+        let said = "The first sentence of all stays. This one was about été 1.5. The last one stays as well.";
+        let old = made("a.docx", "a.md", said);
+        let new = made("a.docx", "a.md", &said.replace("été", "winter"));
+        let word = Path::new("a.docx");
+        let diff = compared(word, Some(old.clone()), new);
+        let changed: Vec<_> = diff.lines().filter(|l| l.starts_with(['-', '+'])).collect();
+        assert_eq!(changed, ["-This one was about été 1.5.", "+This one was about winter 1.5."], "{diff}");
+        assert!(compared(word, None, old.clone()).starts_with("@@ -0,0 +1,"));
+        assert_eq!(compared(word, Some(old.clone()), old.clone()), "(Changed, but not in the words Pier reads.)");
+        assert!(compared(word, Some(b"no".to_vec()), old).starts_with("(Not compared: "));
+
+        let old = made("b.xlsx", "b.csv", "Tea,Price,Twice\nMint,3,=B2*2\nRose,5,=B3*2\n");
+        let new = made("b.xlsx", "b.csv", "Tea,Price,Twice\nMint,3,=B2*2\nRose,6,12\n");
+        let diff = compared(Path::new("b.xlsx"), Some(old), new);
+        let changed: Vec<_> = diff.lines().filter(|l| l.starts_with(['-', '+'])).collect();
+        assert_eq!(changed, ["-Rose,5,10", "+Rose,6,12", "-C3 =B3*2"], "{diff}");
+        // No word is lost where a long line is cut.
+        let long = "word ".repeat(200) + &"x".repeat(300) + " end";
+        let lines = laid(&long, false);
+        assert!(lines.lines().count() > 8 && lines.lines().filter(|l| l.len() > LINE + 10).count() <= 1, "{lines}");
+        assert_eq!(lines.split_whitespace().collect::<Vec<_>>(), long.split_whitespace().collect::<Vec<_>>());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

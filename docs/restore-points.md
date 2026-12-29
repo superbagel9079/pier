@@ -13,6 +13,8 @@ Pier saves the project's files before each message you send, so you can put them
 
 Restore points need [git](https://git-scm.com) to be installed. The project does not need to be a git repository. If it is one, its own history, branches and index are never touched.
 
+When Pi's work changed a Word, Excel, PowerPoint or PDF file, Pier also saves the files once it ends, to show [what changed in it](files-and-changes.md#what-changed-in-a-document). This save is not in the list of the **Restore** tab.
+
 ## Go back
 
 There are three places to start from.

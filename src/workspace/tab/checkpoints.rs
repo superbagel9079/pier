@@ -102,6 +102,19 @@ impl Tab {
         if loaded {
             w.send(Job::Points);
         }
+        // The run is over: what Pi did to documents, whatever it did it with. The checkpoint stays: an extension may
+        // start Pi again with no message, and what it does is then of the same one.
+        if std::mem::take(&mut self.t.run_over)
+            && let Some((from, over)) = &mut self.ran_from
+        {
+            *over = true;
+            let from = from.clone();
+            let message = self.checkpoints_by_message().iter().find(|(_, id)| **id == from).map(|(i, _)| *i);
+            let sent_at = message.and_then(|i| self.t.entries[i].sent_at);
+            if let Some(w) = &self.checkpoints {
+                w.send(Job::Ran { sent_at, from });
+            }
+        }
     }
 
     /// Switches the tab to a new session going on from just before the user message `entry_id` (the original stays
@@ -192,6 +205,15 @@ impl Tab {
                 for e in self.t.entries.iter_mut().filter(|e| e.kind == Kind::User) {
                     e.checkpoint = e.sent_at.and_then(|at| points.get(&at).cloned());
                 }
+                let runs: Vec<_> = self.t.entries.iter().filter_map(|e| Some((e.sent_at?, e.checkpoint.clone()?))).collect();
+                if let Some(w) = self.checkpoints.as_ref().filter(|_| !runs.is_empty()) {
+                    w.send(Job::Documents(runs));
+                }
+            }
+            Done::Documents(from, documents) => {
+                if let Some(e) = self.t.entries.iter_mut().find(|e| e.checkpoint.as_ref() == Some(&from)) {
+                    e.documents = documents;
+                }
             }
             Done::Files(Err(e)) => self.t.notice(format!("File list unavailable for @: {e}")),
             Done::Snapshot(result) => {
@@ -207,7 +229,13 @@ impl Tab {
                     _ => None,
                 };
                 match &result {
-                    Ok(s) => saved(&mut self.t, s, if text.is_some() { BEFORE_MESSAGE } else { "Files saved (message not sent)" }, text),
+                    Ok(s) => {
+                        // The first of a run: those of the messages sent during it are inside.
+                        if text.is_some() && self.ran_from.as_ref().is_none_or(|(_, over)| *over) {
+                            self.ran_from = Some((s.id.clone(), false));
+                        }
+                        saved(&mut self.t, s, if text.is_some() { BEFORE_MESSAGE } else { "Files saved (message not sent)" }, text)
+                    }
                     Err(e) => self.t.notice(format!("No restore point: {e}")),
                 }
                 // Sent even without a checkpoint: the notice says so, and holding the message back would lose it.

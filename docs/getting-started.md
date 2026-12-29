@@ -120,7 +120,7 @@ From left to right:
 
 | Part | What it holds |
 |---|---|
-| The rail, the thin strip of icons | **New conversation (Ctrl+T)**, **Conversations** (shows or hides the left column), **Search (Ctrl+K)**, **Waiting for you** (counts the conversations that wait for your answer; a click goes to the first one), and **Settings (Ctrl+,)** at the bottom |
+| The rail, the thin strip of icons | **New conversation (Ctrl+T)**, **Conversations** (shows or hides the left column), **Search (Ctrl+K)**, **Waiting for you** (counts the conversations that wait for your answer; a click lists them), and **Settings (Ctrl+,)** at the bottom |
 | The left column, **Conversations** | Your projects, and under each its conversations, open and saved. Some of Pier's messages call it the sidebar. See [The left column](conversations.md#the-left-column) |
 | The tabs, at the top of the middle | Open conversations, open files and browser pages. Then **+** for a new conversation and, once a conversation is open, a globe for a [browser page](browser.md) |
 | At the right of the tabs | The git branch, when git follows the project and there is room. A red **Failed** or **Pi has quit** when that is the case. Then the button that hides or shows the right column, and **Layout** when several conversations are open. See [Panes](conversations.md#panes-several-conversations-at-once) |

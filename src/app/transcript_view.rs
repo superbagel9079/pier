@@ -5,7 +5,7 @@
 use super::style::Tip;
 use super::{diff_view, icons, style};
 use eframe::egui::{self, RichText};
-use pier::session::transcript::{Entry, Kind, Run, is_step, runs, step_verb};
+use pier::session::transcript::{Entry, Kind, Run, browser_verb, is_step, runs, step_verb};
 use pier::workspace::Tab;
 use style::space;
 
@@ -674,7 +674,7 @@ fn verb_now(tool: &str) -> &str {
         "grep" => "Searching",
         "find" | "tool_search" => "Looking for",
         "ls" => "Listing",
-        other => other,
+        other => browser_verb(other).map_or(other, |(_, now)| now),
     }
 }
 
@@ -1521,6 +1521,7 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
                 "write" | "edit" | "make_document" => icons::PENCIL,
                 "grep" | "find" | "tool_search" => icons::SEARCH,
                 "ls" => icons::FOLDER,
+                _ if browser_verb(name).is_some() => icons::GLOBE,
                 _ => icons::ZAP,
             };
             let icon = if e.ok == Some(false) { icons::CIRCLE_X } else { icon };
@@ -1550,6 +1551,14 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
                 let output = e.output.as_deref();
                 // A failure says why first; what was asked comes with the rest of its output.
                 if let Some(why) = output.filter(|_| starts_open(e)) {
+                    // The browser says why, then the page as it is: that is for Pi.
+                    if let Some(at) = why.find("\n### Page").filter(|_| browser_verb(name).is_some()) {
+                        if tool_output(ui, id, &why[..at], FAILURE, true) {
+                            tool_args(ui, rows);
+                            block(ui, why[at + 1..].to_owned());
+                        }
+                        return;
+                    }
                     if tool_output(ui, id, why, FAILURE, !rows.is_empty()) {
                         tool_args(ui, rows);
                     }

@@ -83,8 +83,8 @@ impl Picture {
 /// The same, as its thread gives it: a window stays on the one it was made on.
 enum New {
     Paper(What),
-    Excel(super::sheet_view::View),
-    PowerPoint(super::slides_view::View),
+    Excel(Box<super::sheet_view::View>),
+    PowerPoint(Box<super::slides_view::View>),
 }
 
 type Read = Result<(New, Arc<[u8]>), String>;
@@ -238,8 +238,8 @@ impl Document {
                             (Some(Ok(Shown::Excel(old))), New::Excel(new)) => Shown::Excel(new.after(old)),
                             (Some(Ok(Shown::PowerPoint(old))), New::PowerPoint(new)) => Shown::PowerPoint(new.after(old)),
                             (_, New::Paper(new)) => Shown::Paper(Paper::new(new)),
-                            (_, New::Excel(new)) => Shown::Excel(new),
-                            (_, New::PowerPoint(new)) => Shown::PowerPoint(new),
+                            (_, New::Excel(new)) => Shown::Excel(*new),
+                            (_, New::PowerPoint(new)) => Shown::PowerPoint(*new),
                         }
                     });
                     self.shown = Some(read);
@@ -291,12 +291,12 @@ impl Document {
             (self.copying, self.copied) = (Some(rx), None);
         }
         let mut pages = None;
+        if matches!(&self.shown, Some(Ok(_))) && style::icon_button(ui, icons::SEARCH, "Find in the file (Ctrl+F)", false).clicked() {
+            super::search::open(ui.ctx(), search);
+        }
         match &self.shown {
             Some(Ok(Shown::PowerPoint(_))) => {}
             Some(Ok(Shown::Paper(paper))) => {
-                if style::icon_button(ui, icons::SEARCH, "Find in the file (Ctrl+F)", false).clicked() {
-                    super::search::open(ui.ctx(), search);
-                }
                 pages = paper.pages();
                 if pages.is_none() {
                     return;
@@ -355,8 +355,8 @@ impl Document {
                 });
             }
             Some(Ok(Shown::Paper(paper))) => return paper.show(ui, search),
-            Some(Ok(Shown::Excel(view))) => view.show(ui, &self.path),
-            Some(Ok(Shown::PowerPoint(view))) => self.at = view.show(ui, &mut self.zoom, &self.path),
+            Some(Ok(Shown::Excel(view))) => view.show(ui, &self.path, search),
+            Some(Ok(Shown::PowerPoint(view))) => self.at = view.show(ui, &mut self.zoom, &self.path, search),
         }
         super::paper::Asked::default()
     }
@@ -400,8 +400,8 @@ fn read(path: &Path) -> Read {
         let zip = || document::zip::Zip::new(bytes.clone());
         Ok(match document::kind(path).ok_or("Not a document Pier reads.")? {
             Kind::Word => New::Paper(What::Word(document::page::read(&zip()?)?.into())),
-            Kind::Excel => New::Excel(super::sheet_view::View::new(document::sheet::read(&zip()?)?)),
-            Kind::PowerPoint => New::PowerPoint(super::slides_view::View::new(document::slides::read(&zip()?)?)),
+            Kind::Excel => New::Excel(Box::new(super::sheet_view::View::new(document::sheet::read(&zip()?)?))),
+            Kind::PowerPoint => New::PowerPoint(Box::new(super::slides_view::View::new(document::slides::read(&zip()?)?))),
             Kind::Pdf => {
                 use document::pdf;
                 pdf::start();

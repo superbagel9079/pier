@@ -173,6 +173,79 @@ fn a_message_waits_for_its_checkpoint_and_restore_waits_for_the_run() {
 }
 
 #[test]
+fn a_document_a_program_changed_shows_what_changed_then_and_once_reopened() {
+    let root = std::env::temp_dir().join(format!("pier-ws-documents-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let work = root.join("project");
+    std::fs::create_dir_all(&work).unwrap();
+    let write = |name: &str, text: &str| {
+        std::fs::write(work.join("from.csv"), text).unwrap();
+        crate::document::make(&work.join("from.csv"), &work.join(name)).unwrap();
+    };
+    write("prices.xlsx", "Tea,Price\nMint,3\n");
+    let mut tab = Tab::offline(work.to_str().unwrap());
+    tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    let until = |tab: &mut Tab, done: &dyn Fn(&Tab) -> bool| {
+        for _ in 0..1200 {
+            tab.update(Instant::now());
+            if done(tab) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("never done");
+    };
+    // Two messages of one run, a change after each: both are the run's.
+    for (text, price) in [("four", "4"), ("and five", "5")] {
+        tab.input = text.into();
+        tab.t.state = State::Running;
+        tab.submit();
+        until(&mut tab, &|t| t.waiting.is_empty());
+        tab.t.state = State::Running;
+        write("prices.xlsx", &format!("Tea,Price\nMint,{price}\n"));
+        if price == "4" {
+            write("new.docx", "Tea\n");
+        }
+    }
+    std::fs::write(work.join("~$new.docx"), "kept by Word while it is open").unwrap();
+    let first = tab.t.entries.iter().find_map(|e| e.checkpoint.clone()).unwrap();
+    let mut message = Entry::new(Kind::User, "four");
+    message.sent_at = Some(7);
+    tab.t.entries.push(message);
+    let documents = |t: &Tab| t.t.entries.iter().flat_map(|e| e.documents.clone()).collect::<Vec<_>>();
+    let settled = |tab: &mut Tab| {
+        tab.t.apply_event(&crate::pi::process::parse_line(br#"{"type":"agent_settled"}"#).unwrap().unwrap());
+    };
+    settled(&mut tab);
+    until(&mut tab, &|t| !documents(t).is_empty());
+    // Started again by an extension, with no message: of the same one.
+    write("later.docx", "Tea\n");
+    settled(&mut tab);
+    until(&mut tab, &|t| documents(t).len() == 3);
+    let mut seen = documents(&tab);
+    let later = seen.remove(0);
+    assert_eq!(later.path, "later.docx");
+    let names: Vec<_> = seen.iter().map(|d| (d.path.as_str(), d.counts)).collect();
+    assert_eq!(names, [("new.docx", (seen[0].counts.0, 0)), ("prices.xlsx", (1, 1))]);
+    assert!(seen[1].diff.contains("-Mint,3\n+Mint,5"), "{}", seen[1].diff);
+
+    // Read back from Pi's file: only the message and its time are known.
+    write("prices.xlsx", "Tea,Price\nMint,9\n");
+    let mut message = Entry::new(Kind::User, "four");
+    message.sent_at = Some(7);
+    tab.t.entries = vec![message];
+    // What reading a message noted, had Pi been there.
+    tab.checkpoints.as_ref().unwrap().send(Job::Note { sent_at: 7, id: first });
+    tab.t.history_loaded = true;
+    until(&mut tab, &|t| !documents(t).is_empty());
+    seen.insert(0, later);
+    assert_eq!(documents(&tab), seen, "not what was changed since by someone else");
+    drop(tab);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn images_wait_for_a_model_that_reads_them_and_mentions_complete() {
     use crate::pi::protocol::ModelInfo;
     let mut tab = Tab::offline("a");

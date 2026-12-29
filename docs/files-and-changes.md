@@ -160,8 +160,12 @@ A field tied to the file's properties, such as the title on a cover page, is no 
 - The results of the formulas follow as you type. A result Pier cannot work out stays pale: Excel works it out when it opens the file.
 - Drag to select, then Ctrl+C, Ctrl+X and Ctrl+V. A table copied from Excel or from a web page goes in cell by cell. Cells you cut take their formulas with them: what read them still does, at their new place.
 - Dates are read in the order set in Windows: `3/4/2026` is 3 April in France, 4 March in the United States.
+- **Rows and columns.** Right-click a number, a letter or a cell: **Insert 1 row above**, **Insert 1 column before**, **Delete 1 row**… Select several first to do them all. The formulas of every sheet follow, and Ctrl+Z takes it back. Pier says no, and why, when it cannot do it without harm to the file: a pivot table in the sheet, the heading of a table, a protected sheet…
+- **Widths.** Drag the edge between two letters. Two clicks there fit the column to what it holds.
+- **Point at cells.** While you write a formula, click a cell, drag over several, or click a letter or a number: its name goes in the formula. This works in another sheet too: click its tab, then the cell. Enter comes back to where you were writing. What the formula reads has a thin outline.
+- **Find.** Ctrl+F searches all the sheets, in what the cells show and in their formulas. Enter goes to the next one, Shift+Enter to the one before. It works in a PowerPoint file too.
 - Hidden rows and columns stay hidden, those of a filter too. Pier does not write in them.
-- Not changed here: hidden sheets, locked cells, array formulas, the headings and totals of a table, colours and widths, charts and pictures. Rows and columns are not put in or taken out between others: write in any empty cell, and go past the edge of the window with the arrows.
+- Not changed here: hidden sheets, locked cells, array formulas, the headings and totals of a table, colours, row heights, charts and pictures.
 
 **PDF.** Select text with the mouse, and copy it with Ctrl+C. The buttons beside the file's name search it (also Ctrl+F or F3), print it and change the zoom (also Ctrl and the wheel). Type a number in **Page**, then Enter, to go to that page. The field does not follow as you scroll. The file itself is not changed: what you type in a form is not kept when you close it, nor when you go to a page by its number. When the file is made again, it shows from its first page.
 
@@ -209,7 +213,7 @@ Limits:
 - A table in Word has 63 columns at most.
 - When something could not go in, Pi is told, for example a missing picture or a slide that holds too much.
 
-Making a document asks first, as any change: see [Modes](approvals.md#modes). It then counts among the files Pi wrote: the **Changes** tab lists it, but not what changed in it.
+Making a document asks first, as any change: see [Modes](approvals.md#modes). The **Changes** tab then shows [what changed in it](#what-changed-in-a-document).
 
 ## The Changes tab
 
@@ -228,13 +232,23 @@ Click a file to unfold its changes. The **Open the file** button on its row open
 
 What is not listed:
 
-- **Files changed by a command.** If Pi runs `npm install` or a script that rewrites files, this tab does not know. In a git repository, the [Git tab](git.md#see-what-is-not-committed) shows them all.
+- **Files changed by a command**, but for [documents](#what-changed-in-a-document). If Pi runs `npm install` or a script that rewrites files, this tab does not know. In a git repository, the [Git tab](git.md#see-what-is-not-committed) shows them all.
 - Your own edits. Until you save them, they are in the file's **Changes** view. Once saved, the Git tab shows the file.
 - What an agent did in its own copy of the project, until you merge it. See [Models and agents](models-and-agents.md).
 
 A file outside the project is listed, but Pier does not open it.
 
 To undo changes, see [Restore points](restore-points.md). Pier has no button to undo a single file or a single line.
+
+### What changed in a document
+
+When Pi's work ends, Pier compares the Word, Excel, PowerPoint and PDF files of the project with what they were before your message. Those that changed are in the list, with the words before and after, whatever Pi changed them with: `make_document`, or a script.
+
+- In Word, PowerPoint and PDF files, each sentence is a line.
+- In Excel files, each row is a line, with its cells separated by commas. The formulas come after, 30 at most for each sheet.
+- **Changed, but not in the words Pier reads** means that something else did: colours, sizes, pictures, the top and the foot of Word's pages, a hidden sheet.
+
+This needs [restore points](restore-points.md): a document they do not hold, for example one git ignores, is not compared. A document that you or another program change while Pi works is listed too. Pier compares 30 documents at most for each of your messages, of 30 MB at most each.
 
 ## Review the changes
 

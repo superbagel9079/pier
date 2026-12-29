@@ -288,6 +288,8 @@ struct Note {
 fn place(file: &str, line: &Line) -> String {
     let code = pier::text::shorten(line.text.get(1..).unwrap_or_default().trim(), 80);
     let place = match line.new {
+        // A document has no numbered lines for Pi: the words say where.
+        _ if pier::document::kind(Path::new(file)).is_some() => file.to_owned(),
         Some(n) => format!("{file}:{n}"),
         None => format!("{file}, removed line"),
     };

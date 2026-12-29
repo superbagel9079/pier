@@ -28,7 +28,7 @@ In a new conversation, the mode is **Supervised**: every tool that writes or run
 | Look for one of its own tools (Pi's `tool_search`) | No |
 | Look at the page in Pier's browser: page content, screenshot, console messages, network requests, wait for something | No |
 | The same, saving the result to a file | Yes (refused in **Plan**) |
-| Click, type or open a page in Pier's browser | Yes |
+| Click, type or open a page in Pier's browser | Yes, except on [allowed sites](browser.md#allowed-sites) |
 | Write or edit a file | Yes, except in **Accept edits** (see [Modes](#modes)) |
 | Make a document (`make_document`: [Word, Excel, PowerPoint and PDF](files-and-changes.md#word-excel-powerpoint-and-pdf)) | Yes, except in **Accept edits**, when it takes the place of no other file |
 | Run a command (`bash` or `powershell`) | Yes, except [allowed commands](#allowed-commands) |
@@ -50,6 +50,7 @@ The request shows as a card above the message box. It stays there while you scro
 | --- | --- | --- |
 | **Allow** | Alt+Y | Runs it this once. |
 | **Always** | Alt+A | Runs it, and adds the start of the command to the [allowed commands](#allowed-commands). Pi no longer asks for commands that start that way, in any project. Shown only for [some commands](#what-the-always-button-adds). |
+| **Allow site** | Alt+A | For Pier's browser: Pi clicks and types on this site without asking, in this conversation or always. Alt+A chooses this conversation. See [Allowed sites](browser.md#allowed-sites). |
 | **Deny** | Alt+N | Does not run it. Pi is told "The user refused this." and goes on from there. |
 
 When several requests wait, the oldest shows first and the card says how many more there are ("2 more waiting").
@@ -263,7 +264,7 @@ Limits: extensions that draw their own screen in a terminal do not work in Pier,
 
 A conversation that waits for you is marked with a yellow dot on its tab. To find them:
 
-- the tray icon in the rail (**Waiting for you**) shows how many wait. Click it to go to the first one;
+- the tray icon in the rail (**Waiting for you**) shows how many wait. Click it for the list: what Pi asks in each conversation, then those where Pi has finished and you have not looked yet. Click a line to go there;
 - the **Overview** tab of the right column lists them under **Waiting for you**, or **Also waiting** when the open conversation has one too. Click the text to go to the conversation;
 - the window title says how many wait ("Pier · 2 waiting for approval").
 

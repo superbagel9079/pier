@@ -101,6 +101,46 @@ pub(super) fn show(ui: &mut egui::Ui) {
         forge_card(ui, f);
         style::hairline(ui);
     }
+    sign_out_confirm(ui);
+}
+
+/// The account Sign out was clicked for, until answered.
+pub(super) fn leaving_id() -> egui::Id {
+    egui::Id::NULL.with("sign out")
+}
+
+/// Asks before an account is signed out: Pi's git stops working with it, and signing in again takes a while.
+fn sign_out_confirm(ui: &egui::Ui) {
+    let Some(a) = ui.data(|d| d.get_temp::<Account>(leaving_id())) else { return };
+    let answer = style::ask(
+        ui,
+        leaving_id(),
+        format!("Sign out \"{}\" of {}?", a.user, a.host),
+        |ui| {
+            let what = format!("{} forgets it on this computer. Pi cannot use it for git until you sign in again.", a.forge.cli());
+            ui.label(RichText::new(what).weak());
+        },
+        |ui, answer| {
+            if ui.add(style::danger(ui, "Sign out")).clicked() {
+                *answer = Some(true);
+            }
+            if ui.add(style::button(ui, "Cancel")).clicked() {
+                *answer = Some(false);
+            }
+        },
+        false,
+    );
+    let Some(out) = answer else { return };
+    ui.data_mut(|d| d.remove::<Account>(leaving_id()));
+    if out {
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let r = forge::sign_out(&a);
+            with(a.forge, |k| k.said = r.err());
+            forget(a.forge);
+            ctx.request_repaint();
+        });
+    }
 }
 
 fn forge_card(ui: &mut egui::Ui, f: Forge) {
@@ -196,14 +236,7 @@ fn forge_card(ui: &mut egui::Ui, f: Forge) {
             let line = style::sides(ui, 46.0, names, |ui| {
                 let out = egui::Button::image_and_text(style::image(icons::LOG_OUT, 14.0).tint(t.fg), "Sign out");
                 if ui.add(out).clicked() {
-                    let a = a.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let r = forge::sign_out(&a);
-                        with(a.forge, |k| k.said = r.err());
-                        forget(a.forge);
-                        ctx.request_repaint();
-                    });
+                    ui.data_mut(|d| d.insert_temp(leaving_id(), a.clone()));
                 }
                 if a.forge == Forge::GitHub
                     && !a.active
