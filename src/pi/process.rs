@@ -80,6 +80,30 @@ pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<process::Output> {
     cmd.current_dir(cwd).output()
 }
 
+/// As `run`, ended with all it started once `stop` is set.
+pub fn run_until(args: &[&str], cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> std::io::Result<process::Output> {
+    let mut cmd = pi_command();
+    cmd.args(args).current_dir(cwd).stdin(process::Stdio::null()).stdout(process::Stdio::piped()).stderr(process::Stdio::piped());
+    #[cfg(windows)]
+    let mut job = Some(Job::new()?);
+    let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    if let Some(job) = &job {
+        job.assign(&child)?;
+    }
+    // shortcut: read once it ended, so what it says must fit in a pipe (some 4 KB); read it on a thread for one that says more.
+    while child.try_wait()?.is_none() {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            #[cfg(windows)]
+            drop(job.take());
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.wait_with_output()
+}
+
 pub(crate) const APPROVALS_EXTENSION: &str = include_str!("../../extension/pier-approvals.ts");
 
 /// FNV-1a: a stable content fingerprint (not for security, only to name the file after its content).

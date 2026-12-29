@@ -77,6 +77,8 @@ The tests below are ignored by default. Run them by name:
 | `$env:PIER_TEST_MODEL = 'provider/model'; cargo test --test live -- --ignored --test-threads=1` | Drives the real Pi with a real model. **Each test costs a little money.** One at a time. |
 | `cargo test --lib live_catalogs -- --ignored --nocapture` | Asks the catalogs of add-ons on the network |
 | `cargo test --lib live_browser_server -- --ignored` | Starts the real browser server |
+| `cargo test --lib live_sign_in -- --ignored` | Connects to an MCP server at an address through Pi, and stops while another does not answer |
+| `cargo test --bin pier preview_discover -- --ignored` | Draws the servers shown in **Discover**, as the registry gives them now |
 | `npx -y -p @playwright/mcp@0.0.86 node extension/check-browser.mjs <test program>` | Drives a page nobody sees through `pier-browser.cjs`: the pointer, several steps in one call, pointing at an element. The test program is the one `cargo test --bin pier --no-run` names. |
 
 The live tests cover: a prompt, a steer and Stop; an approval allowed and refused; two conversations at once; opening a conversation again; presets; the warning for a path outside the folder; the model and thinking; closing with no process left; names; the context gauge; the list of commands; the preview of a change; restore points; a fork with its files; an image; the queue; the modes; the allowed commands.
@@ -124,7 +126,7 @@ One rule: **all logic goes into the core, with a test; `src/app` only draws and 
 |---|---|
 | `src/pi/` | Talking to Pi. `process.rs`: starting it, its threads, its end. `protocol.rs`: the messages. `sessions.rs`: conversations on disk. `config.rs`, `models.rs`: Pi's own files. |
 | `src/session/` | The model of a conversation. `transcript/`: what Pi says, and `approvals.rs`, the queue of requests. `state.rs`, `agents.rs`, `journal.rs`, `diff.rs`. |
-| `src/workspace/` | The open conversations. `tab/`: one Pi and its restore points. `browser.rs`: the list of saved conversations and their search (not the web browser). |
+| `src/workspace/` | The open conversations. `tab/`: one Pi, its restore points and the project's check (`check.rs`). `browser.rs`: the list of saved conversations and their search (not the web browser). |
 | `src/checkpoint.rs`, `src/find.rs` | Restore points; the search for the message that broke the project |
 | `src/git.rs`, `src/forge.rs` | The project's repository and copies; the accounts on forges |
 | `src/addons.rs`, `src/roles.rs`, `src/presets.rs`, `src/allowlist.rs` | Skills, servers and packages; roles; presets; allowed commands |

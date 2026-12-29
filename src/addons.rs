@@ -269,6 +269,34 @@ pub struct Server {
     pub enabled: bool,
     /// A project's entry that only turns an everywhere server on or off there.
     pub only_override: bool,
+    /// Reached at an address with no key given: one signs in to it, if it asks.
+    pub signs_in: bool,
+}
+
+/// Whether Pi signs in to the server of this mcp.json entry, as Pi decides it.
+pub fn signs_in(entry: &Value) -> bool {
+    let key = |h: &Map<String, Value>| h.keys().any(|k| k.eq_ignore_ascii_case("authorization"));
+    entry.get("url").is_some() && entry.get("auth").is_none() && !entry.get("headers").and_then(Value::as_object).is_some_and(key)
+}
+
+/// Connects to `scope`'s server `name`, as `pi mcp login` does: the user's browser opens on its sign-in page if it asks for
+/// one. How many tools it has, or why not. `stop` gives up.
+pub fn sign_in(scope: &Scope, name: &str, stop: &std::sync::atomic::AtomicBool) -> Result<String, String> {
+    let (local, cwd) = scope.local();
+    let mut args = vec!["mcp", "login", "--timeout", "180"];
+    args.extend(local);
+    args.extend(["--", name]);
+    let out = crate::pi::process::run_until(&args, &cwd, stop).map_err(|e| format!("cannot run Pi: {e}"))?;
+    let said = crate::command::said(&out);
+    let last = said.lines().last().unwrap_or("Pi could not do it");
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        Err("Stopped.".into())
+    } else if out.status.success() {
+        // `Signed in to MCP server "linear" (24 tools).`
+        Ok(last.rsplit_once('(').and_then(|(_, end)| end.split_once(')')).map_or(last, |(tools, _)| tools).to_owned())
+    } else {
+        Err(last.to_owned())
+    }
 }
 
 /// The servers of `scope`, by name.
@@ -292,6 +320,7 @@ pub fn servers(scope: &Scope) -> Result<Vec<Server>, String> {
                 name: name.clone(),
                 only_override: command.is_none() && url.is_none() && entry.get("type").is_none(),
                 what,
+                signs_in: signs_in(entry),
                 enabled: entry.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             }
         })
@@ -534,18 +563,68 @@ pub struct McpEntry {
     pub remote: Option<String>,
     /// A package to run it from: npm (npx) or PyPI (uvx), its name and version.
     pub package: Option<(String, String, String)>,
+    /// What its package reads from the environment, or the headers its address takes.
     pub env: Vec<EnvVar>,
 }
 
 /// The official registry's address.
 pub const MCP_REGISTRY: &str = "https://registry.modelcontextprotocol.io";
 
-/// Well-known servers shown before any search: what finds each, and its registry name.
-pub const MCP_FEATURED: [(&str, &str); 4] = [
-    ("context7", "io.github.upstash/context7"),
-    ("github-mcp-server", "io.github.github/github-mcp-server"),
-    ("notion", "com.notion/mcp"),
-    ("playwright", "io.github.microsoft/playwright-mcp"),
+/// A server shown before any search: what it is called, its registry name, its maker's GitHub account (for its picture).
+pub type Featured = (&'static str, &'static str, &'static str);
+
+/// Servers shown before any search, by what they are for. Each is its own maker's: the registry is full of copies.
+/// Not Figma's: it signs in only the programs it chose.
+pub const MCP_FEATURED: [(&str, &[Featured]); 5] = [
+    (
+        "Code",
+        &[
+            ("GitHub", "io.github.github/github-mcp-server", "github"),
+            ("GitLab", "com.gitlab/mcp", "gitlabhq"),
+            ("Linear", "app.linear/linear", "linear"),
+            ("Chrome DevTools", "io.github.ChromeDevTools/chrome-devtools-mcp", "ChromeDevTools"),
+        ],
+    ),
+    (
+        "Documentation and search",
+        &[
+            ("Context7", "io.github.upstash/context7", "upstash"),
+            ("Microsoft Learn", "com.microsoft/microsoft-learn-mcp", "MicrosoftDocs"),
+            ("Exa", "ai.exa/exa", "exa-labs"),
+            ("Tavily", "io.github.tavily-ai/tavily-mcp", "tavily-ai"),
+            ("Hugging Face", "co.huggingface/hf-mcp-server", "huggingface"),
+            ("OpenAlex", "org.openalex/openalex", "ourresearch"),
+        ],
+    ),
+    (
+        "Notes and tasks",
+        &[
+            ("Notion", "com.notion/mcp", "makenotion"),
+            ("Atlassian", "com.atlassian/atlassian-mcp-server", "atlassian"),
+            ("Todoist", "net.todoist/mcp", "Doist"),
+            ("Airtable", "com.airtable/mcp", "Airtable"),
+            ("monday.com", "com.monday/monday.com", "mondaycom"),
+            ("Zapier", "com.zapier/mcp", "zapier"),
+        ],
+    ),
+    (
+        "Design",
+        &[
+            ("Canva", "com.canva.mcp/mcp", "canva"),
+            ("Miro", "io.github.miroapp/mcp-server", "miroapp"),
+            ("Mermaid", "com.mermaidchart/mermaid-mcp", "Mermaid-Chart"),
+            ("Webflow", "com.webflow/mcp", "webflow"),
+        ],
+    ),
+    (
+        "Data and payments",
+        &[
+            ("Supabase", "com.supabase/mcp", "supabase"),
+            ("Neon", "com.neon/mcp", "neondatabase"),
+            ("PostHog", "com.posthog/mcp", "PostHog"),
+            ("Stripe", "com.stripe/mcp", "stripe"),
+        ],
+    ),
 ];
 
 /// The registry's servers for `query` (their latest versions).
@@ -554,9 +633,30 @@ pub fn search_mcp(query: &str) -> Result<Vec<McpEntry>, String> {
     Ok(parse_registry(&fetch_json(&url)?))
 }
 
-/// The featured servers, as the registry has them now.
-pub fn featured_mcp() -> Vec<McpEntry> {
-    together(&MCP_FEATURED, |(search, id)| search_mcp(search).ok()?.into_iter().find(|e| e.id == *id)).into_iter().flatten().collect()
+/// The featured servers, as the registry has them now; without those it does not give, or why when it gives none.
+pub fn featured_mcp() -> Result<Vec<McpEntry>, String> {
+    let all: Vec<Featured> = MCP_FEATURED.iter().flat_map(|(_, servers)| servers.iter().copied()).collect();
+    let mut why = None;
+    let mut found = Vec::new();
+    for answer in together(&all, |(title, id, maker)| {
+        let json = fetch_json(&format!("{MCP_REGISTRY}/v0/servers/{}/versions/latest", encode(id)))?;
+        let entry = parse_registry(&json!({ "servers": [json] })).pop().ok_or("the registry sent something else than a server")?;
+        Ok::<_, String>(McpEntry { title: (*title).to_owned(), icon: Some(format!("https://github.com/{maker}.png?size=128")), ..entry })
+    }) {
+        match answer {
+            Ok(entry) => found.push(entry),
+            Err(e) => why = Some(e),
+        }
+    }
+    why.filter(|_| found.is_empty()).map_or(Ok(found), Err)
+}
+
+/// What a server is called from its registry name: its last part, or who made it when that says nothing
+/// (`com.notion/mcp` is `notion`).
+fn short_name(id: &str) -> &str {
+    let (maker, last) = id.rsplit_once('/').unwrap_or(("", id));
+    let maker = maker.strip_suffix(".mcp").unwrap_or(maker).rsplit('.').next().unwrap_or_default();
+    if matches!(last, "mcp" | "server" | "mcp-server") && !maker.is_empty() { maker } else { last }
 }
 
 pub fn parse_registry(json: &Value) -> Vec<McpEntry> {
@@ -568,39 +668,45 @@ pub fn parse_registry(json: &Value) -> Vec<McpEntry> {
         .filter_map(|item| {
             let server = item.get("server")?;
             let id = s(server, "name")?;
+            let vars = |v: &Value, k: &str| -> Vec<EnvVar> {
+                let one = |e: &Value| {
+                    Some(EnvVar {
+                        name: s(e, "name")?,
+                        description: s(e, "description").unwrap_or_default(),
+                        required: e.get("isRequired").and_then(Value::as_bool).unwrap_or(false),
+                        secret: e.get("isSecret").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                };
+                v.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(one).collect()
+            };
             let remote = server
                 .get("remotes")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .find(|r| matches!(r.get("type").and_then(Value::as_str), Some("streamable-http" | "http")))
-                .and_then(|r| s(r, "url"));
-            let (package, env) = server
+                .and_then(|r| {
+                    let (url, mut headers) = (s(r, "url")?, vars(r, "headers"));
+                    // GitHub signs in only the programs it knows: without a key, nothing works.
+                    let github = url.starts_with("https://api.githubcopilot.com/");
+                    headers.iter_mut().for_each(|h| h.required |= github);
+                    Some((url, headers))
+                });
+            let package = server
                 .get("packages")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .find(|p| matches!(p.get("registryType").and_then(Value::as_str), Some("npm" | "pypi")))
                 .map(|p| {
-                    let kind = s(p, "registryType").unwrap_or_default();
-                    let package = (kind, s(p, "identifier").unwrap_or_default(), s(p, "version").unwrap_or_default());
-                    let env = p
-                        .get("environmentVariables")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|e| {
-                            Some(EnvVar {
-                                name: s(e, "name")?,
-                                description: s(e, "description").unwrap_or_default(),
-                                required: e.get("isRequired").and_then(Value::as_bool).unwrap_or(false),
-                                secret: e.get("isSecret").and_then(Value::as_bool).unwrap_or(false),
-                            })
-                        })
-                        .collect();
-                    (Some(package), env)
+                    let text = |k| s(p, k).unwrap_or_default();
+                    ((text("registryType"), text("identifier"), text("version")), vars(p, "environmentVariables"))
                 })
-                .unwrap_or_default();
+                .filter(|(p, _)| !p.1.is_empty())
+                // An address one signs in to is less work than a program that wants a key.
+                .filter(|(_, env)| remote.is_none() || !env.iter().any(|e| e.required));
+            let (package, env) = package.map_or((None, None), |(p, env)| (Some(p), Some(env)));
+            let (remote, headers) = remote.unzip();
             let icon = server
                 .get("icons")
                 .and_then(Value::as_array)
@@ -608,14 +714,14 @@ pub fn parse_registry(json: &Value) -> Vec<McpEntry> {
                 .and_then(|i| s(i, "src"))
                 .filter(|u| u.starts_with("https://"));
             Some(McpEntry {
-                title: s(server, "title").unwrap_or_else(|| id.rsplit('/').next().unwrap_or(&id).to_owned()),
+                title: s(server, "title").unwrap_or_else(|| short_name(&id).to_owned()),
                 description: s(server, "description").unwrap_or_default(),
                 website: s(server, "websiteUrl"),
                 repository: server.get("repository").and_then(|r| s(r, "url")),
                 icon,
                 remote,
-                package: package.filter(|p| !p.1.is_empty()),
-                env,
+                package,
+                env: env.or(headers).unwrap_or_default(),
                 id,
             })
         })
@@ -628,12 +734,9 @@ impl McpEntry {
         self.remote.is_some() || self.package.is_some()
     }
 
-    /// The name it gets in mcp.json: the last part of its registry name, or who made it when that says nothing
-    /// (`com.notion/mcp` is `notion`).
+    /// The name it gets in mcp.json.
     pub fn server_name(&self) -> String {
-        let (maker, last) = self.id.rsplit_once('/').unwrap_or(("", &self.id));
-        let maker = maker.rsplit('.').next().unwrap_or_default();
-        let last = if matches!(last, "mcp" | "server" | "mcp-server") && !maker.is_empty() { maker } else { last };
+        let last = short_name(&self.id);
         let name: String = last.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
         if name.is_empty() { "server".into() } else { name }
     }
@@ -658,6 +761,13 @@ impl McpEntry {
             env.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| (k.clone(), Value::String(v.trim().to_owned()))).collect();
         if !given.is_empty() && self.package.is_some() {
             entry["env"] = Value::Object(given);
+        } else if !given.is_empty() {
+            // A key alone is what one has at hand: its kind is said for it.
+            let bearer = |(k, v): (String, Value)| match v.as_str() {
+                Some(key) if k.eq_ignore_ascii_case("authorization") && !key.contains(' ') => (k, json!(format!("Bearer {key}"))),
+                _ => (k, v),
+            };
+            entry["headers"] = given.into_iter().map(bearer).collect();
         }
         if !self.description.is_empty() {
             entry["description"] = Value::String(self.description.clone());
@@ -904,15 +1014,66 @@ mod tests {
         assert_eq!(list[1].config(&[]).unwrap()["url"], "https://mcp.notion.com/mcp");
         assert_eq!(list[1].server_name(), "notion");
         assert!(!list[2].installable());
+        assert_eq!(list[1].title, "notion");
+        assert_eq!(short_name("com.canva.mcp/mcp"), "canva");
+    }
+
+    #[test]
+    fn a_server_at_an_address_takes_a_key_or_a_sign_in() {
+        let remote = |url: &str| json!([{"type":"streamable-http","url":url,"headers":[{"name":"Authorization","isSecret":true}]}]);
+        let json = json!({"servers":[
+            {"server":{"name":"io.github.github/github-mcp-server","remotes":remote("https://api.githubcopilot.com/mcp/")}},
+            {"server":{"name":"com.supabase/mcp","remotes":remote("https://mcp.supabase.com/mcp"),"packages":[
+                {"registryType":"npm","identifier":"s","version":"1","environmentVariables":[{"name":"TOKEN","isRequired":true}]}]}}]});
+        let list = parse_registry(&json);
+        assert!(list[0].env[0].required && list[0].env[0].secret);
+        let header = |typed: &str| list[0].config(&[("Authorization".into(), typed.into())]).unwrap()["headers"]["Authorization"].clone();
+        assert_eq!(header("ghp_x"), "Bearer ghp_x");
+        assert_eq!(header("${GITHUB_TOKEN}"), "Bearer ${GITHUB_TOKEN}");
+        assert_eq!(header("Basic abc"), "Basic abc");
+        // Its address, rather than the program that wants a key.
+        assert!(list[1].package.is_none() && !list[1].env[0].required);
+        let entry = list[1].config(&[("Authorization".into(), " ".into())]).unwrap();
+        assert!(signs_in(&entry) && entry.get("headers").is_none());
+        assert!(!signs_in(&list[0].config(&[("Authorization".into(), "k".into())]).unwrap()));
+        assert!(!signs_in(&json!({"command": "npx"})));
+    }
+
+    /// Pi connects to a server with no account, and gives up at once on one that never answers (network, and Pi installed):
+    /// `cargo test --lib live_sign_in -- --ignored`, alone.
+    #[test]
+    #[ignore]
+    fn live_sign_in() {
+        // SAFETY: run alone. Pi reads the tests' own folder, not the user's.
+        unsafe { std::env::set_var("PI_CODING_AGENT_DIR", config::agent_dir()) };
+        let (scope, stop) = (Scope::Everywhere, std::sync::atomic::AtomicBool::new(false));
+        for name in ["learn", "deaf"] {
+            remove_server(&scope, name).unwrap();
+        }
+        add_server(&scope, "learn", json!({"url": "https://learn.microsoft.com/api/mcp"})).unwrap();
+        let tools = sign_in(&scope, "learn", &stop).unwrap();
+        assert!(tools.ends_with("tools"), "{tools}");
+        let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        add_server(&scope, "deaf", json!({"url": format!("http://{}/mcp", deaf.local_addr().unwrap())})).unwrap();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| sign_in(&scope, "deaf", &stop));
+            let _pi = deaf.accept().unwrap();
+            let start = std::time::Instant::now();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(asked.join().unwrap(), Err("Stopped.".into()));
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        });
     }
 
     /// The catalogs, as they answer now (network): `cargo test --lib live_catalogs -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn live_catalogs() {
-        let featured = featured_mcp();
+        let start = std::time::Instant::now();
+        let featured = featured_mcp().unwrap();
+        println!("featured in {:.1?}", start.elapsed());
         println!("featured: {:?}", featured.iter().map(|e| (&e.id, e.config(&[]))).collect::<Vec<_>>());
-        assert_eq!(featured.len(), MCP_FEATURED.len());
+        assert_eq!(featured.len(), MCP_FEATURED.iter().map(|(_, servers)| servers.len()).sum::<usize>());
         let start = std::time::Instant::now();
         for (repo, skills) in SKILL_REPOS.iter().zip(together(&SKILL_REPOS, |r| repo_skills(r))) {
             let skills = skills.unwrap();

@@ -9,7 +9,8 @@ use pier::addons::{self, McpEntry, PackageEntry, Scope, SkillEntry};
 use pier::pi::config;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The three pages.
@@ -119,6 +120,8 @@ struct State {
     pictures: HashMap<String, Option<bool>>,
     /// What runs now (installing, removing), shown with a spinner.
     busy: Option<String>,
+    /// Gives up what runs now, when it can be: a sign-in the user left.
+    stop: Option<Arc<AtomicBool>>,
     /// What the last action said: true when it went well.
     said: Option<(bool, String)>,
     /// What was typed by hand to add, done: cleared from the page (kept when it failed, to put right).
@@ -157,6 +160,7 @@ fn run(ctx: &egui::Context, what: String, job: impl FnOnce() -> Result<String, S
         let result = job();
         with(|s| {
             s.busy = None;
+            s.stop = None;
             s.said = Some(match result {
                 Ok(m) => (true, m),
                 Err(e) => (false, e),
@@ -166,6 +170,26 @@ fn run(ctx: &egui::Context, what: String, job: impl FnOnce() -> Result<String, S
         });
         ctx.request_repaint();
     });
+}
+
+/// Adds a server, then connects to it when it is at an address: the browser opens where one signs in. For `run`.
+fn add_server(ctx: &egui::Context, scope: &Scope, name: &str, title: &str, entry: serde_json::Value) -> Result<String, String> {
+    let signs_in = addons::signs_in(&entry);
+    addons::add_server(scope, name, entry)?;
+    if !signs_in {
+        return Ok(format!("{title} added. New conversations connect to it."));
+    }
+    connect(ctx, scope, name, title).map_err(|e| format!("{title} is added, but not connected: {e} Its key, in Installed, tries again."))
+}
+
+fn connect(ctx: &egui::Context, scope: &Scope, name: &str, title: &str) -> Result<String, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    with(|s| {
+        s.busy = Some(format!("Connecting to {title}. If it asks you to sign in, your web browser opens…"));
+        s.stop = Some(stop.clone());
+    });
+    ctx.request_repaint();
+    addons::sign_in(scope, name, &stop).map(|tools| format!("{title} connected: {tools}. New conversations can use it."))
 }
 
 /// Whether Pi skips the files of the project in `folder`, looked at on a thread at most every 3 seconds.
@@ -246,7 +270,7 @@ fn catalog(ctx: &egui::Context, kind: Kind, query: &str) -> Answer {
         let q = key.1.clone();
         let mut unread = None;
         let answer = match kind {
-            Kind::Mcp if q.is_empty() => Ok(addons::featured_mcp().into_iter().map(Found::Mcp).collect()),
+            Kind::Mcp if q.is_empty() => addons::featured_mcp().map(|l| l.into_iter().map(Found::Mcp).collect()),
             Kind::Mcp => addons::search_mcp(&q).map(|l| l.into_iter().filter(McpEntry::installable).map(Found::Mcp).collect()),
             Kind::Skills => {
                 // A repository typed (owner/name) lists its skills; else the known repositories.
@@ -404,6 +428,11 @@ fn status(ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             style::spinning(ui, 14.0, t.dim);
             ui.label(RichText::new(what).color(t.dim));
+            if let Some(stop) = with(|s| s.stop.clone()).filter(|s| !s.load(Ordering::Relaxed))
+                && ui.add(style::button(ui, "Stop")).clicked()
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
         });
         ui.add_space(8.0);
     } else if let Some((ok, text)) = said {
@@ -425,6 +454,7 @@ fn list(ui: &mut egui::Ui, kind: Kind, v: &mut View) {
     let t = style::theme(ui);
     let scope = scope_of(&v.project);
     let ctx = ui.ctx().clone();
+    let mut sign_in: Vec<String> = Vec::new();
     let rows: Vec<(String, String, Option<bool>, String)> = match installed(kind, &scope) {
         // (name, detail, on, what Remove removes)
         Installed::Skills(list) => {
@@ -433,6 +463,9 @@ fn list(ui: &mut egui::Ui, kind: Kind, v: &mut View) {
         Installed::Servers(Ok(list)) => list
             .into_iter()
             .map(|s| {
+                if s.signs_in && s.enabled {
+                    sign_in.push(s.name.clone());
+                }
                 let what = if s.only_override {
                     "Installed for all projects. This switch is for this project only.".to_owned()
                 } else {
@@ -481,6 +514,13 @@ fn list(ui: &mut egui::Ui, kind: Kind, v: &mut View) {
                             }
                         } else if style::icon_button(ui, icons::TRASH, "Remove", false).clicked() {
                             v.removing = Some((scope.clone(), target.clone()));
+                        }
+                        if !removing
+                            && sign_in.contains(target)
+                            && style::icon_button(ui, icons::KEY, "Connect or sign in", false).clicked()
+                        {
+                            let (ctx, scope, name) = (ctx.clone(), scope.clone(), target.clone());
+                            run(&ctx.clone(), String::new(), move || connect(&ctx, &scope, &name, &name));
                         }
                         if let Some(mut now) = *on {
                             let was = now;
@@ -556,10 +596,13 @@ fn by_hand(ui: &mut egui::Ui, kind: Kind, v: &mut View, scope: &Scope) {
                     Some(entry) => {
                         let name = if v.typed_name.trim().is_empty() { guess_name(&typed) } else { v.typed_name.trim().to_owned() };
                         let scope = scope.clone();
-                        run(&ctx, format!("Adding {name}…"), move || {
-                            addons::add_server(&scope, &name, entry)?;
-                            with(|s| s.added = Some((kind, typed)));
-                            Ok(format!("{name} added. New conversations connect to it."))
+                        run(&ctx.clone(), format!("Adding {name}…"), move || {
+                            let done = add_server(&ctx, &scope, &name, &name, entry);
+                            // Kept in the fields when it could not be written, to put right.
+                            if addons::servers(&scope).is_ok_and(|l| l.iter().any(|s| s.name == name)) {
+                                with(|s| s.added = Some((kind, typed)));
+                            }
+                            done
                         });
                     }
                     None => with(|s| s.said = Some((false, "Type a command or an address.".into()))),
@@ -697,7 +740,8 @@ fn discover(ui: &mut egui::Ui, kind: Kind, v: &mut View) {
             ui.label(RichText::new("Nothing found.").color(t.dim));
         }
         Answer::Found(list, _) => {
-            if let Some(chosen) = found_rows(ui, &list) {
+            let chosen = if kind == Kind::Mcp && v.asked.is_empty() { featured(ui, &list) } else { found_rows(ui, &list) };
+            if let Some(chosen) = chosen {
                 v.install_here = v.project.is_some();
                 v.env = match &chosen {
                     Found::Mcp(m) => m.env.iter().map(|e| (e.name.clone(), String::new())).collect(),
@@ -709,6 +753,39 @@ fn discover(ui: &mut egui::Ui, kind: Kind, v: &mut View) {
     }
 }
 
+/// The servers shown before any search, by what they are for, on two columns where there is room; the one clicked.
+fn featured(ui: &mut egui::Ui, list: &[Found]) -> Option<Found> {
+    let t = style::theme(ui);
+    let mut chosen = None;
+    for (group, servers) in addons::MCP_FEATURED {
+        let here: Vec<&Found> =
+            servers.iter().filter_map(|(_, id, _)| list.iter().find(|f| matches!(f, Found::Mcp(m) if m.id == *id))).collect();
+        if here.is_empty() {
+            continue;
+        }
+        ui.label(RichText::new(group).small().color(t.dim));
+        ui.add_space(2.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(32.0, 0.0);
+            let columns = if ui.available_width() > 680.0 { 2 } else { 1 };
+            ui.columns(columns, |columns| {
+                let n = columns.len();
+                for (i, found) in here.into_iter().enumerate() {
+                    let ui = &mut columns[i % n];
+                    if i >= n {
+                        style::hairline(ui);
+                    }
+                    if found_row(ui, found, false).clicked() {
+                        chosen = Some(found.clone());
+                    }
+                }
+            });
+        });
+        ui.add_space(18.0);
+    }
+    chosen
+}
+
 /// What was found, a row each; the one clicked.
 fn found_rows(ui: &mut egui::Ui, list: &[Found]) -> Option<Found> {
     let mut chosen = None;
@@ -718,7 +795,7 @@ fn found_rows(ui: &mut egui::Ui, list: &[Found]) -> Option<Found> {
             if i > 0 {
                 style::hairline(ui);
             }
-            if found_row(ui, found).clicked() {
+            if found_row(ui, found, true).clicked() {
                 chosen = Some(found.clone());
             }
         }
@@ -726,8 +803,8 @@ fn found_rows(ui: &mut egui::Ui, list: &[Found]) -> Option<Found> {
     chosen
 }
 
-/// One of them: its picture (else its kind's icon), its name with its source after it, a line of what it does.
-fn found_row(ui: &mut egui::Ui, found: &Found) -> egui::Response {
+/// One of them: its picture (else its kind's icon), its name with its source after it (`source`), a line of what it does.
+fn found_row(ui: &mut egui::Ui, found: &Found, source: bool) -> egui::Response {
     let t = style::theme(ui);
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -752,7 +829,7 @@ fn found_row(ui: &mut egui::Ui, found: &Found) -> egui::Response {
     let after = left + title.size().x.min(room) + 10.0;
     let base = top + style::baseline(&title);
     ui.painter().galley(egui::pos2(left, top), title, t.fg);
-    if rect.right() - after > 60.0 {
+    if source && rect.right() - after > 60.0 {
         let source = style::faded(ui, &found.source(), small.clone(), t.dim, rect.right() - after);
         ui.painter().galley(egui::pos2(after, base - style::baseline(&source)), source, t.dim);
     }
@@ -815,7 +892,9 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
         Found::Mcp(m) if m.package.is_some() => {
             "This server is a program that runs on your computer, started by Pi. Its tools still ask before they run."
         }
-        Found::Mcp(_) => "This server runs on the internet: what Pi gives its tools is sent there. They still ask first.",
+        Found::Mcp(_) => {
+            "This server runs on the internet: what Pi gives its tools is sent there. They still ask first. If it needs an account, your web browser opens to sign in."
+        }
         Found::Package(_) => {
             "A package's extensions are code that runs with your rights in every conversation. Install only what you trust."
         }
@@ -874,9 +953,16 @@ fn sheet(ui: &mut egui::Ui, v: &mut View, found: &Found, folders: &[PathBuf]) {
                         ui.set_min_width(180.0);
                         ui.add(egui::Label::new(RichText::new(name.as_str()).small()).truncate());
                     });
+                    let hint = match var {
+                        Some(e) if e.required => "required",
+                        Some(e) if m.remote.is_some() && m.package.is_none() && e.name.eq_ignore_ascii_case("authorization") => {
+                            "or sign in: leave empty"
+                        }
+                        _ => "optional",
+                    };
                     let field = egui::TextEdit::singleline(value)
                         .password(var.is_some_and(|e| e.secret) || pier::diag::names_secret(name))
-                        .hint_text(if var.is_some_and(|e| e.required) { "required" } else { "optional" });
+                        .hint_text(hint);
                     ui.add(field);
                 });
                 if let Some(e) = var.filter(|e| !e.description.is_empty()) {
@@ -971,11 +1057,12 @@ fn install_found(ctx: &egui::Context, found: Found, scope: Scope, env: Vec<(Stri
         Scope::Project(f) => format!("in {}", super::folder_name(f)),
     };
     let name = found.title().to_owned();
+    let shown = ctx.clone();
     run(ctx, format!("Installing {name}…"), move || match found {
         Found::Skill(s) => addons::install_skill(&scope, &s).map(|_| format!("{name} installed {place}. New conversations can use it.")),
         Found::Mcp(m) => {
             let entry = m.config(&env).ok_or("Pier cannot start this server")?;
-            addons::add_server(&scope, &m.server_name(), entry).map(|()| format!("{name} added {place}. New conversations connect to it."))
+            add_server(&shown, &scope, &m.server_name(), &name, entry)
         }
         Found::Package(p) => addons::package_command(&scope, true, &format!("npm:{}", p.name))
             .map(|()| format!("{name} installed {place}. New conversations load it.")),
@@ -1002,7 +1089,10 @@ pub fn preset(ctx: &egui::Context, kind: Kind, entries: Vec<McpEntry>, sheet: bo
         _ => Vec::new(),
     };
     let v = View { discover: true, sheet: sheet.then(|| found[0].clone()), env, ..Default::default() };
-    with(|s| s.answers.insert((kind, String::new()), Answer::Found(found, None)));
+    with(|s| {
+        s.answers.insert((kind, String::new()), Answer::Found(found, None));
+        s.pictures.clear(); // handed to another window's context
+    });
     ctx.data_mut(|d| d.insert_temp(view_id(kind), v));
 }
 
@@ -1042,7 +1132,11 @@ mod tests {
         let project = |name: &str| {
             let folder = std::env::temp_dir().join(format!("pier-addons-{name}-{}", std::process::id()));
             std::fs::create_dir_all(folder.join(".pi")).unwrap();
-            std::fs::write(folder.join(".pi/mcp.json"), r#"{"mcpServers":{"docs":{"command":"npx"}}}"#).unwrap();
+            std::fs::write(
+                folder.join(".pi/mcp.json"),
+                r#"{"mcpServers":{"docs":{"command":"npx"},"web":{"url":"https://a.example/mcp"}}}"#,
+            )
+            .unwrap();
             folder
         };
         let v = std::rc::Rc::new(std::cell::RefCell::new(View { project: Some(project("one")), ..Default::default() }));
@@ -1054,7 +1148,9 @@ mod tests {
             list(ui, Kind::Mcp, &mut shown.borrow_mut());
         });
         h.run_steps(3);
-        h.get_by_label("Remove").click();
+        // Only the one at an address is signed in to.
+        assert_eq!(h.query_all_by_label("Connect or sign in").count(), 1);
+        h.query_all_by_label("Remove").next().unwrap().click();
         h.run_steps(3);
         assert!(h.query_by_label("Keep").is_some());
         v.borrow_mut().project = Some(project("two"));

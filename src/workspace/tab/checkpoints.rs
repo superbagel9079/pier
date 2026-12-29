@@ -104,9 +104,9 @@ impl Tab {
         }
         // The run is over: what Pi did to documents, whatever it did it with. The checkpoint stays: an extension may
         // start Pi again with no message, and what it does is then of the same one.
-        if std::mem::take(&mut self.t.run_over)
-            && let Some((from, over)) = &mut self.ran_from
-        {
+        let run_over = std::mem::take(&mut self.t.run_over);
+        self.check.run_over |= run_over;
+        if run_over && let Some((from, over)) = &mut self.ran_from {
             *over = true;
             let from = from.clone();
             let message = self.checkpoints_by_message().iter().find(|(_, id)| **id == from).map(|(i, _)| *i);
@@ -124,6 +124,7 @@ impl Tab {
             self.t.error("Not forked: wait until the run ends.");
             return;
         }
+        self.check = Default::default();
         match (restore, &self.checkpoints) {
             (Some(_), _) if self.folder_busy_elsewhere => {
                 self.t.error("Not forked: another tab on this folder is running.");
@@ -215,6 +216,7 @@ impl Tab {
                     e.documents = documents;
                 }
             }
+            Done::Moved(moved) => self.files_moved(moved),
             Done::Files(Err(e)) => self.t.notice(format!("File list unavailable for @: {e}")),
             Done::Snapshot(result) => {
                 // Stop may have taken the message back meanwhile: the checkpoint then belongs to no message.
@@ -245,6 +247,7 @@ impl Tab {
             }
             Done::Restored { to, undo, result } => {
                 self.restoring = false;
+                self.check = Default::default(); // of files no longer there
                 if let Ok(undo) = &undo {
                     saved(&mut self.t, undo, "Files before the restore", None);
                 }

@@ -68,6 +68,10 @@ pub enum Record {
         #[serde(skip_serializing_if = "Option::is_none")]
         from: Option<PathBuf>,
     },
+    /// The project's check ran after Pi's changes: `passed`, `failed`, or `unknown` when it could not tell.
+    Checked {
+        outcome: &'static str,
+    },
     PiExited,
     /// The user closed the tab, which stops its Pi.
     TabClosed,

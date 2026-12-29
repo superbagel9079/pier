@@ -33,6 +33,8 @@ struct Heights {
     scrolled_up: bool,
     /// How far down it was scrolled when last drawn.
     offset: f32,
+    /// How tall what shows after the last entry was: the project's check.
+    under: f32,
     going: Option<Goal>,
     /// The message chosen in the list of the user's, until the conversation is scrolled: near the end, it cannot come up
     /// to the top.
@@ -408,6 +410,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             cut.as_ref().and_then(|c| c.part(i, height)).map_or(if places[i] == Place::Hidden { 0.0 } else { height }, |(_, seen)| seen)
         };
         let mut toggled = None;
+        let mut check = None;
         // Copy under the last answer of each run, once Pi is done with it.
         act.answer_ends = runs
             .iter()
@@ -442,7 +445,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
             let mut asked = tops.iter().enumerate().filter(|(i, _)| entries[*i].kind == Kind::User).map(|(i, y)| (i, y - TOP));
             let to_entry = |(entry, _)| Goal { entry, below: TOP };
             // A point too far: egui stops at the end itself, and sticks to it.
-            let end = heights.scrolled_up.then_some(Goal { entry: usize::MAX, below: view - BOTTOM - 1.0 });
+            let end = heights.scrolled_up.then_some(Goal { entry: usize::MAX, below: view - BOTTOM - heights.under - 1.0 });
             heights.going = match to {
                 Go::Entry(entry) => Some(Goal { entry, below: TOP }),
                 Go::End => end,
@@ -540,6 +543,9 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
                         i += 1;
                     }
                     ui.add_space((i..entries.len()).map(|i| seen(i, heights.rows[i])).sum());
+                    let top = ui.cursor().top();
+                    check = super::check_view::under(ui, tab);
+                    heights.under = ui.cursor().top() - top;
                     // What the run is doing shows above the composer (composer.rs), always in sight.
                     // The pending approval is pinned above the composer (approvals.rs), not drawn here.
                     // Air between the last line and the composer, scrolled to the bottom.
@@ -625,6 +631,12 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
         });
         let retry = act.retry;
         drop(checkpoints);
+        match check {
+            Some(super::check_view::Pick::Stop) => tab.stop_check(),
+            Some(super::check_view::Pick::Mend) => tab.mend_again(),
+            Some(super::check_view::Pick::Again) => tab.check_again(),
+            None => {}
+        }
         if let Some(id) = restore {
             tab.restore(&id);
         }
@@ -764,7 +776,7 @@ fn line_rect(ui: &egui::Ui, text: egui::Rect) -> egui::Rect {
 }
 
 /// A section that opens and closes when its header text is clicked; the open state lives in egui's memory.
-fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn fold(ui: &mut egui::Ui, id: egui::Id, header: impl Into<egui::WidgetText>, body: impl FnOnce(&mut egui::Ui)) {
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     if fold_header(ui, id.with("head"), open, 12.0, header, true).clicked() {
         open = !open;
@@ -923,7 +935,7 @@ fn in_step_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 const ARG_LINES: usize = 24;
 
 /// Text as it was written or printed, on a faint block.
-fn block(ui: &mut egui::Ui, text: String) {
+pub(super) fn block(ui: &mut egui::Ui, text: String) {
     let t = style::theme(ui);
     egui::Frame::new()
         .fill(t.wash(0.05))
@@ -1125,6 +1137,11 @@ fn run_end(entries: &[Entry], run: &Run) -> RunEnd {
     end
 }
 
+/// "42 s", "1 min 12 s".
+pub(super) fn seconds(s: u64) -> String {
+    if s < 60 { format!("{s} s") } else { format!("{} min {:02} s", s / 60, s % 60) }
+}
+
 /// In the line under a run's last answer, when it changed files: "2 files +24 −6 · 1 min 12 s", Show changes and Undo.
 fn run_end_line(ui: &mut egui::Ui, end: &RunEnd, act: &mut Actions) {
     let t = style::theme(ui);
@@ -1136,9 +1153,7 @@ fn run_end_line(ui: &mut egui::Ui, end: &RunEnd, act: &mut Actions) {
         super::review::append_counts(ui, &mut job, 8.0, end.added, end.removed);
     }
     if let Some(took) = end.took {
-        let s = took.as_secs();
-        let time = if s < 60 { format!("· {s} s") } else { format!("· {} min {:02} s", s / 60, s % 60) };
-        job.append(&time, 8.0, egui::TextFormat::simple(small, t.dim));
+        job.append(&format!("· {}", seconds(took.as_secs())), 8.0, egui::TextFormat::simple(small, t.dim));
     }
     style::quiet(ui);
     // 14 points between two words of the line, a button's own padding counted.
@@ -1383,6 +1398,10 @@ fn asked_title(e: &Entry) -> String {
 
 /// Your words on the right, in a tinted bubble as wide as they are, at most most of the column.
 fn user_message(ui: &mut egui::Ui, i: usize, e: &Entry, act: &mut Actions) {
+    if let Some((command, said)) = pier::workspace::check::failed_check(&e.text) {
+        super::check_view::told(ui, step_id(act.tab_id, i), command, said);
+        return pi_header(ui);
+    }
     ui.add_space(14.0);
     let checkpoint = act.checkpoints.get(&i).copied();
     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {

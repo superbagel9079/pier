@@ -192,13 +192,14 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
             }
         });
     });
-    if look != before {
-        projects.set_look(look);
-    }
 
     style::section(ui, "How Pi works here", true);
     ui.add_space(6.0);
     super::addons_page::trust_line(ui, folder);
+    check(ui, &mut look);
+    if look != before {
+        projects.set_look(look);
+    }
     instructions(ui, &files(folder), "this project");
 
     ui.add_space(26.0);
@@ -239,6 +240,35 @@ fn project(ui: &mut egui::Ui, ws: &Workspace, projects: &mut Projects, folder: &
         });
     });
     action
+}
+
+/// The command run after Pi's changes. Kept once saved only: half typed, it could be run.
+fn check(ui: &mut egui::Ui, look: &mut Look) {
+    let t = style::theme(ui);
+    let id = egui::Id::NULL.with(("project check", &look.folder));
+    let help = "When Pi has changed files and is done, Pier runs this command here, without asking. If it fails, Pi gets what it \
+                printed and fixes it, twice at most. Empty: no check.";
+    let likely = pier::find::likely(&look.folder);
+    let hint = format!("For example {}", if likely.is_empty() { "npm test" } else { likely });
+    line(ui, "Check after changes", help, |ui| {
+        let kept = look.check.clone().unwrap_or_default();
+        let mut typed = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| kept.clone());
+        let field = egui::TextEdit::singleline(&mut typed)
+            .hint_text(hint)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(200.0)
+            .background_color(t.wash(0.06))
+            .margin(egui::vec2(8.0, 6.0));
+        let field = ui.add(field);
+        let changed = typed.trim() != kept;
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if changed && (ui.add(style::primary(ui, "Save")).clicked() || enter) {
+            look.check = Some(typed.trim().to_owned()).filter(|c| !c.is_empty());
+            ui.data_mut(|d| d.remove::<String>(id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(id, typed));
+        }
+    });
 }
 
 /// What the mark shows: its first letter, one of the icons, or a picture of the user's. All drawn the same size.

@@ -115,7 +115,7 @@ fn project_excludes(work: &Path) -> Result<Option<String>, String> {
 }
 
 /// The folder a `.git` keeps `info` in: itself, or for a linked worktree (where it is a file) the main repository's.
-fn common_dir(dot_git: &Path) -> PathBuf {
+pub(crate) fn common_dir(dot_git: &Path) -> PathBuf {
     let Ok(link) = std::fs::read_to_string(dot_git) else { return dot_git.to_path_buf() };
     let own = dot_git.with_file_name("").join(link.trim().trim_start_matches("gitdir:").trim());
     match std::fs::read_to_string(own.join("commondir")) {
@@ -268,13 +268,13 @@ impl Repo {
         Ok(out.split(|b| *b == 0).filter_map(read).collect())
     }
 
-    /// Whether a document changed since checkpoint `from`.
-    fn documents_moved(&self, from: &str) -> Result<bool, String> {
+    /// Whether a file changed since checkpoint `from`, of those `counts` says yes to.
+    fn moved(&self, from: &str, counts: impl Fn(&[u8]) -> bool) -> Result<bool, String> {
         self.init()?;
         // Since the last checkpoint, then from `from` to it: another message may have been sent meanwhile.
         let now = self.git(&["ls-files", "-z", "--modified", "--others", "--exclude-standard"], None)?;
         let before = self.git(&["diff", "--cached", "--name-only", "-z", from], None)?;
-        Ok([now, before].iter().flat_map(|list| list.split(|b| *b == 0)).any(is_document))
+        Ok([now, before].iter().flat_map(|list| list.split(|b| *b == 0)).any(|f| !f.is_empty() && counts(f)))
     }
 
     /// The documents made or changed from checkpoint `a` to `b`.
@@ -665,7 +665,9 @@ pub enum Job {
         sent_at: Option<u64>,
         from: String,
     },
-    /// The same for the runs of a conversation opened again: their messages' times and checkpoints.
+    /// Whether any file changed since this checkpoint.
+    Moved(String),
+    /// As `Ran`, for the runs of a conversation opened again: their messages' times and checkpoints.
     Documents(Vec<(u64, String)>),
     /// List the folder's files, for `@` mentions.
     ListFiles,
@@ -685,6 +687,7 @@ pub enum Done {
     Points(HashMap<u64, String>),
     /// The documents a run changed, and the checkpoint before it.
     Documents(String, Vec<Reworked>),
+    Moved(bool),
     Files(Result<Vec<String>, String>),
 }
 
@@ -744,7 +747,7 @@ impl Worker {
                     }
                     Job::Points => Done::Points(repo.points(BEFORE)),
                     Job::Ran { sent_at, from } => {
-                        if repo.documents_moved(&from).unwrap_or(false)
+                        if repo.moved(&from, is_document).unwrap_or(false)
                             // Not `snapshot`: refused, it would refuse the next message's too for a while.
                             && let Ok(now) = repo.snapshot()
                         {
@@ -755,6 +758,8 @@ impl Worker {
                         }
                         continue;
                     }
+                    // Not known, taken for yes.
+                    Job::Moved(from) => Done::Moved(repo.moved(&from, |_| true).unwrap_or(true)),
                     Job::Documents(messages) => {
                         let mut after = repo.points(AFTER);
                         let runs: Vec<_> = messages.into_iter().filter_map(|(at, from)| Some((from, after.remove(&at)?))).collect();

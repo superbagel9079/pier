@@ -36,6 +36,8 @@ In a new conversation, the mode is **Supervised**: every tool that writes or run
 | Call [agents](models-and-agents.md) | Yes |
 | Ask you to sign in to a code host | Yes, with its own card (see [Git](git.md#pi-asks-you-to-sign-in)) |
 
+Pier itself runs one command without asking: the [check](projects.md#check-after-changes) you wrote for the project, if you wrote one. It can run code that Pi has just written.
+
 A tool passes without asking only when it is the real one. If an extension replaces Pi's `read` with its own version, that version asks.
 
 Reads never ask, even outside the project folder. See [the limits](#what-this-protects-against-and-what-it-does-not).

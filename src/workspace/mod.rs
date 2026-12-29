@@ -5,6 +5,7 @@ mod browser;
 mod tab;
 
 pub use browser::{Browser, Listed};
+pub use tab::check;
 pub use tab::{Launch, NAME_MAX, Tab};
 
 use crate::archive::Archive;
@@ -245,6 +246,7 @@ impl Workspace {
             let mine = worker(tab);
             let shared = |other: &Option<*const Worker>, folder: &Path| (mine.is_some() && *other == mine) || overlap(folder, &tab.folder);
             tab.folder_busy_elsewhere = busy.iter().any(|(id, other, folder)| *id != tab.id && shared(other, folder));
+            tab.step_check(crate::projects::check_of);
         }
         self.browser.poll();
     }
@@ -283,7 +285,7 @@ impl Workspace {
 
     /// Some conversation goes on by itself: one that only waits for the user does not keep the PC awake.
     pub fn any_at_work(&self) -> bool {
-        self.tabs.iter().any(|t| t.t.works())
+        self.tabs.iter().any(|t| t.t.works() || t.checking())
     }
 
     /// Some request is refused by itself when its time is over.
@@ -306,6 +308,10 @@ impl Workspace {
     pub fn attention(&mut self, focused: bool) -> Option<(Attention, usize)> {
         let mut strongest: Option<(Attention, usize)> = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
+            // Told once, with what the check says.
+            if tab.checking() {
+                continue;
+            }
             let in_sight = focused && i == self.active;
             let why = tab.t.state.attention(tab.seen).filter(|_| !in_sight);
             if let Some(why) = why
@@ -336,7 +342,7 @@ impl Workspace {
 }
 
 /// A poisoned lock only means a thread panicked while holding it; the data itself is still usable.
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 

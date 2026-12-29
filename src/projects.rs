@@ -50,11 +50,14 @@ pub struct Look {
     /// A picture of the user's, over the icon and the colour: a file in `pictures()`, as `import_picture` made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
+    /// The command that tells whether the project works, run when Pi has changed files; off without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 impl Look {
     fn is_plain(&self) -> bool {
-        self.name.is_none() && self.icon.is_none() && self.color.is_none() && self.picture.is_none()
+        self.name.is_none() && self.icon.is_none() && self.color.is_none() && self.picture.is_none() && self.check.is_none()
     }
 
     /// Its picture's file, when it has one.
@@ -111,6 +114,16 @@ pub fn look_of(folder: &Path) -> Option<Look> {
         let _ = Projects::load(path());
     }
     LOOKS.read().ok()?.iter().find(|l| same(&l.folder, folder)).cloned()
+}
+
+/// The command that checks the project at `folder`; for a copy Pi works in apart (a git worktree), its project's.
+pub fn check_of(folder: &Path) -> Option<String> {
+    let own = |folder: &Path| look_of(folder)?.check;
+    own(folder).or_else(|| {
+        let git = std::fs::canonicalize(crate::checkpoint::common_dir(&folder.join(".git"))).ok()?;
+        let project = git.parent()?.to_string_lossy();
+        own(Path::new(project.trim_start_matches(r"\\?\")))
+    })
 }
 
 fn publish(looks: &[Look]) {
@@ -235,6 +248,11 @@ impl Projects {
         });
     }
 
+    /// This list's own look for `folder` (`look_of`: the last list read, whichever).
+    pub fn look(&self, folder: &Path) -> Option<&Look> {
+        self.stored.looks.iter().find(|l| same(&l.folder, folder))
+    }
+
     /// Gives `look.folder` that look (a plain one takes its own away).
     pub fn set_look(&mut self, look: Look) {
         self.change(|s| {
@@ -345,12 +363,24 @@ mod tests {
             icon: Some("code".into()),
             color: Some([1, 2, 3]),
             picture: None,
+            check: Some("npm test".into()),
         });
         p.forget(&folder);
         let p = Projects::load(file.clone());
         assert!(p.stored.order.is_empty(), "out of the list");
         assert_eq!(look_of(Path::new("c:/WORK/looks-test/")).and_then(|l| l.color), Some([1, 2, 3]), "kept, found whatever the case");
+        assert_eq!(check_of(&folder).as_deref(), Some("npm test"));
+        let copy = std::env::temp_dir().join(format!("pier-look-copy-{}", std::process::id()));
+        let project = copy.join("project");
+        std::fs::create_dir_all(project.join(".git/worktrees/one")).unwrap();
+        std::fs::create_dir_all(copy.join("one")).unwrap();
+        std::fs::write(project.join(".git/worktrees/one/commondir"), "../..\n").unwrap();
+        std::fs::write(copy.join("one/.git"), format!("gitdir: {}\n", project.join(".git/worktrees/one").display())).unwrap();
+        let real = std::fs::canonicalize(&project).unwrap().to_string_lossy().trim_start_matches(r"\\?\").into();
         let mut p = p;
+        p.set_look(Look { folder: real, check: Some("go test".into()), ..Look::default() });
+        assert_eq!(check_of(&copy.join("one")).as_deref(), Some("go test"), "a copy is checked as its project");
+        std::fs::remove_dir_all(&copy).unwrap();
         p.set_look(Look { folder: folder.clone(), ..Look::default() });
         assert!(look_of(&folder).is_none(), "a plain look is no look");
         let _ = std::fs::remove_file(&file);

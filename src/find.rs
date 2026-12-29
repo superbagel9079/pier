@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A command that takes longer waits for something nobody will give it.
-const LONGEST: Duration = Duration::from_secs(600);
+pub(crate) const LONGEST: Duration = Duration::from_secs(600);
 /// Of what git ignores, copied at most: dependencies, not data.
 const COPIED: u64 = 3 * 1024 * 1024 * 1024;
 /// What a command makes again by itself, left out of the copy.
@@ -226,7 +226,9 @@ impl Run {
             if source.is_symlink() {
                 // Made again below.
             } else if source.is_dir() {
-                self.wait(copy_folder(&source, &target), &room.at.join("copied"), |child, _| Ok(child.is_some().then_some(true)))?;
+                wait(&self.stop, &mut copy_folder(&source, &target), &room.at.join("copied"), |child, _| {
+                    Ok(child.is_some().then_some(true))
+                })?;
             } else {
                 let _ = std::fs::copy(&source, &target); // held by another program: the command says what it misses
             }
@@ -257,7 +259,9 @@ impl Run {
         if !made.is_empty() {
             let file = room.at.join("links.cmd");
             std::fs::write(&file, script).map_err(|e| e.to_string())?;
-            self.wait(shell(&format!("\"{}\"", file.display())), &room.at.join("copied"), |child, _| Ok(child.is_some().then_some(true)))?;
+            wait(&self.stop, &mut shell(&format!("\"{}\"", file.display())), &room.at.join("copied"), |child, _| {
+                Ok(child.is_some().then_some(true))
+            })?;
         }
         missing.extend(made.into_iter().filter(|(_, place)| !place.is_symlink()).map(|(name, _)| name.display().to_string()));
         Ok(missing)
@@ -267,8 +271,6 @@ impl Run {
     fn works(&self, room: &Room) -> Result<bool, String> {
         let mut cmd = shell(&self.how.command);
         cmd.current_dir(room.repo.work());
-        // Set, or a test program goes on watching the files; but not "true", which makes some builds fail for a warning.
-        cmd.env("CI", "false").env("NO_COLOR", "1");
         // Python: the code of this copy before that of the project, where an installed package points to it; and nothing
         // compiled from the files of another try.
         let path = std::env::join_paths([room.repo.work().join("src"), room.repo.work().to_path_buf()]).map_err(|e| e.to_string())?;
@@ -276,7 +278,7 @@ impl Run {
         let output = room.at.join("output");
         let began = Instant::now();
         let mut told = Instant::now();
-        let works = self.wait(cmd, &output, |ended, last| {
+        let works = wait(&self.stop, unattended(&mut cmd), &output, |ended, last| {
             if last || told.elapsed() > Duration::from_millis(300) {
                 told = Instant::now();
                 let bytes = std::fs::read(&output).unwrap_or_default();
@@ -292,47 +294,57 @@ impl Run {
                 return Ok(self.sees.try_recv().ok());
             }
             if ended.is_none() && began.elapsed() > LONGEST {
-                return Err(format!("the command did not end after {} minutes", LONGEST.as_secs() / 60));
+                return Err(too_long());
             }
             Ok(ended)
         });
         self.tell(|p| p.running = false);
         works
     }
+}
 
-    /// Runs `cmd`, what it says going to `output`, until `over` gives an answer: asked again and again with whether it
-    /// ended, and how (`true`: well). What it started ends with it.
-    fn wait(
-        &self,
-        mut cmd: std::process::Command,
-        output: &Path,
-        mut over: impl FnMut(Option<bool>, bool) -> Result<Option<bool>, String>,
-    ) -> Result<bool, String> {
-        let file = std::fs::File::create(output).map_err(|e| format!("cannot write what the command says: {e}"))?;
-        let errors = file.try_clone().map_err(|e| e.to_string())?;
-        cmd.stdin(Stdio::null()).stdout(file).stderr(errors);
-        #[cfg(windows)]
-        let job = crate::pi::process::Job::new().map_err(|e| e.to_string())?;
-        let mut child = cmd.spawn().map_err(|e| format!("cannot run it: {e}"))?;
-        #[cfg(windows)]
-        let _ = job.assign(&child); // one that has ended already cannot be
-        let answer = loop {
-            if self.stop.load(Ordering::Relaxed) {
-                break Err("stopped".into());
-            }
-            let ended = child.try_wait().map_err(|e| e.to_string())?.map(|status| status.success());
-            match over(ended, ended.is_some()) {
-                Ok(None) => std::thread::sleep(Duration::from_millis(30)),
-                Ok(Some(answer)) => break Ok(answer),
-                Err(e) => break Err(e),
-            }
-        };
-        #[cfg(windows)]
-        drop(job);
-        let _ = child.kill();
-        let _ = child.wait();
-        answer
-    }
+/// Set for a command nobody attends to.
+pub(crate) fn unattended(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    // Set, or a test program goes on watching the files; but not "true", which makes some builds fail for a warning.
+    cmd.env("CI", "false").env("NO_COLOR", "1")
+}
+
+pub(crate) fn too_long() -> String {
+    format!("the command did not end after {} minutes", LONGEST.as_secs() / 60)
+}
+
+/// Runs `cmd`, what it says going to `output`, until `over` gives an answer: asked again and again with whether it
+/// ended, and how (`true`: well); or until `stop`. What it started ends with it.
+pub(crate) fn wait(
+    stop: &AtomicBool,
+    cmd: &mut std::process::Command,
+    output: &Path,
+    mut over: impl FnMut(Option<bool>, bool) -> Result<Option<bool>, String>,
+) -> Result<bool, String> {
+    let file = std::fs::File::create(output).map_err(|e| format!("cannot write what the command says: {e}"))?;
+    let errors = file.try_clone().map_err(|e| e.to_string())?;
+    cmd.stdin(Stdio::null()).stdout(file).stderr(errors);
+    #[cfg(windows)]
+    let job = crate::pi::process::Job::new().map_err(|e| e.to_string())?;
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run it: {e}"))?;
+    #[cfg(windows)]
+    let _ = job.assign(&child); // one that has ended already cannot be
+    let answer = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Err("stopped".into());
+        }
+        let ended = child.try_wait().map_err(|e| e.to_string())?.map(|status| status.success());
+        match over(ended, ended.is_some()) {
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Ok(Some(answer)) => break Ok(answer),
+            Err(e) => break Err(e),
+        }
+    };
+    #[cfg(windows)]
+    drop(job);
+    let _ = child.kill();
+    let _ = child.wait();
+    answer
 }
 
 /// The different states of the files, first to last: each with the message after which they changed (its place in `ids`).
@@ -493,7 +505,7 @@ fn behind(cmd: &mut std::process::Command) {
 }
 
 #[cfg(windows)]
-fn shell(command: &str) -> std::process::Command {
+pub(crate) fn shell(command: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = quiet_command("cmd");
     // As typed: `cmd` has its own way with quotes.
@@ -512,7 +524,7 @@ fn copy_folder(from: &Path, to: &Path) -> std::process::Command {
 }
 
 #[cfg(not(windows))]
-fn shell(command: &str) -> std::process::Command {
+pub(crate) fn shell(command: &str) -> std::process::Command {
     let mut cmd = quiet_command("sh");
     cmd.args(["-c", command]);
     cmd

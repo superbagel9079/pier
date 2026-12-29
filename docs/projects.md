@@ -7,6 +7,7 @@ A project is a folder that Pi works in. This page explains how to add, arrange a
 - [The list of projects](#the-list-of-projects)
 - [Name, icon and colour](#name-icon-and-colour)
 - [Tell Pi how to work](#tell-pi-how-to-work)
+- [Check after changes](#check-after-changes)
 - [Trust](#trust)
 - [Remove a project](#remove-a-project)
 - [Where this is kept](#where-this-is-kept)
@@ -135,6 +136,46 @@ Which instructions file Pier edits:
 - Pier asks about text you did not save before it closes.
 - These are instructions, not locks. Pi follows them most of the time. To prevent something, use [approvals](approvals.md).
 
+## Check after changes
+
+Pi can say that it is done when the project no longer works. Give the project a command that tells, such as its tests, and Pier runs it by itself each time Pi has changed files. The check uses no tokens. Only a repair does.
+
+It is off until you write a command.
+
+1. In the left column, right-click the project and choose **Edit project…**.
+2. Under **How Pi works here**, write the command in **Check after changes**, for example `cargo test` or `npm test`.
+3. Click **Save**, or press Enter.
+
+To turn it off, empty the field and save.
+
+### What happens
+
+1. Pi is done, and files changed since your message. Pier runs the command in the project's folder. **Pier checks the project** shows under the answer, with **Stop**.
+2. The command ends with exit code 0: **Checked: … passed**. Pi is told nothing.
+3. It ends with another code: Pier sends Pi the end of what it printed (60 lines or 3000 bytes at most) and asks it to fix what it broke. The conversation shows **Check failed: … Pier asked Pi to fix it.** Click the line to read what Pi was given. Then the check runs again.
+4. Pier asks **twice at most** for one message of yours. If the check still fails, it stops there and shows the end of the output, with **Ask Pi to fix it** and **Check again**.
+
+What you asked still holds during a repair. If you told Pi not to touch the tests and the repair needs it, Pi is told to change nothing and say what is needed. It is an instruction to the model, not a lock: the [mode](approvals.md#modes) decides what Pi can do without asking.
+
+If Pi changes nothing, Pier does not check the same files again.
+
+Pier calls you back once the check is over, not before. The notification says whether it passed.
+
+### Good to know
+
+- **Pier does not ask before it runs this command**, in any mode: you wrote it yourself. It runs in the project's real folder, with the rights of your account. It also runs what Pi has just written, such as a test, even if you would have refused Pi that command. Do not use a command that deploys, sends mail or changes real data.
+- What Pi does to fix the project asks as usual, by the [mode](approvals.md#modes).
+- When no file changed, or in **Plan**, there is no check. Files that git ignores do not count.
+- After **Stop** or an error, there is no check: it comes after Pi's next run.
+- If you write to Pi during a check, the check stops, and starts again when Pi is done.
+- While another conversation works in the same folder, the check waits.
+- The command has 10 minutes. Beyond that Pier says **Not checked**, and tells Pi nothing.
+- It runs through `cmd`, without a window, at a lower priority, and cannot ask you anything. Pier sets `CI=false` and `NO_COLOR=1`.
+- In a [separate copy](git.md#work-in-a-separate-copy) of the project, Pier uses the project's command. The copy has no `node_modules` and no other file git ignores until something puts them there.
+- Without git on the computer, Pier cannot see which files changed. It then checks after each run where Pi used more than its reading tools.
+
+To find what broke a project some messages ago, use [Find what broke it](restore-points.md#find-what-broke-it).
+
 ## Trust
 
 A project can contain settings for Pi in a folder named `.pi`: extensions, skills, MCP servers, prompt files, agents. In a project that comes from someone else, those files are theirs. Pi skips them until you trust the project.
@@ -164,13 +205,13 @@ Removing a project takes it off Pier's list. **It deletes nothing**: the files, 
 
 You can also use **Remove** at the bottom of the project's page. It asks once more.
 
-To bring the project back, open its folder again. Its name, icon, colour and conversations come back with it. Its pinned conversations are no longer pinned.
+To bring the project back, open its folder again. Its name, icon, colour, check and conversations come back with it. Its pinned conversations are no longer pinned.
 
 ## Where this is kept
 
 | File | What it holds |
 | --- | --- |
-| `%APPDATA%\pier\projects.json` | The order of the projects, their names, icons and colours, and the pinned conversations. |
+| `%APPDATA%\pier\projects.json` | The order of the projects, their names, icons, colours and checks, and the pinned conversations. |
 | `%APPDATA%\pier\project-pictures\` | Copies of the pictures you chose. |
 | `%APPDATA%\pier\recent.json` | The last folders you opened, 40 at most. Pier shows 10 of them. |
 | `%APPDATA%\pier\no-folder\` | Where Pi works for **No folder** conversations. |

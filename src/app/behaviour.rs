@@ -766,9 +766,14 @@ fn keys_go_through_a_conversation_from_the_message_box() {
     assert!(top(&h, 6).is_none_or(|y| y < places[0] - 100.0));
     press(&mut h, Modifiers::NONE, Key::PageUp);
     assert!((top(&h, 6).unwrap() - places[0]).abs() < 1.0);
+    // The project's check under the last answer: past the end, it shows too.
+    let took = std::time::Duration::from_secs(1);
+    let report = pier::workspace::check::Report { command: "npm test".into(), passed: Ok(false), said: "one\ntwo".into(), took };
+    app.borrow_mut().ws.tabs[0].check = pier::workspace::check::Check::at(None, Some(report));
     for _ in 0..12 {
         press(&mut h, Modifiers::ALT, Key::ArrowDown);
     }
+    assert!(h.query_by_label("Check again").is_some());
     let last = top(&h, 11).unwrap();
     feed(&app, r#"{"type":"message_start","message":{"role":"user","content":"and after it"}}"#);
     h.run_steps(10);
@@ -1960,6 +1965,17 @@ fn words_are_never_drawn_over_others_in_a_narrow_window() {
             }),
         ),
     ];
+    screens.push((
+        "a check that failed".into(),
+        Box::new(|app| {
+            let mut tab = sample_tab(false);
+            let command = "npm run a-long-name-for-a-script -- --with --many --options".into();
+            let took = std::time::Duration::from_secs(72);
+            let report = pier::workspace::check::Report { command, passed: Ok(false), said: "1 failing".into(), took };
+            tab.check = pier::workspace::check::Check::at(None, Some(report));
+            app.ws.tabs = vec![tab];
+        }),
+    ));
     for (key, ..) in super::settings_page::PAGES {
         screens.push((format!("settings {key}"), Box::new(|app| app.settings_open = true)));
     }
@@ -1987,6 +2003,31 @@ fn words_are_never_drawn_over_others_in_a_narrow_window() {
     }
     let _ = std::fs::remove_dir_all(&folder);
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// Half typed, a command could do harm: it is the project's once saved.
+#[test]
+fn a_projects_check_is_kept_when_saved_and_not_before() {
+    let folder = std::env::temp_dir().join(format!("pier-check-row-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("go.mod"), "").unwrap();
+    let recent = folder.clone();
+    let (mut h, app) = window([1200.0, 1100.0], move |app| {
+        app.settings_open = true;
+        app.ws.recent = vec![recent];
+    });
+    super::projects_page::edit(&h.ctx, &folder);
+    h.ctx.data_mut(|d| d.insert_temp(super::settings_page::page_id(), "projects"));
+    h.run_steps(4);
+    let kept = || app.borrow().history.projects.as_ref()?.look(&folder)?.check.clone();
+    let field = h.get_by(|n| n.placeholder().is_some_and(|p| p == "For example go test ./..."));
+    field.focus();
+    field.type_text("go vet ");
+    h.run_steps(4);
+    assert_eq!(kept(), None);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(kept().as_deref(), Some("go vet"));
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Two conversations side by side, each with its + menu: the list of windows shows in the one it was asked in.

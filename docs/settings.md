@@ -120,12 +120,13 @@ This page lists your projects, and **Every project** first. Click a project to s
 
 - its **Name**, **Icon** and **Colour** in Pier;
 - what Pi is told in it: **Instructions**, **Add to the prompt**, **Replace the prompt**;
+- **Check after changes**: a command Pier runs when Pi has changed files (see [Projects](projects.md#check-after-changes));
 - whether to trust its `.pi` files;
 - **Remove from Pier**, which deletes no file.
 
 **Every project** sets what Pi is told everywhere. The details are in [Projects](projects.md).
 
-None of this is in `settings.json`. The name, icon and colour are in `projects.json`. The instructions are files that Pi reads.
+None of this is in `settings.json`. The name, icon, colour and check are in `projects.json`. The instructions are files that Pi reads.
 
 ## Models
 

@@ -1,5 +1,6 @@
 //! One tab: a Pi process, its transcript, and what goes through it (messages, checkpoints, forks, approvals).
 
+pub mod check;
 mod checkpoints;
 
 use crate::attach::Image;
@@ -89,6 +90,10 @@ pub struct Tab {
     pub(super) checkpoints: Option<Checkpoints>,
     /// The search for the message that broke the project, until it is closed.
     pub finding: Option<crate::find::Search>,
+    /// The project's check after Pi's changes.
+    pub check: check::Check,
+    /// Wakes the window: something new to show.
+    wake: Arc<std::sync::Mutex<dyn Fn() + Send>>,
     /// Another tab on the same folder is running or sending: restoring here would change files under its feet.
     pub folder_busy_elsewhere: bool,
     /// Messages waiting for their checkpoint; each goes to Pi once its files are saved.
@@ -188,7 +193,7 @@ impl Tab {
                 Err(e) => t.error(format!("Other Pier windows cannot see that this conversation is open here: {e}")),
             }
         }
-        let proc = Process::spawn_in(&args, Some(cwd), wake).map_err(|e| t.error(format!("Cannot start Pi: {e}"))).ok();
+        let proc = Process::spawn_in(&args, Some(cwd), wake.clone()).map_err(|e| t.error(format!("Cannot start Pi: {e}"))).ok();
         if proc.is_none() {
             t.state = State::Crashed;
         }
@@ -212,6 +217,8 @@ impl Tab {
             changed: None,
             checkpoints,
             finding: None,
+            check: Default::default(),
+            wake: Arc::new(std::sync::Mutex::new(wake)),
             folder_busy_elsewhere: false,
             waiting: VecDeque::new(),
             orphan_snapshots: 0,
@@ -544,6 +551,7 @@ impl Tab {
         let images: Vec<_> = std::mem::take(&mut self.images).into_iter().map(|i| i.content).collect();
         // Editing the queue gives back text only: remember that a waiting message carries images.
         self.queued_images |= behavior.is_some() && !images.is_empty();
+        self.check.user_wrote();
         self.dispatch(Command::Prompt { message: text, streaming_behavior: behavior, images });
         self.input.clear();
         self.attached.clear();
@@ -578,6 +586,7 @@ impl Tab {
             self.t.error("Not sent: Pi is not ready yet.");
             return;
         }
+        self.check.user_wrote();
         for item in draft.into_iter().filter(|i| !i.text.trim().is_empty()) {
             let behavior = self.run_going().then_some(if item.after { StreamingBehavior::FollowUp } else { StreamingBehavior::Steer });
             self.dispatch(Command::prompt(item.text.trim(), behavior));
@@ -811,6 +820,8 @@ impl Tab {
             changed: None,
             checkpoints: None,
             finding: None,
+            check: Default::default(),
+            wake: Arc::new(std::sync::Mutex::new(|| {})),
             folder_busy_elsewhere: false,
             waiting: VecDeque::new(),
             orphan_snapshots: 0,

@@ -72,6 +72,7 @@ When something goes wrong, go to [Troubleshooting](troubleshooting.md#where-to-l
 | Stop being asked about a command I trust | [Allowed commands](approvals.md#allowed-commands) |
 | Let Pi edit files without asking, or only read | [Modes](approvals.md#modes) |
 | See what Pi changed, and comment on a line | [Review the changes](files-and-changes.md#review-the-changes) |
+| Have the project's tests run each time Pi is done | [Check after changes](projects.md#check-after-changes) |
 | Undo what Pi did to my files | [Go back](restore-points.md#go-back) |
 | Find which message broke the project | [Find what broke it](restore-points.md#find-what-broke-it) |
 | Have Pi read or make a Word, Excel, PowerPoint or PDF file | [Word, Excel, PowerPoint and PDF](files-and-changes.md#word-excel-powerpoint-and-pdf) |

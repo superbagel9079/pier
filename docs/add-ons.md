@@ -43,11 +43,11 @@ In **Plan** mode, tools of MCP servers and extensions are refused. In the other 
 
 ## Find and install
 
-![The Add-ons page, tab MCP servers, view Discover: a search field and four servers](images/addons-discover.jpg)
+![The Add-ons page, tab MCP servers, view Discover: a search field, then servers grouped by what they are for](images/addons-discover.jpg)
 
 1. Open **Settings** > **Add-ons** and choose a tab: **Skills**, **MCP servers** or **Packages**.
 2. Choose **Discover**.
-3. Type in the search field. The search starts when you stop typing, or when you press Enter. Before you type, a few suggestions show.
+3. Type in the search field. The search starts when you stop typing, or when you press Enter. Before you type, a few suggestions show. For MCP servers, they are grouped by what they are for, and each one comes from the maker of the service.
 4. Click a result. Its page opens. Nothing is installed yet.
 5. Read the page: where it comes from, the warning, and **What it adds**.
 6. If there is a part **What it needs**, fill it in. This is often a key for the service. **Install** stays off until the fields marked "required" are filled.
@@ -69,7 +69,14 @@ In **Plan** mode, tools of MCP servers and extensions are refused. In the other 
 - What you type under **What it needs** is kept in `mcp.json` in plain text. With **One project**, that file is inside the project, so your key can reach everyone who gets the repository. To avoid this, put the secret in an environment variable of Windows and type `${NAME}` in the field.
 - A server from npm runs with `npx`, which comes with Node.js.
 - A server from PyPI runs with `uvx`, which comes with uv. You must install uv yourself.
-- If a server has both a package and an internet address, Pier uses the package.
+- If a server has both a package and an internet address, Pier uses the package, unless the package requires a key.
+- GitHub's server needs a personal access token, which you create in GitHub's settings. Paste it in **Authorization**.
+
+### Sign in to a service
+
+Servers such as Linear, Notion or Supabase work with your account. When you install one, Pier connects to it, and your web browser opens on the service's own sign-in page. Accept there, then come back to Pier: it says how many tools the server has. **Stop** gives up, and Pier gives up by itself after 3 minutes. The server stays installed.
+
+To sign in later or again, click the key at the end of its row in **Installed** (**Connect or sign in**). Pi keeps the sign-in, not Pier. Some services accept only the programs they have approved: the message then says why.
 
 ## Add one by hand
 
@@ -157,6 +164,7 @@ The list of MCP servers has one called `pier-browser`. Pier adds it, and updates
 | --- | --- |
 | A search fails | Click **Try again**. For skills, GitHub's limit of 60 requests an hour may be reached: wait. |
 | The add-on is installed but Pi does not use it | Start a new conversation. If it is in a project, check that the project is trusted. |
+| "is added, but not connected" | Click the key at the end of its row in **Installed** to try again. In a project, [trust](#trust) it first. |
 | An MCP server does not answer | Open **Settings** > **System** > **Health**. It says whether Node and `npx` were found, and what each server last answered. "Not called since Pier started" is normal: Pi starts a server when it first uses one of its tools. |
 
 More help: [Troubleshooting](troubleshooting.md).

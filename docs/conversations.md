@@ -369,7 +369,7 @@ You can ask for a summary yourself, and see how full the context is. See [Contex
 
 ## Being called back
 
-You do not have to watch. When a conversation you are not looking at needs you, the taskbar flashes. If Pier is not in front, a Windows notification also says which conversation and why: a request that waits, or a run that is done, stopped, or failed. Click the notification to go there.
+You do not have to watch. When a conversation you are not looking at needs you, the taskbar flashes. If Pier is not in front, a Windows notification also says which conversation and why: a request that waits, or a run that is done, stopped, or failed. If the project has a [check](projects.md#check-after-changes), you are called once it is over. Click the notification to go there.
 
 The title of the window, in the taskbar, says how many conversations wait for an approval. **Waiting for you** in the rail counts them too: click it to see what each one asks, and go to it.
 

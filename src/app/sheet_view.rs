@@ -2156,7 +2156,7 @@ mod tests {
             h.run_steps(4);
             h.event(Event::Text("mint".into()));
             // A few milliseconds of search a frame: more frames on a busy computer.
-            for _ in 0..100 {
+            for _ in 0..1000 {
                 h.run_steps(1);
                 if h.query_by_label(count).is_some() {
                     break;

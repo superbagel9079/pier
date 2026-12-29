@@ -71,6 +71,8 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
   whether it works. Pier tries a copy of the project as it was before some of your messages, and names the one after
   which it no longer works. Your files are not touched and no model is asked. What the command reaches outside the
   project, a database for instance, is the real one.
+- **Check after changes** (in the project's settings): give a project its test command. Pier runs it when Pi has changed
+  files and is done; if it fails, Pi gets what it printed and fixes it, twice at most. Off until you write a command.
 - **Film a window** (in +): for a problem a still picture cannot show. Pick a window, show the problem there and come
   back: Pi gets up to six pictures of the last five seconds, where something changed, with their times.
 - **Journal**: one JSONL file per tab: tab opened, runs, every approval requested and decided.

@@ -182,6 +182,14 @@ The answers **It works now**, **It does not work at any point tried**, **No sure
 | "the command did not end after 10 minutes" | The time limit of one try | Use a shorter command |
 | "The program stopped by itself. …" | With **I check**: the program closed, often because the project is already open elsewhere | Close it there, then start again |
 
+## Check after changes
+
+| Message | Cause | What to do |
+|---|---|---|
+| "Not checked: the command did not end after 10 minutes." | The time limit of the [check](projects.md#check-after-changes) | Use a shorter command, one that ends by itself |
+| "Not checked: cannot run it…" | Windows could not start the command, or the folder is gone | Check the command in the project's page |
+| "Check failed", though the project worked before | The command failed before Pi's changes too, or needs something that is not there (a program, a server) | Run it yourself in the folder |
+
 ## Files
 
 | Message | Cause |

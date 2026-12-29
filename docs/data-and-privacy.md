@@ -67,6 +67,7 @@ Requests Pier makes, or starts a program to make:
 | The browser server, Playwright MCP | npm, through `npx` | At start, only if an older version than Pier's own is set up; with **Update**; and when Pi first uses the browser, if the copy on disk is missing |
 | The catalog of skills | `api.github.com`, `raw.githubusercontent.com` | When you open **Discover** in **Skills**, type a repository there, or install a skill |
 | The catalog of MCP servers | `registry.modelcontextprotocol.io` | When you open **Discover** in **MCP servers**, or search there |
+| An MCP server at an internet address | The server, and its sign-in page in your web browser, through Pi | When you add it, or click its key in **Installed**. After that, Pi connects to it in your conversations. |
 | The catalog of packages, and where each one's picture is | `registry.npmjs.org` | When you open **Discover** in **Packages**, or search there |
 | Pictures of the catalogs | `github.com/<owner>.png`, and the address each server or package gives for its picture. That site then sees your IP address. | While the catalogs show |
 | Git | The project's remotes | When you click **Fetch**, **Pull**, **Push** or **Publish** |
@@ -106,7 +107,7 @@ Paste a path into the address bar of the Explorer to open it.
 | File or folder | What it holds | When it is deleted |
 |---|---|---|
 | `settings.json` | [Settings](settings.md#the-settings-file) | Never |
-| `projects.json` | The projects of the left column: order, what is folded, pinned conversations, names, icons, colours | Never. **Remove from Pier** keeps the project's name, icon and colour, to give them back if you open the folder again. |
+| `projects.json` | The projects of the left column: order, what is folded, pinned conversations, names, icons, colours, checks | Never. **Remove from Pier** keeps the project's name, icon, colour and check, to give them back if you open the folder again. |
 | `project-pictures\*.png` | The pictures you chose for projects, 128 pixels wide | When you choose another or remove it |
 | `recent.json` | The last folders opened: 40 kept, 10 shown | The oldest leave the list |
 | `archived.json` | Which conversations are archived | Never |
@@ -175,6 +176,7 @@ It is a text file with one JSON object a line. Each line has `event` and `ts` (t
 | `approval_requested` | What was asked: the command, the path or the arguments; the warnings; the size of the change (`+12 -3`); the time limit |
 | `approval_decided` | `allowed`, `refused`, `expired` (no answer in time), `dropped` (the run ended first) |
 | `auto_decided` | `auto-allowed` or `auto-denied`, and by what (the mode, an allowed command) |
+| `checked` | [The project's check](projects.md#check-after-changes): `passed`, `failed` or `unknown` |
 | `checkpoint`, `checkpoint_restored` | A restore point made or used |
 | `forked`, `pi_exited`, `tab_closed` | A fork, the end of Pi, the conversation closed |
 
@@ -253,7 +255,7 @@ Close Pier first.
 | The allowed commands | `%APPDATA%\pier\allowlist.json`: the default list applies again |
 | The allowed sites | `%APPDATA%\pier\sites.json` |
 | The roles and extra accounts | `%APPDATA%\pier\roles.json` |
-| The names, icons and order of projects | `%APPDATA%\pier\projects.json` |
+| The names, icons, checks and order of projects | `%APPDATA%\pier\projects.json` |
 | The restore points | `%APPDATA%\pier\checkpoints`. They cannot be recovered. |
 | The journal and the logs | `%APPDATA%\pier\journal`, `%LOCALAPPDATA%\pier\logs` |
 

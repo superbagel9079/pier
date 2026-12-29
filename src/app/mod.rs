@@ -10,6 +10,7 @@ mod asked;
 mod behaviour;
 mod browser;
 mod catalog;
+mod check_view;
 mod composer;
 mod diagnostics_page;
 mod diff_view;
@@ -535,7 +536,11 @@ impl PierApp {
                             pier::session::state::State::Failed => "Pi stopped on an error",
                             pier::session::state::State::Crashed => "Pi quit",
                             pier::session::state::State::Stopped => "Run stopped",
-                            _ => "Pi is done",
+                            _ => match tab.check.last.as_ref().map(|r| &r.passed) {
+                                Some(Ok(true)) => "Pi is done, the check passed",
+                                Some(Ok(false)) => "Pi is done, the check fails",
+                                _ => "Pi is done",
+                            },
                         };
                         format!("{how}\n{}", tab.title())
                     }

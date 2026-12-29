@@ -1349,7 +1349,7 @@ mod tests {
         HELD.store(true, Ordering::Relaxed);
         assert_eq!(ask("/pier/turn?now"), "wait");
         let waits = std::thread::spawn(move || ask("/pier/turn"));
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_secs(1)); // asked by then, on a busy computer too
         assert!(!waits.is_finished());
         HELD.store(false, Ordering::Relaxed);
         assert_eq!(waits.join().unwrap(), "back");

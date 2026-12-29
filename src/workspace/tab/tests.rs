@@ -808,3 +808,84 @@ fn a_film_gives_its_pictures_to_the_next_message_and_pi_is_told_when_each_was_ta
     tab.input = "/compact".into();
     assert_eq!(tab.compact_asked(&tab.words()), Some(""));
 }
+
+#[cfg(windows)]
+#[test]
+fn a_check_that_fails_goes_to_pi_twice_at_most() {
+    use check::{FIXES, failed_check};
+    let root = std::env::temp_dir().join(format!("pier-ws-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let work = root.join("project");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "good").unwrap();
+    let mut tab = Tab::offline(work.to_str().unwrap());
+    tab.checkpoints = Some(Checkpoints::new(Worker::start(Repo::new(&root.join("shadow"), &work), || {})));
+    tab.t.status.insert(crate::session::transcript::SUPERVISION_KEY.into(), "Supervised".into());
+    let command = |_: &Path| Some("echo looked >> ..\\runs.txt& type a.txt& findstr good a.txt >nul".to_owned());
+    let runs = || std::fs::read_to_string(root.join("runs.txt")).unwrap_or_default().lines().count();
+    let settle = |tab: &mut Tab| {
+        for _ in 0..1200 {
+            tab.update(Instant::now());
+            tab.step_check(command);
+            if tab.waiting.is_empty() && !tab.checking() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("never done");
+    };
+    // Pi reads the message, `writes` in the file, and is done. No Pi here: what is sent to it comes back in the box.
+    let pi = |tab: &mut Tab, writes: Option<&str>, end: State| {
+        settle(tab);
+        let asked = std::mem::take(&mut tab.input);
+        tab.t.state = State::Running;
+        tab.step_check(command);
+        assert!(!tab.checking());
+        if let Some(text) = writes {
+            std::fs::write(work.join("a.txt"), text).unwrap();
+        }
+        (tab.t.state, tab.t.run_over) = (end, true);
+        settle(tab);
+        asked
+    };
+    let write = |tab: &mut Tab, text: &str| {
+        tab.input = text.into();
+        tab.submit();
+    };
+
+    write(&mut tab, "what is in it?");
+    pi(&mut tab, None, State::Completed);
+    assert_eq!((runs(), tab.check.last.is_none()), (0, true), "no file changed: nothing to check");
+
+    write(&mut tab, "change it");
+    pi(&mut tab, Some("good too"), State::Completed);
+    assert_eq!((runs(), tab.check.last.as_ref().unwrap().passed.clone()), (1, Ok(true)));
+    assert!(tab.input.is_empty(), "Pi is told nothing");
+
+    write(&mut tab, "break it");
+    pi(&mut tab, Some("bad 0"), State::Completed);
+    for fix in 1..=FIXES {
+        let asked = pi(&mut tab, Some(&format!("bad {fix}")), State::Completed);
+        let (_, said) = failed_check(&asked).expect("what it printed goes to Pi");
+        assert_eq!(said, format!("bad {}", fix - 1));
+    }
+    assert_eq!((runs(), tab.check.last.as_ref().unwrap().passed.clone()), (2 + FIXES, Ok(false)));
+    assert!(tab.input.is_empty(), "then Pier stops asking");
+
+    write(&mut tab, "again");
+    pi(&mut tab, Some("bad"), State::Stopped);
+    assert_eq!(runs(), 2 + FIXES, "stopped by the user: not done");
+    write(&mut tab, "thanks");
+    pi(&mut tab, None, State::Completed);
+    assert_eq!(runs(), 3 + FIXES, "owed since the run that was stopped");
+    // Pi says why and changes nothing: no second time for the same files.
+    let asked = pi(&mut tab, None, State::Completed);
+    assert!(failed_check(&asked).is_some());
+    assert_eq!((runs(), tab.input.as_str()), (3 + FIXES, ""));
+
+    let line = tab.checkpoints.take().unwrap();
+    line.send(Job::ListFiles);
+    line.done.recv().unwrap();
+    drop(tab);
+    std::fs::remove_dir_all(&root).unwrap();
+}

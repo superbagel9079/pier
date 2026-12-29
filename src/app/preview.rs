@@ -348,6 +348,26 @@ pub(super) fn working_tab(waiting: bool) -> Tab {
 }
 
 /// An extension's questions, in the place of an approval: a choice, then a text.
+/// The servers shown before any search, as the registry gives them now, with their pictures (network).
+#[test]
+#[ignore]
+fn preview_discover() {
+    let servers = pier::addons::featured_mcp().unwrap();
+    for (name, size) in [("addons-discover", egui::vec2(1300.0, 860.0)), ("addons-discover-narrow", egui::vec2(760.0, 860.0))] {
+        let servers = servers.clone();
+        let open = move |ctx: &egui::Context| {
+            super::settings_page::open_at(ctx, "mcp");
+            super::addons_page::preset(ctx, super::addons_page::Kind::Mcp, servers.clone(), false);
+        };
+        let mut h = harness(size, true, open, |_| {});
+        for _ in 0..40 {
+            h.run_steps(2);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        save(&mut h, name);
+    }
+}
+
 #[test]
 #[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
 fn preview_questions() {
@@ -588,6 +608,48 @@ fn preview_find() {
     shot(true, "find-ask", None);
     for (name, how, progress) in states {
         shot(name != "find-found", name, Some((how, progress)));
+    }
+}
+
+/// The project's check under a conversation, and its row in the project's settings.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_check() {
+    use pier::workspace::check::{Check, Report};
+    let _gpu = gpu();
+    let said = "  1) login keeps the user signed in\n\n  AssertionError: expected 401 to equal 200\n      at test/login.test.js:14:10\n\n1 failing";
+    let report = |passed| Some(Report { command: "npm test".into(), passed, said: said.into(), took: std::time::Duration::from_secs(12) });
+    let states = [
+        ("check-running", Check::at(Some("npm test"), None)),
+        ("check-passed", Check::at(None, report(Ok(true)))),
+        ("check-failed", Check::at(None, report(Ok(false)))),
+        ("check-unknown", Check::at(None, report(Err("the command did not end after 10 minutes".into())))),
+    ];
+    for (name, check) in states {
+        let mut h = harness(
+            egui::vec2(1000.0, 700.0),
+            name != "check-failed",
+            |_| {},
+            |app| {
+                let mut tab = sample_tab(false);
+                if name == "check-passed" {
+                    let asked = format!("The project's check failed: `npm test`\n\n````\n{said}\n````\n\nFix it.");
+                    let answer = "The session was read before it was saved: the save now comes first.";
+                    for line in [
+                        serde_json::json!({"type": "message_start", "message": {"role": "user", "content": asked}}),
+                        serde_json::json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+                        serde_json::json!({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}}),
+                        serde_json::json!({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0, "content": answer}}),
+                        serde_json::json!({"type": "agent_settled"}),
+                    ] {
+                        tab.t.apply_event(&parse_line(line.to_string().as_bytes()).unwrap().unwrap());
+                    }
+                }
+                tab.check = check;
+                app.ws.tabs = vec![tab];
+            },
+        );
+        save(&mut h, name);
     }
 }
 
@@ -1653,16 +1715,6 @@ fn preview_features() {
             diag::info(Source::Pi, "answer from claude-haiku-4-5 · 18402 tokens");
             diag::info(Source::Pi, "run ended");
             super::settings_page::open_at(ctx, "diagnostics");
-        },
-        |_| {},
-    );
-    shoot_on(
-        "addons-discover",
-        egui::vec2(1300.0, 860.0),
-        true,
-        |ctx| {
-            super::settings_page::open_at(ctx, "mcp");
-            super::addons_page::preset(ctx, super::addons_page::Kind::Mcp, servers(), false);
         },
         |_| {},
     );
