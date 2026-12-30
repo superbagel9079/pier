@@ -79,8 +79,8 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
   files and is done; if it fails, Pi gets what it printed and fixes it, twice at most. Off until you write a command.
 - **Film a window** (in +): for a problem a still picture cannot show. Pick a window, show the problem there and come
   back: Pi gets up to six pictures of the last five seconds, where something changed, with their times.
-- **Dictation** (the microphone in the message box): click, speak, click, and the words are written where the cursor is, in
-  25 languages. It runs on the PC with Parakeet v3, downloaded once when you agree (492 MB): your voice is not sent anywhere.
+- **Dictation** (the microphone in the message box): click and speak. Two seconds after your last word it
+  stops, and the words are written where the cursor is, in 25 languages. It runs on the PC with Parakeet v3, downloaded once when you agree (492 MB): your voice is not sent anywhere.
 - **Journal**: one JSONL file per tab: tab opened, runs, every approval requested and decided.
 - The taskbar flashes when Pi waits for an answer or has finished and you are not looking, with a Windows notification
   when Pier is not in front. Windows does not sleep while Pi works; it may while Pi only

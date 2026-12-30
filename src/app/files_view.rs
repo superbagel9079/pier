@@ -581,6 +581,9 @@ pub fn show(page: &mut FilePage, ui: &mut egui::Ui, pi_diffs: &[&str], named: bo
             // of one height (26) and one text size, so the row reads as one bar.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                if let Some(document) = &mut page.document {
+                    document.receive(ui);
+                }
                 if style::icon_button(ui, icons::FOLDER_OPEN, "Open with the system's app", false).clicked() {
                     let _ = super::open_in_editor(&page.path);
                 }
@@ -1208,7 +1211,7 @@ fn draw_open(
 /// A file shown as a picture, by its extension.
 fn is_picture(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "svg")
+    pier::attach::is_picture(path) || matches!(ext.as_str(), "bmp" | "svg")
 }
 
 #[cfg(test)]

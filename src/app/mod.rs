@@ -1022,7 +1022,7 @@ impl PierApp {
         let conversation = ui.available_rect_before_wrap();
         // Working, not waiting on you: the pointer says so over the conversation (everything still answers).
         let working = tab.t.state() == pier::session::state::State::Running;
-        composer::show(tab, ui, settings.send_with_ctrl_enter, active, schedule);
+        composer::show(tab, ui, settings, active, schedule);
         let wide = ui.ctx().content_rect().width() >= info::MIN_WINDOW;
         review::summary(tab, ui, active && info::shown(ui, wide));
         approvals::show(tab, ui, active);

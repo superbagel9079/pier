@@ -33,7 +33,7 @@ impl Kind {
 
     fn icon(self) -> icons::Icon {
         match self {
-            Kind::Skills => icons::SPARKLES,
+            Kind::Skills => icons::BOOK_OPEN,
             Kind::Mcp => icons::PLUG,
             Kind::Packages => icons::PACKAGE,
         }

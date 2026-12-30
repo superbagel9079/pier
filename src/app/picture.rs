@@ -119,8 +119,7 @@ pub fn show(ctx: &egui::Context, image: image::RgbaImage) {
     state.texture = Some(ctx.load_texture("backdrop", image, egui::TextureOptions::LINEAR));
 }
 
-/// `path`'s picture, made small and blurred, and its colour; `None` if it is not a picture Pier reads (JPEG, PNG,
-/// BMP).
+/// `path`'s picture, made small and blurred, and its colour; `None` if it is not a picture Pier reads.
 fn load(path: &Path) -> Option<(egui::ColorImage, Option<[u8; 3]>)> {
     let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     Some((soften(&image), colour(&image)))

@@ -214,7 +214,8 @@ impl Document {
         matches!(&self.shown, Some(Err(why)) if why.starts_with("Cannot read it"))
     }
 
-    fn receive(&mut self, ui: &egui::Ui) {
+    /// Takes what a thread read or copied. Before the head's buttons: they come together, none pushes another later.
+    pub fn receive(&mut self, ui: &egui::Ui) {
         let soon = || ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
         if let Some(coming) = self.coming.as_ref().map(Receiver::try_recv) {
             match coming {
@@ -267,7 +268,6 @@ impl Document {
     /// The buttons of the head, from right to left: copy, search, print, then the zoom of what has pages. `search`: the
     /// id of the file's search.
     pub fn tools(&mut self, ui: &mut egui::Ui, search: u64) {
-        self.receive(ui);
         let now = ui.input(|i| i.time);
         let hint = match &self.copied {
             _ if self.copying.is_some() => "Reading the text…",

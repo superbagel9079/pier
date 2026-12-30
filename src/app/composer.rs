@@ -8,6 +8,7 @@ use eframe::egui::{self, RichText};
 use pier::attach::Image;
 use pier::complete::{self, SHOWN_MAX};
 use pier::session::state::State;
+use pier::settings::Settings;
 use pier::voice::Voice;
 use pier::workspace::Tab;
 
@@ -80,13 +81,13 @@ pub(super) fn escape_list(ctx: &egui::Context, tab: &Tab) -> bool {
     true
 }
 
-/// `ctrl_enter`: Ctrl+Enter sends and Enter makes a new line (setting). `active`: what is pasted or dropped is for it.
-pub(super) fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: bool, schedule: &mut super::schedule_view::Schedule) {
+/// `active`: what is pasted or dropped is for it.
+pub(super) fn show(tab: &mut Tab, ui: &mut egui::Ui, settings: &Settings, active: bool, schedule: &mut super::schedule_view::Schedule) {
     if active {
         take_images(tab, ui);
     }
-    let editor_id = editor_id(tab.id);
-    take_words(ui, &mut tab.preparing, &mut tab.input, editor_id);
+    let (editor_id, ctrl_enter) = (editor_id(tab.id), settings.send_with_ctrl_enter);
+    let paused = take_words(ui, &mut tab.preparing, &mut tab.input, editor_id);
 
     // One palette at a time: commands while the editor starts with `/`, files while it ends with `@partial`.
     let commands = complete::commands(tab.t.commands(), &tab.input);
@@ -124,7 +125,7 @@ pub(super) fn show(tab: &mut Tab, ui: &mut egui::Ui, ctrl_enter: bool, active: b
     let mut pick: Option<Pick> = taken.map(|n| lines[n].2.clone());
 
     // Enter sends and Shift+Enter starts a new line, or Ctrl+Enter sends (setting): taken before the editor would insert the line break.
-    let enter = send_key(ui, editor_id, ctrl_enter);
+    let enter = send_key(ui, editor_id, ctrl_enter) || paused && settings.dictation_sends;
     let running = tab.run_going();
     // Alt+Enter while Pi works: the message waits until it is done.
     let later = running && take_key(ui, editor_id, egui::Modifiers::ALT, egui::Key::Enter);
@@ -569,10 +570,11 @@ pub(super) fn mic_button(ui: &mut egui::Ui, preparing: &mut pier::attach::Prepar
     }
 }
 
-/// The words dictated, once written, go in `input` where the caret is (at its end if it never had one).
-pub(super) fn take_words(ui: &egui::Ui, preparing: &mut pier::attach::Preparing, input: &mut String, editor: egui::Id) {
+/// The words dictated, once written, go in `input` where the caret is (at its end if it never had one). True when they
+/// just did, after a pause.
+pub(super) fn take_words(ui: &egui::Ui, preparing: &mut pier::attach::Preparing, input: &mut String, editor: egui::Id) -> bool {
     preparing.seen = true;
-    let Some(words) = preparing.voice.as_mut().and_then(Voice::step) else { return };
+    let Some((words, paused)) = preparing.voice.as_mut().and_then(Voice::step) else { return false };
     preparing.voice = None;
     let state = egui::TextEdit::load_state(ui.ctx(), editor);
     let all = input.chars().count();
@@ -582,6 +584,7 @@ pub(super) fn take_words(ui: &egui::Ui, preparing: &mut pier::attach::Preparing,
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at + end))));
     state.store(ui.ctx(), editor);
     ui.memory_mut(|m| m.request_focus(editor));
+    paused
 }
 
 /// Puts `words` in `input` at the character `caret`, apart from what is around: where they start, and their length.
@@ -605,7 +608,7 @@ fn voice_line(ui: &mut egui::Ui, preparing: &mut pier::attach::Preparing) {
         Voice::Getting(g) if g.share() < 1.0 => (format!("Downloading {size} · {:.0} %", g.share() * 100.0), false),
         Voice::Getting(_) => ("Unpacking, about a minute…".to_owned(), false),
         Voice::Ready => ("Ready: click the microphone, and speak".to_owned(), false),
-        Voice::Talking(l) if l.listening() => (format!("Listening · {} s", l.since.elapsed().as_secs()), false),
+        Voice::Talking(l) if l.listening() => (format!("Listening until you pause · {} s", l.since.elapsed().as_secs()), false),
         Voice::Talking(_) => ("Writing…".to_owned(), false),
         Voice::Failed(why) => (why.clone(), true),
     };

@@ -2385,6 +2385,56 @@ fn words_dictated_go_where_the_caret_is() {
     assert!(!listening(&preparing) && preparing.talking(), "not seen since: it ends, and is written");
 }
 
+/// With the setting, a pause sends what was dictated; a click still does not, nor does a new page without its folder.
+#[test]
+fn a_dictation_is_sent_on_a_pause_when_asked() {
+    use pier::voice::{Talking, Voice};
+    let heard = || Some(Voice::Talking(Talking::by(|_, _, _| Ok("fix the search".into()))));
+    for (setting, click) in [(false, false), (true, true), (true, false)] {
+        let sends = setting && !click;
+        let (mut h, app) = window([1100.0, 700.0], |app| {
+            app.settings.dictation_sends = setting;
+            app.ws.tabs = vec![ready_tab()];
+        });
+        h.run_steps(3);
+        let before = app.borrow().ws.tabs[0].t.entries().len();
+        let dictate = |voice: &mut Option<Voice>| {
+            *voice = heard();
+            if let (Some(Voice::Talking(t)), true) = (voice, click) {
+                t.finish();
+            }
+        };
+        dictate(&mut app.borrow_mut().ws.tabs[0].preparing.voice);
+        wait(&mut h, |_| !app.borrow().ws.tabs[0].preparing.talking());
+        assert_eq!(app.borrow().ws.tabs[0].t.entries().len() > before, sends, "an offline tab says it cannot");
+
+        // No folder yet: it stays there, to send once one is chosen.
+        app.borrow_mut().open_new_page(None);
+        app.borrow_mut().new_page.as_mut().unwrap().folder = None;
+        dictate(&mut app.borrow_mut().new_page.as_mut().unwrap().preparing.voice);
+        wait(&mut h, |_| !app.borrow().new_page.as_ref().unwrap().preparing.talking());
+        h.run_steps(2);
+        assert_eq!(app.borrow().new_page.as_ref().map(|p| p.text.clone()).as_deref(), Some("fix the search"));
+    }
+}
+
+/// From Pi's start to the first message in sight, the page is never empty; one where nothing was sent is.
+#[test]
+fn a_new_conversation_says_it_is_on_its_way_until_its_message_shows() {
+    use super::transcript_view::is_on_its_way;
+    let apply = |tab: &mut Tab, line: &str| tab.t.apply_event(&parse_line(line.as_bytes()).unwrap().unwrap());
+    assert!(is_on_its_way(&Tab::offline("C:/work/blog")), "Pi starts");
+    let mut tab = ready_tab();
+    assert!(!is_on_its_way(&tab), "ready, nothing sent");
+    tab.send_when_ready = true;
+    assert!(is_on_its_way(&tab), "written on the new page, about to go");
+    tab.send_when_ready = false;
+    apply(&mut tab, r#"{"type":"agent_start"}"#);
+    assert!(is_on_its_way(&tab), "Pi has it, and has not said it back");
+    apply(&mut tab, r#"{"type":"message_start","message":{"role":"user","content":"test"}}"#);
+    assert!(!is_on_its_way(&tab), "in sight");
+}
+
 /// A request written now and started later: kept as the page had it, then listed, paused and deleted in the settings.
 #[test]
 fn a_request_is_scheduled_paused_and_deleted() {

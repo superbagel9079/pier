@@ -211,6 +211,14 @@ pub(super) fn confirm_id(tab_id: u64) -> egui::Id {
     egui::Id::NULL.with(("restore_confirm", tab_id))
 }
 
+/// Nothing to show yet, but something comes: Pi starts, a conversation's history is read, or the first message is sent
+/// (its restore point is saved, then Pi says it back). Said in the middle, rather than an empty page.
+pub(super) fn is_on_its_way(tab: &Tab) -> bool {
+    let crashed = tab.t.state() == pier::session::state::State::Crashed;
+    let coming = !crashed && (tab.mode().is_none() || tab.send_when_ready || tab.run_going());
+    tab.t.entries().iter().all(|e| e.kind == Kind::Checkpoint) && (coming || tab.t.awaiting_history)
+}
+
 /// While there is nothing to show yet, a card in the middle: the project's mark, what opens (the conversation's
 /// title, or a new one), where and how old, and a thin bar running under it.
 fn waiting_for_pi(ui: &mut egui::Ui, tab: &Tab) {
@@ -226,7 +234,10 @@ fn waiting_for_pi(ui: &mut egui::Ui, tab: &Tab) {
             let when = modified.elapsed().map(|d| super::ago(d.as_secs())).unwrap_or_default();
             (title.clone(), format!("{folder}  ·  {when}  ·  {}  ·  opening", pier::text::size(*bytes)))
         }
-        None => ("New conversation".to_owned(), format!("{folder}  ·  starting Pi")),
+        None => {
+            let doing = if tab.mode().is_none() { "starting Pi" } else { "sending your message" };
+            ("New conversation".to_owned(), format!("{folder}  ·  {doing}"))
+        }
     };
     let room = (rect.width() - 48.0).clamp(120.0, 520.0);
     let mut job = egui::text::LayoutJob::single_section(title, egui::TextFormat::simple(heading, t.fg));
@@ -312,10 +323,7 @@ pub fn show(tab: &mut Tab, ui: &mut egui::Ui, fold: bool) {
         // drawn again. Nearer than estimates, and free: estimating every entry at each frame of a resize cost ms.
         let width = ui.available_width();
         let entries = tab.t.entries();
-        // Pi starting, or a conversation's history on its way: said in the middle, not an empty page.
-        let starting = tab.mode().is_none() && tab.t.state() != pier::session::state::State::Crashed;
-        let nothing_to_show = entries.iter().all(|e| e.kind == Kind::Checkpoint);
-        if nothing_to_show && (starting || tab.t.awaiting_history) {
+        if is_on_its_way(tab) {
             waiting_for_pi(ui, tab);
             super::motion::place(ui.ctx(), fade_id(tab.id), 0.0);
             ui.data_mut(|d| d.insert_temp(heights_id, heights));
@@ -1241,7 +1249,7 @@ fn screenshots(ui: &mut egui::Ui, images: &[std::sync::Arc<str>]) {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         for data in images {
             let Some(texture) = sent_texture(ui, data) else {
-                super::composer::chip(ui, icons::FILE, t.dim, "image", "An image Pier cannot show (GIF or WebP)", false);
+                super::composer::chip(ui, icons::FILE, t.dim, "image", "An image Pier cannot read", false);
                 continue;
             };
             let [w, h] = texture.size().map(|v| v as f32);
@@ -1287,7 +1295,7 @@ fn sent_attachments(
     };
     let picture = |ui: &mut egui::Ui, i: usize| {
         let Some(texture) = sent_texture(ui, &images[i]) else {
-            super::composer::chip(ui, icons::FILE, t.dim, "image", "An image Pier cannot show (GIF or WebP)", false);
+            super::composer::chip(ui, icons::FILE, t.dim, "image", "An image Pier cannot read", false);
             return;
         };
         let film = films.iter().find(|(at, _)| *at == i).map(|(_, moment)| moment);

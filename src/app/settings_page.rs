@@ -24,7 +24,7 @@ pub(super) const PAGES: [(&str, &str, icons::Icon, &str); 18] = [
     ("projects", "Projects", icons::FOLDER, ""),
     ("everywhere", "Every project", icons::SLIDERS_HORIZONTAL, ""),
     ("models", "Models", icons::CPU, ""),
-    ("skills", "Skills", icons::SPARKLES, "Instructions Pi loads when a task fits them."),
+    ("skills", "Skills", icons::BOOK_OPEN, "Instructions Pi loads when a task fits them."),
     ("mcp", "MCP servers", icons::PLUG, "Tools and data from other programs and services."),
     ("packages", "Packages", icons::PACKAGE, "Extensions, skills, prompts and themes shared as one, from npm or git."),
     ("accounts", "Accounts", icons::USER, ""),
@@ -473,7 +473,8 @@ impl Behind {
 
 /// The user picks a picture for the backdrop.
 fn pick_picture() -> Option<String> {
-    let dialog = rfd::FileDialog::new().set_title("Choose the backdrop picture").add_filter("Images", &["jpg", "jpeg", "png", "bmp"]);
+    let dialog =
+        rfd::FileDialog::new().set_title("Choose the backdrop picture").add_filter("Images", &["jpg", "jpeg", "png", "bmp", "webp", "gif"]);
     dialog.pick_file().map(|path| path.to_string_lossy().into_owned())
 }
 
@@ -767,6 +768,9 @@ fn conversation_rows() -> Vec<Row> {
         switch_row("", "Fold Pi's steps when it finishes", "Into one line: \"Read 2 files, ran 1 command\".", |s| &mut s.fold_runs),
         row("", "Send with", "The other key makes a new line.", |ui, s, _| {
             style::segmented(ui, &mut s.send_with_ctrl_enter, &[(false, "Enter"), (true, "Ctrl+Enter")]);
+        }),
+        switch_row("", "Send a dictation when you pause", "Click the microphone instead to read it before you send it.", |s| {
+            &mut s.dictation_sends
         }),
         switch_row("", "Wrap long lines in files", "", |s| &mut s.wrap_files),
         row("", "Keep restore points for", "The folder's files, saved before each of your messages.", |ui, s, _| {

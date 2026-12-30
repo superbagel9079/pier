@@ -116,7 +116,7 @@ To show Pi an image, drop it, pick it, or copy it and press Ctrl+V. A screenshot
 
 - PNG, JPEG, GIF and WebP are accepted. Pier looks at the content of the file, not only at its name.
 - 10 MB at most for each image. A file refused leaves a line in the conversation, for example "Image not attached: photo.png: 14 MB, more than 10 MB".
-- A small picture of it shows above your text. Point at it to see it larger, click it to see it full size, click its × (**Remove this image**) to take it off. GIF and WebP show as a label with their name.
+- A small picture of it shows above your text. Point at it to see it larger, click it to see it full size, click its × (**Remove this image**) to take it off. Of a moving GIF, the first picture shows.
 - The model must read images. If it does not, Pier refuses to send and keeps your message. The model menu says which ones read images.
 
 An image counts in the context of the model, and in the cost.
@@ -160,9 +160,13 @@ The model must read images, as for any image.
 
 ## Dictate
 
-1. Click the microphone, beside the arrow that sends. The line above your text says **Listening**, and its bar moves with your voice.
-2. Speak.
-3. Click the microphone again. After a few seconds, the words are in the box, where your cursor was. Nothing is sent: read them, correct them, then send.
+1. Click the microphone, beside the arrow that sends. The line above your text says **Listening until you pause**, and its bar moves with your voice.
+2. Speak. Two seconds after your last word, it stops listening by itself.
+3. After a few seconds, the words are in the box, where your cursor was. Nothing is sent: read them, correct them, then send.
+
+Click the microphone again to stop sooner. To say more, click it once the words are there: the next ones follow.
+
+To send without a click, turn on **Send a dictation when you pause** in **Settings** > **Conversations**. When you pause, the words are written and sent, with everything else in the box. You do not see them first, so a word misheard goes to Pi too. Click the microphone, while you speak or while it writes, and that one is not sent. A dictation cut at 2 minutes, or because you went elsewhere, is not sent either.
 
 Escape, or × (**Give up**), throws the dictation away.
 
@@ -172,7 +176,8 @@ Good to know:
 
 - Your voice stays on your PC. It is turned into words there, by a model named Parakeet v3, and costs nothing. The sound is deleted right after.
 - It finds the language by itself, among 25 of Europe, English and French included. The commas and the capitals come with the words.
-- A dictation ends by itself after 2 minutes, and also when you go to another conversation or page, or minimize Pier. What you said is written.
+- The two seconds count from your last word: a shorter pause does not stop it, and it waits as long as you have said nothing. Keys and a fan are not taken for a voice. A video or someone speaking near you can be: click the microphone to stop. A whisper is written too, but does not stop by itself.
+- A dictation also ends after 2 minutes, and when you go to another conversation or page, or minimize Pier. What you said is written.
 - The writing takes 3 seconds for a sentence and about 13 for 2 minutes on a recent PC. It uses 1 to 2 GB of memory during that time, and none the rest of the time.
 - The microphone is the one chosen in Windows' sound settings.
 

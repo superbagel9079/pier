@@ -16,7 +16,7 @@ pub struct Image {
     /// Ready to send: encoded once, when attached.
     pub content: ImageContent,
     /// A small copy to show before it is sent (THUMB at most on its longer side), RGBA; None when Pier cannot
-    /// read the format (GIF, WebP) or it came back from a refused message.
+    /// read it (damaged) or it came back from a refused message.
     pub thumb: Option<Thumb>,
     /// The film it is a picture of, and when in it.
     pub film: Option<crate::film::Moment>,
@@ -377,6 +377,22 @@ mod tests {
         assert_eq!(size(&drawable(png(100, 9000))), (91, SIDE_MAX));
         let small = png(10, 10);
         assert_eq!(drawable(small.clone()), small, "as it is");
+    }
+
+    #[test]
+    fn a_gif_and_a_webp_are_shown() {
+        for (format, mime) in [(image::ImageFormat::Gif, "image/gif"), (image::ImageFormat::WebP, "image/webp")] {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(640, 320, image::Rgba([255, 0, 0, 255])).write_to(&mut out, format).unwrap();
+            let bytes = out.into_inner();
+            assert_eq!(sniff(&bytes), Some(mime));
+            let sent = Image::new("picture".into(), mime, &bytes);
+            let thumb = sent.thumb.expect(mime);
+            assert_eq!((thumb.width, thumb.height, &thumb.rgba[..4]), (THUMB, THUMB / 2, &[255, 0, 0, 255][..]));
+            assert_eq!(Thumb::from_base64(&sent.content.data), Some(thumb), "read again from the conversation");
+            assert_eq!(drawable(bytes.clone()), bytes, "in the Files tab");
+            assert!(Thumb::from_base64(&base64(&bytes[..20])).is_none(), "damaged");
+        }
     }
 
     #[test]

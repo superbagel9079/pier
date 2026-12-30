@@ -497,7 +497,7 @@ impl PierApp {
         let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape)) && box_or_nothing.contains(&focus) && !menu_open;
         let escaped = escaped && !self.new_page.as_mut().is_some_and(|p| p.preparing.drop_words());
         let (mut act, mut edit_id) = (None, None);
-        let ctrl_enter = self.settings.send_with_ctrl_enter;
+        let (ctrl_enter, dictation_sends) = (self.settings.send_with_ctrl_enter, self.settings.dictation_sends);
         if self.new_page.is_none() {
             let mut page = self.kept_page.take().unwrap_or_default();
             page.folder = page.folder.or(first);
@@ -549,7 +549,8 @@ impl PierApp {
                                 Err(e) => page.problem = Some(e),
                             }
                         }
-                        super::composer::take_words(ui, &mut page.preparing, &mut page.text, box_id);
+                        let paused = super::composer::take_words(ui, &mut page.preparing, &mut page.text, box_id);
+                        let enter = enter || paused && dictation_sends;
                         super::composer::look_again(ui, &page.preparing);
                         style::card(ui).inner_margin(super::composer::CARD).show(ui, |ui| {
                             super::composer::pending_row(ui, &mut page.images, &mut page.attached, &mut page.preparing);

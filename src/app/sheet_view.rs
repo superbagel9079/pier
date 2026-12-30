@@ -2116,7 +2116,6 @@ mod tests {
     /// A file in Pier's window, once it is read.
     fn in_pier(path: &Path) -> (Harness<'static>, std::rc::Rc<std::cell::RefCell<super::super::PierApp>>) {
         use super::super::files_view::FilePage;
-        let page = FilePage::open(path.to_owned(), path.parent().unwrap().to_owned(), None);
         let (mut h, app) = super::super::preview::harness_app(
             Harness::builder(),
             1.0,
@@ -2125,12 +2124,13 @@ mod tests {
             |_| {},
             |app| {
                 app.ws.tabs = vec![pier::workspace::Tab::offline("C:/work/blog")];
-                app.files.push(page);
-                app.show_file(0);
             },
         );
+        // Opened in a window already drawn: its buttons are where they stay from the first frame that has them.
+        app.borrow_mut().files.push(FilePage::open(path.to_owned(), path.parent().unwrap().to_owned(), None));
+        app.borrow_mut().show_file(0);
         for _ in 0..200 {
-            h.run_steps(2);
+            h.run_steps(1);
             if h.query_by_label("Find in the file (Ctrl+F)").is_some() {
                 break;
             }

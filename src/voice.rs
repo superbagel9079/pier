@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 const RATE: usize = 16_000;
 /// A dictation ends by itself, and is written, after this many seconds: the engine takes 2 GB for two minutes, 4 for five.
 const LONGEST: usize = 120;
+/// And after this many seconds without a word, once something was said: long enough to look for one's words.
+const PAUSE: f32 = 2.0;
 
 /// An archive: its name, where it is, its bytes and their SHA-256.
 struct Archive {
@@ -54,8 +56,8 @@ impl Voice {
         if installed(&dir) { Self::Talking(Talking::start(dir)) } else { Self::Ask }
     }
 
-    /// Goes on by itself: the words once they are written.
-    pub fn step(&mut self) -> Option<String> {
+    /// Goes on by itself: the words once they are written, and whether a pause ended them.
+    pub fn step(&mut self) -> Option<(String, bool)> {
         let next = match self {
             Self::Getting(g) => match g.done.try_recv() {
                 Err(TryRecvError::Empty) => return None,
@@ -65,7 +67,7 @@ impl Voice {
             },
             Self::Talking(t) => match t.text.try_recv() {
                 Err(TryRecvError::Empty) => return None,
-                Ok(Ok(text)) => return Some(text),
+                Ok(Ok(text)) => return Some((text, t.paused())),
                 Ok(Err(why)) => Self::Failed(why),
                 Err(TryRecvError::Disconnected) => Self::Failed("The dictation stopped".into()),
             },
@@ -195,6 +197,8 @@ pub struct Talking {
     pub since: Instant,
     /// Set to stop listening and write.
     end: Arc<AtomicBool>,
+    /// It was asked to end, by a click or because its box is out of sight.
+    asked: AtomicBool,
     gone: Arc<AtomicBool>,
     /// How loud it is now, from 0 to 1000.
     level: Arc<AtomicU32>,
@@ -218,11 +222,19 @@ impl Talking {
         std::thread::spawn(move || {
             let _ = tx.send(work(&e, &g, &l));
         });
-        Self { since: Instant::now(), end, gone, level, text }
+        Self { since: Instant::now(), end, asked: AtomicBool::new(false), gone, level, text }
     }
 
+    /// Asked while the words are written, it still says that one did not merely pause.
     pub fn finish(&self) {
+        self.asked.store(true, Relaxed);
         self.end.store(true, Relaxed);
+    }
+
+    /// It ended on a pause: not asked to, nor cut at its longest.
+    /// shortcut: the seconds of writing count too, so a pause just before the longest is taken for a cut.
+    fn paused(&self) -> bool {
+        !self.asked.load(Relaxed) && self.since.elapsed().as_secs() < LONGEST as u64
     }
 
     pub fn listening(&self) -> bool {
@@ -241,7 +253,70 @@ impl Drop for Talking {
     }
 }
 
-/// What the microphone hears until `end`, as the model takes it: one channel, 16 bits.
+/// Tells a voice from the rest, to know when one is done speaking: a voice is louder than the room, and its vowels are a
+/// note, which breath, keys and a fan's air are not. Whispers have none: such a dictation ends on a click, as before.
+#[derive(Default)]
+struct Ear {
+    /// Heard, not looked at yet: less than a frame.
+    rest: Vec<i16>,
+    /// How loud the last three seconds were, frame by frame: the lowest is the room.
+    loud: std::collections::VecDeque<f32>,
+    /// The frames with a voice, and how loud they were in all.
+    voiced: usize,
+    voice: f32,
+    /// Those in a row now: a click of a key or a mouse lasts one or two.
+    run: usize,
+    /// The frames since the voice.
+    quiet: usize,
+}
+
+impl Ear {
+    const FRAME: usize = RATE / 25;
+
+    fn hear(&mut self, part: &[i16]) {
+        self.rest.extend_from_slice(part);
+        let whole = self.rest.len() / Self::FRAME * Self::FRAME;
+        let heard: Vec<i16> = self.rest.drain(..whole).collect();
+        for frame in heard.chunks(Self::FRAME) {
+            // A quarter of the samples is enough for a voice's note, and drops the hiss.
+            let low: Vec<f32> = frame.chunks(4).map(|c| c.iter().map(|s| f32::from(*s)).sum::<f32>() / 4.0).collect();
+            let mean = low.iter().sum::<f32>() / low.len() as f32;
+            let low: Vec<f32> = low.iter().map(|s| s - mean).collect();
+            let loud = (low.iter().map(|s| s * s).sum::<f32>() / low.len() as f32).sqrt();
+            if self.loud.len() == 75 {
+                self.loud.pop_front();
+            }
+            self.loud.push_back(loud);
+            let room = self.loud.iter().copied().fold(f32::MAX, f32::min);
+            // Someone farther, or a video, is not the one who speaks.
+            let theirs = self.voice / self.voiced.max(1) as f32;
+            let is_voice = loud > (room * 2.5).max(theirs * 0.1).max(40.0) && note(&low) > 0.6;
+            self.run = if is_voice { self.run + 1 } else { 0 };
+            self.quiet += 1;
+            if self.run >= 3 {
+                (self.voiced, self.voice, self.quiet) = (self.voiced + 1, self.voice + loud, 0);
+            }
+        }
+    }
+
+    /// Something was said, then nothing for `PAUSE`.
+    fn is_done(&self) -> bool {
+        self.voiced >= 5 && self.quiet as f32 * Self::FRAME as f32 >= PAUSE * RATE as f32
+    }
+}
+
+/// How much a sound, at 4,000 samples a second, repeats itself at the pace of a voice (70 to 400 times a second): 1 for
+/// a pure note, near 0 for noise.
+fn note(sound: &[f32]) -> f32 {
+    let alike = |lag: usize| {
+        let (a, b) = (&sound[lag..], &sound[..sound.len() - lag]);
+        let of = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f32>();
+        of(a, b) / (of(a, a) * of(b, b)).sqrt().max(1.0)
+    };
+    (10..=57).map(alike).fold(0.0, f32::max)
+}
+
+/// What the microphone hears until `end`, or until who speaks is done, as the model takes it: one channel, 16 bits.
 #[cfg(windows)]
 fn record(end: &AtomicBool, gone: &AtomicBool, level: &AtomicU32) -> Result<Vec<i16>, String> {
     use windows_sys::Win32::Media::Audio::*;
@@ -257,6 +332,7 @@ fn record(end: &AtomicBool, gone: &AtomicBool, level: &AtomicU32) -> Result<Vec<
         cbSize: 0,
     };
     let mut sound: Vec<i16> = Vec::new();
+    let mut ear = Ear::default();
     let mut parts = vec![[0i16; PART]; 8];
     // SAFETY: Windows writes in `parts` through `headers` from `waveInAddBuffer` to `waveInReset`: neither moves nor goes
     // before `waveInClose`, and a part is read only once Windows says it is done with it.
@@ -280,7 +356,7 @@ fn record(end: &AtomicBool, gone: &AtomicBool, level: &AtomicU32) -> Result<Vec<
         waveInStart(mic);
         let mut next = 0;
         loop {
-            let last = end.load(Relaxed) || gone.load(Relaxed) || sound.len() >= RATE * LONGEST;
+            let last = end.load(Relaxed) || gone.load(Relaxed) || ear.is_done() || sound.len() >= RATE * LONGEST;
             if last {
                 waveInReset(mic); // gives back every part, the one being filled as it is
             }
@@ -294,6 +370,7 @@ fn record(end: &AtomicBool, gone: &AtomicBool, level: &AtomicU32) -> Result<Vec<
                 let peak = part.iter().map(|s| u32::from(s.unsigned_abs())).max().unwrap_or(0);
                 level.store(peak * 1000 / 32768, Relaxed);
                 sound.extend_from_slice(part);
+                ear.hear(part);
                 if !last {
                     waveInAddBuffer(mic, h, header);
                 }
@@ -423,7 +500,7 @@ mod tests {
         while said.is_none() && start.elapsed().as_secs() < 10 {
             said = voice.step();
         }
-        assert_eq!(said.as_deref(), Some("Bonjour"));
+        assert_eq!(said, Some(("Bonjour".into(), false)), "a click ended it, not a pause");
 
         let (tx, rx) = channel();
         drop(Talking::by(move |_, gone, _| {
@@ -434,6 +511,80 @@ mod tests {
             Ok(String::new())
         }));
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
+    }
+
+    /// When, in seconds, the ear says that `sound` is done; `None`: it listens to its end.
+    fn done_at(sound: &[i16]) -> Option<f32> {
+        let mut ear = Ear::default();
+        sound.chunks(RATE / 10).enumerate().find_map(|(i, part)| {
+            ear.hear(part);
+            ear.is_done().then_some((i + 1) as f32 / 10.0)
+        })
+    }
+
+    #[test]
+    fn a_dictation_ends_by_itself_once_one_is_done_speaking() {
+        // A room's air and, when `keys`, a key struck five times a second.
+        let room = |seconds: f32, keys: bool| -> Vec<f32> {
+            let mut seed = 7u32;
+            let mut noise = || {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as f32 / 32768.0 - 1.0
+            };
+            let struck = |i: usize| if keys && i % (RATE / 5) < RATE / 50 { 9000.0 } else { 150.0 };
+            (0..(seconds * RATE as f32) as usize).map(|i| noise() * struck(i)).collect()
+        };
+        // Vowels of a voice at 130 Hz, four a second, over a room.
+        let voice = |seconds: f32, loud: f32| -> Vec<f32> {
+            let say = |i: usize| {
+                let at = i as f32 / RATE as f32;
+                let note = (1..8).map(|n| (at * 130.0 * n as f32 * std::f32::consts::TAU).sin() / n as f32).sum::<f32>();
+                note * loud * (at * 4.0 * std::f32::consts::PI).sin().abs()
+            };
+            room(seconds, false).iter().enumerate().map(|(i, n)| n + say(i)).collect()
+        };
+        let done = |parts: &[Vec<f32>]| done_at(&parts.concat().iter().map(|s| *s as i16).collect::<Vec<_>>());
+        let near = |at: Option<f32>, to: f32| assert!(at.is_some_and(|at| (at - to).abs() < 0.4), "{at:?}, not {to}");
+
+        assert_eq!(done(&[room(20.0, false)]), None, "nothing said yet: it waits");
+        assert_eq!(done(&[room(20.0, true)]), None, "keys are not a voice");
+        near(done(&[voice(3.0, 4000.0), room(5.0, false)]), 5.0);
+        near(done(&[room(3.0, true), voice(3.0, 4000.0), room(5.0, true)]), 8.0);
+        near(done(&[voice(2.0, 4000.0), room(1.5, false), voice(2.0, 4000.0), room(5.0, false)]), 7.5);
+        near(done(&[voice(3.0, 4000.0), voice(6.0, 200.0)]), 5.0); // someone else, far away
+        assert_eq!(done(&[voice(30.0, 4000.0)]), None, "one who goes on is not cut");
+    }
+
+    /// The French and English samples, and any other WAV of `PIER_WAVS` at the microphone's rate, in a quiet and a noisy room.
+    #[test]
+    #[ignore = "a look at real voices: PIER_WAVS=<folder> cargo test --lib real_voices -- --ignored --nocapture"]
+    fn the_end_of_real_voices() {
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("PIER_WAVS").unwrap()).unwrap().flatten().map(|f| f.path()).collect();
+        files.sort();
+        for path in files.iter().filter(|p| p.extension().is_some_and(|e| e == "wav")) {
+            let file = std::fs::read(path).unwrap();
+            let rate = u32::from_le_bytes(file[24..28].try_into().unwrap()) as usize;
+            let data = file.windows(4).position(|w| w == b"data").unwrap() + 8;
+            let at: Vec<i16> = file[data..].as_chunks().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+            let mut said: Vec<i16> = (0..at.len() * RATE / rate).map(|i| at[i * rate / RATE]).collect();
+            let long = said.len() as f32 / RATE as f32;
+            said.extend(vec![0; RATE * 6]);
+            let ends: Vec<_> = [0.0, 100.0, 300.0, 800.0]
+                .map(|noise| {
+                    let mut seed = 1u32;
+                    let sound: Vec<i16> = said
+                        .iter()
+                        .map(|s| {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            let hiss = ((seed >> 16) as f32 / 32768.0 - 1.0) * noise;
+                            (f32::from(*s) + hiss).clamp(-32768.0, 32767.0) as i16
+                        })
+                        .collect();
+                    done_at(&sound)
+                })
+                .into();
+            println!("{:<24} {long:5.1} s, done at {ends:?}", path.file_name().unwrap().display());
+        }
     }
 
     /// The whole of it, but the microphone: `PIER_VOICE` is a folder with the two archives, `engine.tar.bz2` and `model.tar.bz2`.

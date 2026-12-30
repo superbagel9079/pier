@@ -61,7 +61,7 @@ With **Wallpaper**, a grey picture gives no colour. Pier then keeps the theme's 
 | **Drift** | On, off | On | The light of the gradient moves, very slowly. It moves only when animations are on. | `gradientDrift` |
 | **Around the window** | On, off | On | The backdrop also lies behind the columns and the bars. | `gradientAround` |
 
-**Your picture** takes a JPG, PNG or BMP file. **Choose…** picks another one. **Colours**, **Dithering** and **Drift** are hidden while a picture is the backdrop.
+**Your picture** takes a JPG, PNG, WebP, GIF or BMP file. **Choose…** picks another one. **Colours**, **Dithering** and **Drift** are hidden while a picture is the backdrop.
 
 ### Text
 
@@ -93,6 +93,7 @@ With **Wallpaper**, a grey picture gives no colour. Pier then keeps the theme's 
 |---|---|---|---|---|
 | **Fold Pi's steps when it finishes** | On, off | On | The steps of a finished run become one line, such as "Read 2 files, ran 1 command". A click unfolds it. | `foldRuns` |
 | **Send with** | **Enter**, **Ctrl+Enter** | Enter | The key that sends your message. The other key makes a new line. | `sendWithCtrlEnter` |
+| **Send a dictation when you pause** | On, off | Off | A [dictation](message-box.md#dictate) that stops by itself is sent at once, with the rest of the box. Off, you read it first. | `dictationSends` |
 | **Wrap long lines in files** | On, off | On | Long lines of an open file continue below. Off, you scroll sideways. The file view has the same switch. | `wrapFiles` |
 | **Keep restore points for** | 7 days, 30 days, 90 days | 30 days | How long Pier keeps the copies of the project's files it saves before each of your messages. See [Restore points](restore-points.md#how-long-they-are-kept). | `restorePointsDays` |
 

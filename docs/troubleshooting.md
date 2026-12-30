@@ -281,6 +281,8 @@ A film ends by itself after 1 minute and keeps the last 5 seconds, in 6 pictures
 | "Another program is using the microphone" | Close the call or the recorder that has it. |
 | "Windows does not give the microphone (error …). …" | Look at the same privacy page. |
 | "Too short: click, speak, then click again" | It is not a button to hold: one click starts, another ends. |
+| It stops before you are done | It stops after two seconds without a word. Click the microphone again: the next words follow the first. |
+| It does not stop by itself | Something near you sounds like a voice, a video for example. Click the microphone. |
 | "No words heard" | Speak closer, or choose another microphone in Windows' sound settings. |
 | "The download failed: …" | Click the microphone, then **Download**: it goes on from where it was. |
 | "What was downloaded is not the expected file: it was deleted. Try again." | Try again. If it comes back, something on your network changes downloads. |
@@ -381,6 +383,6 @@ When you close Pier with a file not saved, or with a message that could not be k
 - Pier runs on Windows only.
 - Pi must be installed by its own installer, for your Windows user.
 - Only the conversations in Pi's default folder are listed.
-- A picture in GIF or WebP can be sent, but its preview is not drawn in the conversation: "An image Pier cannot show (GIF or WebP)".
+- A moving GIF shows its first picture only.
 - Widgets, titles and prefilled editor text that some of Pi's extensions show in a terminal are not shown in Pier.
 - Pier has no installer: it is built from its source. See [Development](development.md#releases-and-updates).

@@ -313,7 +313,7 @@ fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
     ui.horizontal(|ui| {
         let label = if plain { "Choose a picture…" } else { "Another picture…" };
         if ui.add(egui::Button::image_and_text(style::image(icons::IMAGE_PLUS, 14.0).tint(t.dim), label)).clicked()
-            && let Some(source) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "bmp"]).pick_file()
+            && let Some(source) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
         {
             match pier::projects::import_picture(&source) {
                 Ok(name) => {
@@ -331,7 +331,7 @@ fn mark_picker(ui: &mut egui::Ui, look: &mut Look, shown: &str) {
         }
         // Wrapped beside the button: one long line would push the card past the page's right margin.
         let hint = format!(
-            "Square, {0} × {0} px or larger; PNG, JPEG or BMP. Another shape is cut to its middle square.",
+            "Square, {0} × {0} px or larger; PNG, JPEG, WebP, GIF or BMP. Another shape is cut to its middle square.",
             pier::projects::PICTURE_SIDE
         );
         ui.add(egui::Label::new(RichText::new(hint).small().weak()).wrap());

@@ -110,7 +110,7 @@ Until you choose, saving does not overwrite the other version. Pier does not mer
 | Kind of file | In Pier |
 | --- | --- |
 | Text and code, UTF-8 | Shown and edited, up to 4 MB |
-| PNG, JPG, BMP and SVG pictures | Shown, up to 32 MB. Not edited. A picture over 8,192 pixels on a side is shown smaller. An SVG cannot load other files or web addresses. |
+| PNG, JPG, GIF, WebP, BMP and SVG pictures | Shown, up to 32 MB. Not edited. Of a moving GIF, the first picture shows. A picture over 8,192 pixels on a side is shown smaller. An SVG cannot load other files or web addresses. |
 | Text in another encoding | Not opened ("Not UTF-8 text.") |
 | Word, Excel and PowerPoint | Shown and edited, up to 200 MB. See [below](#word-excel-powerpoint-and-pdf) |
 | PDF | Shown, up to 200 MB. See [below](#word-excel-powerpoint-and-pdf) |

@@ -84,7 +84,7 @@ These help you tell projects apart. They are kept in Pier only. The folder on yo
 | **Icon** | **Its first letter**, one of the icons, or a picture of yours. |
 | **Colour** | One of 8 colours, or **Auto**: Pier chooses one from the project's name. |
 
-To use a picture, click **Choose a picture…** (**Another picture…** once you have one). It can be a PNG, JPEG or BMP file. A square of 128 × 128 pixels or larger is best. Another shape is cut to its middle square. Pier keeps a copy of at most 128 × 128 pixels, so you can delete the original. **Remove the picture** goes back to the icon or letter.
+To use a picture, click **Choose a picture…** (**Another picture…** once you have one). It can be a PNG, JPEG, WebP, GIF or BMP file. A square of 128 × 128 pixels or larger is best. Another shape is cut to its middle square. Pier keeps a copy of at most 128 × 128 pixels, so you can delete the original. **Remove the picture** goes back to the icon or letter.
 
 ## Tell Pi how to work
 

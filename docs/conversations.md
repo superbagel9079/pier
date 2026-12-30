@@ -327,7 +327,7 @@ When the right column is hidden, and in the panes that are not active, a chip ab
 - A table too wide for the column scrolls sideways.
 - Code is coloured for Rust, Python, JavaScript, TypeScript, shell, JSON, TOML, YAML, SQL, C and C++.
 
-Images you sent, and the screenshots Pi took of its browser, show as small pictures. Click one to see it full size: the wheel zooms, dragging moves it, a double-click switches to the actual size, and Escape closes it. GIF and WebP images are sent to Pi but Pier cannot show them: a label takes their place.
+Images you sent, and the screenshots Pi took of its browser, show as small pictures. Click one to see it full size: the wheel zooms, dragging moves it, a double-click switches to the actual size, and Escape closes it. Of a moving GIF, the first picture shows.
 
 ## Move in a long conversation
 

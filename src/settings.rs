@@ -151,6 +151,8 @@ pub struct Settings {
     pub wrap_files: bool,
     /// Ctrl+Enter sends and Enter makes a new line (instead of the other way round).
     pub send_with_ctrl_enter: bool,
+    /// A dictation that ends on a pause is sent, with what the box holds.
+    pub dictation_sends: bool,
     pub flash_when_done: bool,
     pub flash_when_approval: bool,
     /// Windows does not sleep while Pi works.
@@ -215,6 +217,7 @@ impl Default for Settings {
             fold_runs: true,
             wrap_files: true,
             send_with_ctrl_enter: false,
+            dictation_sends: false,
             flash_when_done: true,
             flash_when_approval: true,
             keep_awake: true,

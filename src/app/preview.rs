@@ -2031,10 +2031,17 @@ fn preview_features() {
         let picture = sunset();
         let (w, h) = picture.dimensions();
         let image = pier::attach::Image::from_rgba(w, h, picture.as_raw()).unwrap();
-        // A message sent with the same: the picture and the chips above its words.
+        let other = |format| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            picture.write_to(&mut out, format).unwrap();
+            pier::attach::base64(&out.into_inner())
+        };
+        // A message sent with the same, also as a GIF and a WebP: the pictures and the chips above its words.
         let line = serde_json::json!({"type": "message_start", "message": {"role": "user", "content": [
             {"type": "text", "text": "@src/main.rs @docs/\n\nWhy does the sky look like this?"},
-            {"type": "image", "data": image.content.data, "mimeType": "image/png"}]}})
+            {"type": "image", "data": image.content.data, "mimeType": "image/png"},
+            {"type": "image", "data": other(image::ImageFormat::Gif), "mimeType": "image/gif"},
+            {"type": "image", "data": other(image::ImageFormat::WebP), "mimeType": "image/webp"}]}})
         .to_string();
         let event = parse_line(line.as_bytes()).expect("a line").expect("an event");
         let tab = &mut app.ws.tabs[1];
@@ -2854,7 +2861,9 @@ fn preview_documents() {
     let _gpu = gpu();
     let dir = std::env::temp_dir().join("pier-preview-documents");
     std::fs::create_dir_all(&dir).unwrap();
-    sunset().save(dir.join("harbour.png")).unwrap();
+    for kind in ["png", "gif", "webp"] {
+        sunset().save(dir.join(format!("harbour.{kind}"))).unwrap();
+    }
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
     write(
         "sales.md",
@@ -2912,6 +2921,9 @@ fn preview_documents() {
         }
     };
     for (name, file) in [("excel", "sales.xlsx"), ("powerpoint", "talk.pptx")] {
+        for kind in ["gif", "webp"] {
+            shot(&format!("picture-{kind}"), &format!("harbour.{kind}"), egui::vec2(900.0, 600.0), true, &|_| {});
+        }
         shot(&format!("document-{name}"), file, wide, true, &|_| {});
         shot(&format!("document-{name}-light"), file, wide, false, &wheel(700.0));
         shot(&format!("document-{name}-narrow"), file, narrow, true, &|_| {});
