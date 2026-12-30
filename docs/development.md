@@ -304,6 +304,7 @@ To list the changes, search for `Pier:` in `vendor`. To move to a newer egui, ta
 | `PIER_ALLOWLIST`, `PIER_ROLES` | Other files in place of yours |
 | `PIER_PDF` | PDF files, separated by `;`, that the ignored test `real_pdf` reads |
 | `PIER_COMMIT` | Written into the program by `build.rs`: the commit it is built from |
+| `PIER_RELEASED` | Set when the installer's Pier is built: its updates come from the releases |
 
 Those that matter when Pier runs are in [Data and privacy](data-and-privacy.md#environment-variables).
 
@@ -320,7 +321,20 @@ The live tests cost money and are never run there. Run them by hand before an im
 
 ## Releases and updates
 
-There is no installer and no program to download: Pier is built from its source. **The version stays the one in `Cargo.toml`; what tells two builds apart is the commit**, shown in **Settings** > **System** > **Updates**.
+### The installer
+
+`.github/workflows/release.yml` makes `pier-setup.exe` on GitHub's machine, with [Inno Setup](https://jrsoftware.org/isinfo.php) and `installer/pier.iss`. It then installs it, updates it, runs it and removes it there (`installer/try.ps1`).
+
+- **To try it**: on GitHub, **Actions** > **Release** > **Run workflow**. The file is kept with the run. Nothing is published.
+- **To publish a version**: change `version` in `Cargo.toml`, commit, and wait until CI passes. Then push a tag of the same version, such as `v0.2.0`. The release is public at once.
+
+This build differs from `cargo build --release` in two ways. The C runtime is inside `pier.exe`, because a new PC does not have `vcruntime140.dll`. And `PIER_RELEASED` is set, so that Pier looks for its updates in the releases.
+
+Do not give others a `pier.exe` built on your PC: it holds the paths of your folders, with your Windows user name.
+
+### A Pier built from its source
+
+**The version stays the one in `Cargo.toml`; what tells two builds apart is the commit**, shown in **Settings** > **System** > **Updates**.
 
 When you click **Update** beside **Pier**:
 

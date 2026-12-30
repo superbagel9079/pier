@@ -85,10 +85,13 @@ pub fn inside_by_name(folder: &Path, path: &Path) -> bool {
 
 /// Whether `path` lies in `folder`, links followed where they exist: Pier opens and saves only the project's files.
 pub fn inside(folder: &Path, path: &Path) -> bool {
-    if !inside_by_name(folder, path) {
+    let Ok(root) = std::fs::canonicalize(folder) else { return false };
+    // By name before the disk (a network path would call its host): the folder's own, or the one it leads to, which git
+    // says (a folder opened through a junction or its short name).
+    let real = root.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+    if !inside_by_name(folder, path) && !inside_by_name(Path::new(&real), path) {
         return false;
     }
-    let Ok(root) = std::fs::canonicalize(folder) else { return false };
     // Not on disk yet (deleted, not made): its nearest folder that is decides, links followed (a junction in the
     // project pointing out of it is caught).
     let full = folder.join(path);
@@ -765,7 +768,8 @@ fn name(ui: &mut egui::Ui, rel: &str, path: &Path, t: &style::Theme) {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add(style::image(file_icon(path), 16.0).tint(kind_color(path, t)));
         let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        ui.add(egui::Label::new(style::strong(name)).truncate());
+        let font = egui::FontId::new(egui::TextStyle::Body.resolve(ui.style()).size, style::bold());
+        style::file_label(ui, name, font, ui.visuals().text_color());
         if !dir.is_empty() && ui.available_width() > 50.0 {
             ui.add(egui::Label::new(RichText::new(dir).small().color(t.dim)).truncate());
         }
@@ -1131,7 +1135,7 @@ pub fn tree(ui: &mut egui::Ui, folder: &Path, changed: &[(PathBuf, usize, usize,
                 right -= 4.0;
             }
         }
-        let g = style::faded(ui, name, font, if selected { t.fg } else { style::mix(t.dim, t.fg, 0.85) }, right - x - 4.0);
+        let g = style::file_name(ui, name, font, if selected { t.fg } else { style::mix(t.dim, t.fg, 0.85) }, right - x - 4.0);
         ui.painter().galley(egui::pos2(x, mid - g.size().y / 2.0), g, t.fg);
         r
     };
@@ -1231,6 +1235,25 @@ mod tests {
         // A network path is refused by its name alone, before anything asks the disk (and so the host).
         assert!(!inside_by_name(f, Path::new(r"\\evil.example\s\a.md")));
         assert!(!inside_by_name(f, Path::new("//evil.example/s/a.md")));
+    }
+
+    /// git says where a junction leads: a project opened through one shows its files all the same.
+    #[test]
+    #[cfg(windows)]
+    fn a_project_opened_through_a_junction_has_its_files() {
+        use super::inside;
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("pier-junction-{}", std::process::id()));
+        let dir = std::path::PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/a.txt"), "a").unwrap();
+        std::fs::write(dir.join("b.txt"), "b").unwrap();
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(dir.join("real")).output().unwrap();
+        assert!(made.status.success());
+        assert!(inside(&link, &dir.join("real/a.txt")) && inside(&link, &link.join("a.txt")));
+        assert!(!inside(&link, &dir.join("b.txt")) && !inside(&link, &dir.join("real/../b.txt")));
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

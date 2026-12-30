@@ -187,7 +187,8 @@ The page says when Pier last looked: **Last checked …** or **Never checked**. 
 
 | Line | What **Update** does | When it applies |
 |---|---|---|
-| **Pier** | Gets the new source code and builds Pier. It takes a few minutes. The line counts what is new, such as "3 new commits". | After **Relaunch Pier** |
+| **Pier**, installed | Downloads the new version from GitHub. The line names it, such as "0.2.0 available". | After **Relaunch Pier** |
+| **Pier**, built from its source | Gets the new source code and builds Pier. It takes a few minutes. The line counts what is new, such as "3 new commits". | After **Relaunch Pier** |
 | **Pi** | Runs `pi update --self`. | In new conversations: open ones keep the Pi they started with |
 | **Browser engine · WebView2** | Nothing: Windows keeps it up to date (**By Windows**). | |
 | **Browser server · Playwright MCP** | Downloads the newer version of the program Pi drives the browser with. | In new conversations |

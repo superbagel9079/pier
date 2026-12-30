@@ -10,7 +10,7 @@ Pier is a Windows application that drives Pi, a coding agent: it shows what Pi d
 
 If you are new to Pier, read these in order:
 
-1. [Getting started](getting-started.md): build Pier, give Pi a model, and have a first conversation. The [words used in these pages](getting-started.md#words-used-in-these-pages) are explained there.
+1. [Getting started](getting-started.md): install Pier, give Pi a model, and have a first conversation. The [words used in these pages](getting-started.md#words-used-in-these-pages) are explained there.
 2. [The message box](message-box.md): send a message, add a file or an image.
 3. [Approvals](approvals.md#answer-a-request): answer when Pi asks, and know [what this does not protect against](approvals.md#what-this-protects-against-and-what-it-does-not).
 4. [Restore points](restore-points.md#go-back): put your files back when a change is not what you wanted.
@@ -24,7 +24,7 @@ When something goes wrong, go to [Troubleshooting](troubleshooting.md#where-to-l
 
 | Page | What it covers |
 | --- | --- |
-| [Getting started](getting-started.md) | What Pier needs, how to build and start it, the first conversation, the parts of the window |
+| [Getting started](getting-started.md) | What Pier needs, how to install and start it, the first conversation, the parts of the window |
 | [Conversations](conversations.md) | Starting, reading, searching, stopping, forking and closing conversations; tabs, panes and the left column |
 | [The message box](message-box.md) | Writing to Pi, dictating, adding files, images, a film or a browser page, choosing the mode and the model |
 | [Keyboard and mouse](keyboard.md) | Every shortcut and every mouse gesture |
@@ -60,7 +60,8 @@ When something goes wrong, go to [Troubleshooting](troubleshooting.md#where-to-l
 
 | I want to | Go to |
 | --- | --- |
-| Build and start Pier | [Build and start Pier](getting-started.md#build-and-start-pier) |
+| Install Pier | [Install Pier](getting-started.md#install-pier) |
+| Build Pier from its source | [Build Pier yourself](getting-started.md#build-pier-yourself) |
 | Give Pi a key or sign in to a model provider | [Connect a provider](models-and-agents.md#connect-a-provider) |
 | Use a model that runs on my computer | [Local servers and other endpoints](models-and-agents.md#local-servers-and-other-endpoints) |
 | Work in a folder for the first time | [Add a project](projects.md#add-a-project) |

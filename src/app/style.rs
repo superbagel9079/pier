@@ -877,6 +877,39 @@ pub fn faded(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, widt
     galley
 }
 
+/// A file's name or path, cut in its middle past `width`: two names often differ only at their end, "-v1.docx".
+pub fn middle(ui: &egui::Ui, text: &str, font: &egui::FontId, width: f32) -> String {
+    let fits = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x <= width;
+    if fits(text) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // `n` characters kept: three in five at the end, where a version and a kind are.
+    let cut = |n: usize| chars[..n * 2 / 5].iter().chain(&['…']).chain(&chars[chars.len() - (n - n * 2 / 5)..]).collect::<String>();
+    let (mut kept, mut out) = (0, chars.len());
+    while out - kept > 1 {
+        let n = (kept + out) / 2;
+        if fits(&cut(n)) { kept = n } else { out = n }
+    }
+    cut(kept)
+}
+
+/// `faded`, for a file's name: cut in its middle instead of fading at its end.
+pub fn file_name(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
+    faded(ui, &middle(ui, text, &font, width), font, color, width)
+}
+
+/// A file's name or path as a label in the room there is; cut, it is whole in its tip and for a screen reader.
+pub fn file_label(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32) {
+    let cut = middle(ui, text, &font, ui.available_width() - 1.0);
+    let whole = cut == text;
+    let r = ui.add(egui::Label::new(RichText::new(cut).font(font).color(color)).truncate());
+    if !whole {
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        r.tip(text);
+    }
+}
+
 /// Where a scroll area's content starts in its layer: pass it to `fade_scrolled` once the area is shown.
 pub fn paint_mark(ui: &egui::Ui) -> egui::layers::ShapeIdx {
     ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx())
@@ -1001,6 +1034,20 @@ mod tests {
             let alphas: Vec<u8> = g.rows[0].row.visuals.mesh.vertices.iter().map(|v| v.color.a()).collect();
             assert_eq!(alphas[0], 255);
             assert_eq!(alphas.last(), Some(&0));
+        });
+    }
+
+    #[test]
+    fn a_long_file_name_keeps_its_end() {
+        egui::__run_test_ui(|ui| {
+            let font = egui::FontId::proportional(14.0);
+            let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x;
+            let name = |v| format!("rapport-annuel-été-2026-{v}.docx");
+            let (a, b) = (middle(ui, &name("v1"), &font, 120.0), middle(ui, &name("v2"), &font, 120.0));
+            assert!(a.starts_with("rapp") && a.contains('…') && a.ends_with("v1.docx") && a != b, "{a} {b}");
+            assert!(wide(&a) <= 120.0 && wide(&a) > 100.0, "the room is used");
+            assert_eq!(middle(ui, "a.txt", &font, 120.0), "a.txt");
+            assert_eq!(middle(ui, &name("v1"), &font, 0.0), "…");
         });
     }
 

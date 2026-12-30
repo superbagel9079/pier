@@ -30,6 +30,8 @@ pub struct Found {
     pub mcp_latest: Option<String>,
     /// New commits on the repository's main branch, not in this folder yet.
     pub pier_behind: Option<u32>,
+    /// The version of the last installer on GitHub, for a Pier that came from one.
+    pub pier_latest: Option<String>,
     /// What could not be checked, and why.
     pub errors: Vec<String>,
 }
@@ -70,6 +72,10 @@ const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
 pub const COMMIT: &str = env!("PIER_COMMIT");
 /// The folder Pier was built from.
 pub const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
+
+/// Whether this Pier came with the installer (.github/workflows/release.yml): there is no source here to build from.
+pub const RELEASED: bool = option_env!("PIER_RELEASED").is_some();
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -147,30 +153,56 @@ fn look() -> Found {
     };
     let pi_latest = latest(PI_PACKAGE);
     let mcp_latest = latest(MCP_PACKAGE);
-    let pier_behind = match pier_behind() {
-        Ok(n) => Some(n),
-        Err(e) => {
-            errors.push(format!("Pier: {e}"));
-            None
-        }
-    };
+    let pier = if RELEASED { pier_released().map(|v| (None, Some(v))) } else { pier_behind().map(|n| (Some(n), None)) };
+    let (pier_behind, pier_latest) = pier.unwrap_or_else(|e| {
+        errors.push(format!("Pier: {e}"));
+        (None, None)
+    });
     let (day, time) = (diag::today(), diag::clock());
-    let f = Found { checked_secs: now_secs(), checked_at: format!("{day} {}", &time[..5]), pi_latest, mcp_latest, pier_behind, errors };
+    let f = Found {
+        checked_secs: now_secs(),
+        checked_at: format!("{day} {}", &time[..5]),
+        pi_latest,
+        mcp_latest,
+        pier_behind,
+        pier_latest,
+        errors,
+    };
     diag::info(
         Source::Pier,
         format!(
-            "updates checked: Pi {} (have {}), browser server {} (have {}), Pier {} commit(s) behind",
+            "updates checked: Pi {} (have {}), browser server {} (have {}), Pier: {}",
             f.pi_latest.as_deref().unwrap_or("?"),
             pi_version(),
             f.mcp_latest.as_deref().unwrap_or("?"),
             mcp_version(),
-            f.pier_behind.map_or("?".into(), |n| n.to_string())
+            pier_new(&f).as_deref().unwrap_or("nothing new")
         ),
     );
     for e in &f.errors {
         diag::error(Source::Pier, format!("update check: {e}"));
     }
     f
+}
+
+/// The version of the last release on GitHub.
+fn pier_released() -> Result<String, String> {
+    version_of(&crate::addons::fetch("https://api.github.com/repos/superbagel9079/pier/releases/latest")?)
+}
+
+/// "0.2.0", from GitHub's words about the release tagged "v0.2.0".
+fn version_of(release: &[u8]) -> Result<String, String> {
+    let release: serde_json::Value = serde_json::from_slice(release).map_err(|e| format!("GitHub said something else: {e}"))?;
+    let tag = release["tag_name"].as_str().ok_or("GitHub named no version")?;
+    Ok(tag.trim_start_matches('v').to_owned())
+}
+
+/// What is new for Pier by the last check, in words.
+pub fn pier_new(f: &Found) -> Option<String> {
+    if RELEASED {
+        return f.pier_latest.as_deref().filter(|l| newer(Some(l), VERSION)).map(|l| format!("{l} available"));
+    }
+    f.pier_behind.filter(|n| *n > 0).map(|n| crate::text::count(n as usize, "new commit"))
 }
 
 /// How many commits the repository's main branch has that this folder has not (it fetches, nothing more).
@@ -247,7 +279,7 @@ pub fn newer(latest: Option<&str>, have: &str) -> bool {
 pub fn available() -> Vec<Item> {
     let Some(f) = found() else { return Vec::new() };
     let mut out = Vec::new();
-    if f.pier_behind.is_some_and(|n| n > 0) {
+    if pier_new(&f).is_some() {
         out.push(Item::Pier);
     }
     if newer(f.pi_latest.as_deref(), &pi_version()) {
@@ -274,6 +306,7 @@ pub fn update(item: Item, wake: impl Fn() + Send + Clone + 'static) {
             Item::Pi => pi_update(&["update", "--self"], &step).map(|()| Job::Done(format!("Pi {} installed", pi_version()))),
             Item::Packages => pi_update(&["update", "--extensions"], &step).map(|()| Job::Done("Packages up to date".into())),
             Item::BrowserServer => browser_server_update().map(|v| Job::Done(format!("{MCP_PACKAGE} {v}: new conversations use it"))),
+            Item::Pier if RELEASED => pier_download(&step),
             Item::Pier => pier_update(&step),
         };
         let job = result.unwrap_or_else(Job::Failed);
@@ -313,6 +346,18 @@ pub fn download_browser_server(version: &str) -> Result<(), String> {
         .map_err(|e| format!("could not download {MCP_PACKAGE} {version}: {e}"))
 }
 
+/// The last installer, from GitHub: Relaunch runs it.
+fn pier_download(step: &dyn Fn(&str)) -> Result<Job, String> {
+    step("Downloading Pier…");
+    let setup = std::env::temp_dir().join("pier-setup.exe");
+    let url = "https://github.com/superbagel9079/pier/releases/latest/download/pier-setup.exe";
+    crate::addons::curl(&["--retry", "3", "-o", &setup.display().to_string(), url])?;
+    if let Some(f) = lock().found.as_mut() {
+        f.pier_latest = None;
+    }
+    Ok(Job::Relaunch(setup))
+}
+
 /// Brings the folder up to date and builds Pier aside (the running one is locked): Relaunch swaps them.
 fn pier_update(step: &dyn Fn(&str)) -> Result<Job, String> {
     let dir = Path::new(SOURCE);
@@ -349,14 +394,14 @@ pub fn at_exit() {
     }
 }
 
-/// Once Pier has ended, a helper puts the new build in place of this one and starts it.
+/// Once Pier has ended, a helper puts the new build in place of this one (or runs the installer) and starts it.
 fn relaunch(built: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(SOURCE));
     let script = format!(
         "Wait-Process -Id {} -ErrorAction SilentlyContinue; {}; Start-Process -FilePath {} -WorkingDirectory {}",
         std::process::id(),
-        swap_script(built, &exe),
+        if RELEASED { setup_script(built) } else { swap_script(built, &exe) },
         quoted(&exe),
         quoted(&cwd)
     );
@@ -372,6 +417,13 @@ fn relaunch(built: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(file());
     diag::info(Source::Pier, "relaunching into the new build");
     Ok(())
+}
+
+/// The PowerShell that installs without a window. Another Pier open is not closed: the old version then stays.
+fn setup_script(setup: &Path) -> String {
+    let setup = quoted(setup);
+    let quiet = "'/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCLOSEAPPLICATIONS'";
+    format!("Start-Process -FilePath {setup} -ArgumentList {quiet} -Wait; Remove-Item -LiteralPath {setup} -Force")
 }
 
 /// The PowerShell that puts `built` in place of `exe`. The old one is moved aside first: Windows writes over no program
@@ -430,6 +482,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(after.unwrap() == b"new");
         assert!(kept.unwrap() == b"new", "nothing to copy: the old one comes back");
+    }
+
+    #[test]
+    fn a_release_says_its_version() {
+        assert_eq!(version_of(br#"{"tag_name":"v0.2.0","name":"Pier"}"#).unwrap(), "0.2.0");
+        assert!(version_of(br#"{"message":"Not Found"}"#).is_err() && version_of(b"<html>").is_err());
     }
 
     #[test]

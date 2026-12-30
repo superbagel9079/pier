@@ -302,7 +302,7 @@ pub(super) fn view(ui: &mut egui::Ui, ws: &Workspace, files: &[FilePage], tab: &
             let (word, color) = what(xy, &t);
             let file = !path.ends_with('/');
             let icon = if file { super::files_view::file_icon(Path::new(now)) } else { icons::FOLDER };
-            let r = super::info::row(ui, icon, name, dir, super::info::small(ui, word, color), false, 0.0);
+            let r = super::info::file_row(ui, icon, name, dir, super::info::small(ui, word, color), false, 0.0);
             let whole = repo.root.join(now);
             if r.tip(path).clicked() && file && whole.is_file() {
                 super::files_view::request(ui.ctx(), whole, None);

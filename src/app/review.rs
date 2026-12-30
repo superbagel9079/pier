@@ -86,7 +86,7 @@ fn file_row(ui: &mut egui::Ui, tab: &Tab, f: &Touched, icon: icons::Icon, id: eg
     };
     let right = side(ui, f);
     let taken = ui.fonts_mut(|x| x.layout_job(right.clone())).size().x;
-    let r = super::info::row(ui, icon, name, &after, right, !inside, 24.0);
+    let r = super::info::file_row(ui, icon, name, &after, right, !inside, 24.0);
     let button = id.with("open the file");
     let mut whole = false;
     if inside && (r.contains_pointer() || r.has_focus() || unfolded || ui.memory(|m| m.has_focus(button))) {

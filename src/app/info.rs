@@ -374,6 +374,34 @@ pub(super) fn row(
     quiet: bool,
     spare: f32,
 ) -> egui::Response {
+    row_named(ui, icon, (name, style::faded), after, right, quiet, spare)
+}
+
+/// `row`, for a file: a long name is cut in its middle.
+pub(super) fn file_row(
+    ui: &mut egui::Ui,
+    icon: icons::Icon,
+    name: &str,
+    after: &str,
+    right: egui::text::LayoutJob,
+    quiet: bool,
+    spare: f32,
+) -> egui::Response {
+    row_named(ui, icon, (name, style::file_name), after, right, quiet, spare)
+}
+
+/// How a name is drawn in the room it has: `style::faded` or `style::file_name`.
+type Cut = fn(&egui::Ui, &str, egui::FontId, egui::Color32, f32) -> std::sync::Arc<egui::Galley>;
+
+fn row_named(
+    ui: &mut egui::Ui,
+    icon: icons::Icon,
+    (name, cut): (&str, Cut),
+    after: &str,
+    right: egui::text::LayoutJob,
+    quiet: bool,
+    spare: f32,
+) -> egui::Response {
     let t = style::theme(ui);
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
@@ -395,7 +423,7 @@ pub(super) fn row(
     style::paint_icon(ui, icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 7.0, mid), egui::Vec2::splat(14.0)), 14.0, t.dim);
     let x = rect.left() + 22.0;
     let body = egui::TextStyle::Body.resolve(ui.style());
-    let g = style::faded(ui, name, body, if quiet { t.dim } else { t.fg }, (end - x).max(0.0));
+    let g = cut(ui, name, body, if quiet { t.dim } else { t.fg }, (end - x).max(0.0));
     let (after_x, base) = (x + g.size().x + 8.0, mid - g.size().y / 2.0 + style::baseline(&g));
     ui.painter().galley(egui::pos2(x, mid - g.size().y / 2.0), g, t.fg);
     if !after.is_empty() && end - after_x > 16.0 {

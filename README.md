@@ -94,9 +94,15 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
   passes with Pi 1.11.0.
 - git, for restore points, worktrees and the Git view.
 - WebView2 (part of Windows 11), for the browser pane.
-- A recent stable Rust (edition 2024).
+- A recent stable Rust (edition 2024), only to build Pier yourself.
 
-## Run
+## Install
+
+Download [pier-setup.exe](https://github.com/superbagel9079/pier/releases/latest/download/pier-setup.exe) and open it. It installs Pier for your account, without an
+administrator. Windows may say it does not know the publisher, because the file is not signed: **More info**, then
+**Run anyway**. Install Pi first: see [Getting started](docs/getting-started.md#install-pier).
+
+## Run from the source
 
 ```powershell
 cargo run --release

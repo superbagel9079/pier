@@ -124,7 +124,7 @@ impl PierApp {
                             let title = tab.title();
                             let state = tab.t.state();
                             let width = if active { active_title } else { max_title };
-                            let look = Look { mark: Some(&tab.folder), state: Some(state), edited: false, resized };
+                            let look = Look { mark: Some(&tab.folder), state: Some(state), edited: false, file: false, resized };
                             let (r, closed) = tab_item(ui, tab.id, icons::MESSAGE_SQUARE, &title, width, active, true, look);
                             // The whole title (the tab may cut it), its folder, and what Pi is doing there.
                             let mut tip = format!("{title}\n{}", super::folder_name(&tab.folder));
@@ -181,7 +181,7 @@ impl PierApp {
                             let icon = super::files_view::file_icon(&file.path);
                             let id = super::panes::file_id(&file.path);
                             let width = if active { active_title } else { max_title };
-                            let look = Look { edited: file.dirty(), resized, ..Look::default() };
+                            let look = Look { edited: file.dirty(), file: true, resized, ..Look::default() };
                             let (r, closed) = tab_item(ui, id, icon, &file.name(), width, active, true, look);
                             // Taken by the pointer, a file goes beside a conversation, in a pane.
                             if r.drag_started()
@@ -342,6 +342,8 @@ struct Look<'a> {
     mark: Option<&'a std::path::Path>,
     state: Option<State>,
     edited: bool,
+    /// A file's: its name is cut in its middle, not faded at its end.
+    file: bool,
     /// The strip's own width just changed: the chip is where it goes at once.
     resized: bool,
 }
@@ -360,14 +362,15 @@ fn tab_item(
     closable: bool,
     look: Look,
 ) -> (egui::Response, bool) {
-    let Look { mark, state, edited, resized } = look;
+    let Look { mark, state, edited, file, resized } = look;
     let t = style::theme(ui);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let key = egui::Id::NULL.with(("tab chip", id));
     let on = motion::toggle(ui.ctx(), key.with("active"), active, motion::QUICK);
     let color = style::mix(t.dim, t.fg, on);
+    let cut = if file { style::middle(ui, title, &font, max_title) } else { title.to_owned() };
     // No room for a title: the icon alone (its tip says the title).
-    let mut galley = (max_title > 0.0).then(|| style::faded(ui, title, font.clone(), color, max_title));
+    let mut galley = (max_title > 0.0).then(|| style::faded(ui, &cut, font.clone(), color, max_title));
     let text = galley.as_ref().map_or(0.0, |g| 8.0 + g.size().x.min(max_title));
     let around = TAB_PAD + 14.0 + if closable { 26.0 } else { 12.0 };
     let width = around + text;
@@ -388,7 +391,7 @@ fn tab_item(
     if (wide - width).abs() > 0.5 {
         // On its way, its title fills the room there is, fading out at its end as ever.
         let room = wide - around - 8.0;
-        galley = (room > 1.0).then(|| style::faded(ui, title, font, color, room));
+        galley = (room > 1.0).then(|| style::faded(ui, &cut, font, color, room));
     }
     let rect = egui::Rect::from_min_size(egui::pos2(x, room.top()), egui::vec2(wide, TAB_H));
     let response = ui.interact(rect, key, sense).on_hover_cursor(egui::CursorIcon::PointingHand);

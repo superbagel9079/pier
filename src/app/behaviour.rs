@@ -2280,7 +2280,10 @@ fn what_waits_is_listed_under_the_rails_icon() {
 /// Two conversations compared, each in its copy of a project, the first one's having a file more. Gives the test's folder.
 pub(super) fn compared(app: &mut PierApp, name: &str) -> std::path::PathBuf {
     use pier::git::git;
-    let root = std::env::temp_dir().join(format!("pier-compare-{name}-{}", std::process::id()));
+    // By the name git gives it: GitHub's temporary folder is a short one (`RUNNER~1`).
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let temp = std::path::Path::new(temp.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let root = temp.join(format!("pier-compare-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let repo = root.join("shop");
     std::fs::create_dir_all(&repo).unwrap();

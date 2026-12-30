@@ -1,0 +1,60 @@
+# The installer: built, installed and removed on GitHub's machine. By hand (Actions, Release, Run workflow) it only makes
+# the file, kept with the run; a tag `v0.2.0`, the version of Cargo.toml, also publishes it as a release.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # The C runtime inside pier.exe: a new PC has no vcruntime140.dll.
+      RUSTFLAGS: -C target-feature=+crt-static
+      # Its updates come from the releases, not from a source folder (src/updates.rs).
+      PIER_RELEASED: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Version
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "The tag is $env:GITHUB_REF_NAME, Cargo.toml says $version"
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: cargo build --release --locked --bin pier
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          ./installer/third-party.ps1
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$env:VERSION" installer\pier.iss
+          if ($LASTEXITCODE) { throw 'Inno Setup failed' }
+
+      - name: Install it, use it, remove it
+        shell: pwsh
+        run: ./installer/try.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pier-setup
+          path: target/installer/pier-setup.exe
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME target/installer/pier-setup.exe --verify-tag --title "Pier $env:VERSION" --generate-notes

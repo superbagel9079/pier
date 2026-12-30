@@ -63,8 +63,9 @@ Requests Pier makes, or starts a program to make:
 | What | Address | When |
 |---|---|---|
 | Update check of Pi and of the browser server | `registry.npmjs.org` | At start, if the last check is older than **Check for updates** says (a week by default); and with **Check now** |
-| Update check of Pier | The repository Pier came from, with `git fetch origin main` in the folder it was built from | The same check |
-| Pier's update | `git pull`, then a build that may download Rust packages | When you click **Update** |
+| Update check of Pier, installed | `api.github.com` | The same check |
+| Update check of Pier, built from its source | The repository Pier came from, with `git fetch origin main` in the folder it was built from | The same check |
+| Pier's update | Installed: `github.com`, the new `pier-setup.exe`. Built from its source: `git pull`, then a build that may download Rust packages | When you click **Update** |
 | Pi's update, packages | Pi's own commands (`pi update`, `pi install`, `pi remove`) | When you click |
 | The browser server, Playwright MCP | npm, through `npx` | At start, only if an older version than Pier's own is set up; with **Update**; and when Pi first uses the browser, if the copy on disk is missing |
 | The catalog of skills | `api.github.com`, `raw.githubusercontent.com` | When you open **Discover** in **Skills**, type a repository there, or install a skill |
@@ -79,7 +80,7 @@ Requests Pier makes, or starts a program to make:
 | What [dictation](message-box.md#dictate) needs | `github.com`, 492 MB in two files, each checked against its known SHA-256 | Once, when you click **Download** under the microphone |
 | Pier's browser | The pages you or Pi open. What you type that is not an address is searched on `duckduckgo.com`. | When a page opens |
 
-The catalogs and the checks of Pi and of the browser server are read with Windows' `curl`, over https only. The request gives `Pier` as its program name. It takes 20 seconds and 8 MB at most. The download for dictation goes the same way, without these limits.
+The catalogs and the checks of Pi, of the browser server and of an installed Pier are read with Windows' `curl`, over https only. The request gives `Pier` as its program name. It takes 20 seconds and 8 MB at most. The downloads for dictation and for Pier's update go the same way, without these limits.
 
 Pier listens on `127.0.0.1`, so that Pi can drive its browser: one port from the start, and one of WebView2's while a page is open. Other computers cannot reach them. A program that runs on your PC could.
 
@@ -272,7 +273,7 @@ Close Pier first.
 2. In **Settings** > **Accounts**, sign out if you want the code hosts' tools to forget your accounts.
 3. Close every Pier window.
 4. Delete `%APPDATA%\pier` and `%LOCALAPPDATA%\pier`. This deletes the restore points, unsent messages and any copy that is left. It cannot be undone.
-5. Delete the folder Pier was built from, with `pier.exe`.
+5. Remove Pier in **Installed apps**, in the settings of Windows. If you built it yourself, delete its source folder, with `pier.exe`.
 6. If you keep Pi without Pier, remove the `pier-browser` entry from `%USERPROFILE%\.pi\agent\mcp.json`: it only works when Pier starts Pi.
 7. If you do not keep Pi, uninstall it, then delete `%USERPROFILE%\.pi`. This deletes your conversations and keys.
 

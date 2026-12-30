@@ -61,14 +61,14 @@ pub(super) fn show(ui: &mut egui::Ui) {
         // Pier, from its repository.
         separator(ui);
         let commit = if updates::COMMIT.is_empty() { String::new() } else { format!(" · {}", updates::COMMIT) };
-        let pier_new = f.pier_behind.filter(|n| *n > 0).map(|n| pier::text::count(n as usize, "new commit"));
+        let from = if updates::RELEASED { "Installed".to_owned() } else { format!("Built from {}", updates::SOURCE) };
         row(
             ui,
             icons::LAYOUT_PANEL_LEFT,
-            &format!("Pier {}{commit}", env!("CARGO_PKG_VERSION")),
-            &format!("Built from {} · github.com/superbagel9079/pier", updates::SOURCE),
+            &format!("Pier {}{commit}", updates::VERSION),
+            &format!("{from} · github.com/superbagel9079/pier"),
             Item::Pier,
-            pier_new.as_deref(),
+            updates::pier_new(&f).as_deref(),
             &wake,
         );
 

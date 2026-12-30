@@ -2880,6 +2880,31 @@ fn preview_documents() {
     make("sales.md", "sales.xlsx");
     make("talk.md", "talk.pptx");
     let only = std::env::var("PIER_ONLY").ok();
+    if only.as_ref().is_none_or(|o| o == "long-names") {
+        let long = dir.join("long");
+        std::fs::create_dir_all(&long).unwrap();
+        let names = ["v1", "v2"].map(|v| format!("rapport-annuel-du-port-de-plaisance-2026-{v}.txt"));
+        for name in names.iter().chain([&"notes.txt".to_owned()]) {
+            std::fs::write(long.join(name), "The harbour").unwrap();
+        }
+        let mut h = harness(
+            egui::vec2(1300.0, 700.0),
+            true,
+            |_| {},
+            |app| {
+                app.ws.tabs = vec![Tab::offline(&long.to_string_lossy())];
+                app.files = names.iter().map(|n| super::files_view::FilePage::open(long.join(n), long.clone(), None)).collect();
+                app.show_file(0);
+            },
+        );
+        h.run_steps(5);
+        h.get_by_label("Files").click();
+        for _ in 0..20 {
+            h.run_steps(2);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        save(&mut h, "long-names");
+    }
     let shot = |name: &str, file: &str, size: egui::Vec2, dark: bool, then: &dyn Fn(&mut Harness<'_>)| {
         if only.as_ref().is_some_and(|o| !o.split(',').any(|o| o == name)) {
             return;

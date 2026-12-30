@@ -38,6 +38,8 @@ A file changed in this conversation shows the lines added and removed, **changed
 
 **To find a file**, type part of its name in **Find a file**. Pier searches the whole project and shows up to 200 results, the closest folders first. It stops looking after 300,000 names. It searches names only, not the text in the files.
 
+A name too long for its place is cut in its middle, here and in the tabs, so that `report-…-v1.docx` and `report-…-v2.docx` do not look the same.
+
 **To see hidden files**, click the eye. Hidden means: names that start with a dot, files that Windows marks as hidden or system, and the folders `.git`, `node_modules`, `target` and `__pycache__`.
 
 Pier cannot create, rename, move or delete a file from this list. Use Windows for that, or ask Pi.

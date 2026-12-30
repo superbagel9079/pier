@@ -147,7 +147,7 @@ fn found(tab: &mut Tab, ui: &mut egui::Ui) {
                 for (path, added, removed) in files.iter().take(FILES) {
                     let lines = info::small(ui, &format!("+{added} −{removed}"), t.dim);
                     let icon = super::files_view::file_icon(std::path::Path::new(path));
-                    if info::row(ui, icon, path, "", lines, true, 0.0).tip(path).clicked() {
+                    if info::file_row(ui, icon, path, "", lines, true, 0.0).tip(path).clicked() {
                         super::files_view::request(ui.ctx(), tab.folder.join(path), None);
                     }
                 }

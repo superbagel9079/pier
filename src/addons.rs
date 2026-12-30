@@ -500,20 +500,24 @@ pub fn package_command(scope: &Scope, install: bool, source: &str) -> Result<(),
 
 /// `url`'s body, from Windows' own curl: no window, 20 seconds at most, 8 MB at most.
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    // -g: `[1-999]` in an address from a catalog is not 999 requests.
+    curl(&["-g", "--max-time", "20", "--max-filesize", "8000000", url])
+}
+
+/// What Windows' own curl gives with `args`, over https only.
+pub(crate) fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let curl = std::env::var_os("SystemRoot")
         .map(|r| PathBuf::from(r).join("System32").join("curl.exe"))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("curl"));
     let mut cmd = crate::command::quiet_command(curl);
-    // -g: `[1-999]` in an address from a catalog is not 999 requests.
-    cmd.args(["-gsSfL", "--proto", "=https", "--max-time", "20", "--max-filesize", "8000000", "-A", "Pier", url])
-        .stdin(std::process::Stdio::null());
+    cmd.args(["-sSfL", "--proto", "=https", "-A", "Pier"]).args(args).stdin(std::process::Stdio::null());
     let out = cmd.output().map_err(|e| format!("cannot reach the network: {e}"))?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(if why.is_empty() { format!("{url} did not answer") } else { why })
+        Err(if why.is_empty() { format!("{} did not answer", args.last().unwrap_or(&"the site")) } else { why })
     }
 }
 

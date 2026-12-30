@@ -1,10 +1,11 @@
 # Getting started
 
-This page explains what Pier is, how to build it and start it, and how to go through a first conversation from start to end.
+This page explains what Pier is, how to install it and start it, and how to go through a first conversation from start to end.
 
 - [What Pier is](#what-pier-is)
 - [What you need](#what-you-need)
-- [Build and start Pier](#build-and-start-pier)
+- [Install Pier](#install-pier)
+- [Build Pier yourself](#build-pier-yourself)
 - [The first launch](#the-first-launch)
 - [Give Pi a model](#give-pi-a-model)
 - [Your first conversation](#your-first-conversation)
@@ -33,16 +34,23 @@ Pier contains no AI model and does not replace Pi. You need Pi on the computer, 
 | Windows 10 or 11 | Pier uses functions of Windows that other systems do not have | Yes |
 | Pi, installed with its managed installer | The agent itself. Pier looks for it at `%USERPROFILE%\.pi\agent\bin\pi-launcher.js` | Yes |
 | Node | Runs Pi. Pier uses `%LOCALAPPDATA%\pi-node\current\node.exe` when it exists, otherwise the `node` found through the PATH | Yes |
-| A recent stable Rust (edition 2024) | To build Pier from its source code | Yes, to build |
+| A recent stable Rust (edition 2024) | To build Pier from its source code | Only to [build Pier yourself](#build-pier-yourself) |
 | git | [Restore points](restore-points.md), the list of files behind `@`, [worktrees and the Git tab](git.md) | Recommended |
 | WebView2, part of Windows 11 | The [browser pane](browser.md) | Only for the browser |
 | npx, which comes with Node | [MCP servers](add-ons.md) started with npx | Only for those servers |
 
 Another install layout of Pi is not supported: there is no setting for its place.
 
-## Build and start Pier
+## Install Pier
 
-There is no installer in the repository: you build Pier from its source code.
+1. Install Pi first, with its own installer, if it is not there yet.
+2. Download [pier-setup.exe](https://github.com/superbagel9079/pier/releases/latest/download/pier-setup.exe). All the versions are on the [releases page](https://github.com/superbagel9079/pier/releases).
+3. Open the file. Windows may show **Windows protected your PC**: the file is not signed, so Windows does not know who made it. If you downloaded it from the address above, click **More info**, then **Run anyway**.
+4. Follow the steps. Pier goes in `%LOCALAPPDATA%\Programs\Pier`, for your account only: no administrator is needed. It is then in the Start menu.
+
+When a newer version is out, [Updates](settings.md#updates) says so and installs it. To remove Pier, use **Installed apps** in the settings of Windows. Your settings, conversations and restore points stay: see [Remove everything](data-and-privacy.md#remove-everything).
+
+## Build Pier yourself
 
 1. Open PowerShell in the folder of the Pier repository.
 2. Run:

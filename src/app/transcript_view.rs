@@ -806,6 +806,8 @@ struct Line {
     icon: icons::Icon,
     failed: bool,
     words: egui::text::LayoutJob,
+    /// The words whole, when `words` has them cut.
+    whole: Option<String>,
     /// At the line's right end: the lines a change added and removed.
     count: Option<(usize, usize)>,
     tip: String,
@@ -818,7 +820,7 @@ struct Line {
 /// One of Pi's steps in an open run: an icon saying what kind of step, its line, and a chevron that shows under the
 /// pointer (or while open); a click on the line opens what it holds, faded in, under the text.
 fn step(ui: &mut egui::Ui, id: egui::Id, line: Line, body: impl FnOnce(&mut egui::Ui)) {
-    let Line { icon, failed, words, count, tip, openable, starts_open } = line;
+    let Line { icon, failed, words, whole, count, tip, openable, starts_open } = line;
     let mut open = openable && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(starts_open);
     let t = style::theme(ui);
     let head_id = id.with("head");
@@ -828,8 +830,9 @@ fn step(ui: &mut egui::Ui, id: egui::Id, line: Line, body: impl FnOnce(&mut egui
     let behind = ui.painter().add(egui::Shape::Noop);
     let count = count.map(|(added, removed)| super::review::counts(ui, added, removed));
     // Said with the spaces the line only draws.
-    let mut name = String::new();
-    for job in std::iter::once(&words).chain(&count) {
+    let said = whole.is_none().then_some(&words);
+    let mut name = whole.unwrap_or_default();
+    for job in said.into_iter().chain(&count) {
         for s in &job.sections {
             if !name.is_empty() && (s.leading_space > 0.0 || s.byte_range.start.0 == 0) {
                 name.push(' ');
@@ -1524,7 +1527,16 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
             words.append(&size, 6.0, egui::TextFormat::simple(body, t.dim.gamma_multiply(0.75)));
             let id = step_id(act.tab_id, i);
             let openable = !e.text.trim().is_empty();
-            let line = Line { icon: icons::LIGHTBULB, failed: false, words, count: None, tip: String::new(), openable, starts_open: false };
+            let line = Line {
+                icon: icons::LIGHTBULB,
+                failed: false,
+                words,
+                whole: None,
+                count: None,
+                tip: String::new(),
+                openable,
+                starts_open: false,
+            };
             step(ui, id, line, |ui| thought(ui, id, &e.text));
         }
         Kind::Tool if e.is_agents() => super::agents_view::card(ui, act.tab_id, i, e, &act.asking),
@@ -1541,6 +1553,18 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
             let verb = if e.ok.is_none() { verb_now(name) } else { step_verb(name) };
             let centred = |font, color| egui::TextFormat { valign: egui::Align::Center, ..egui::TextFormat::simple(font, color) };
             header.append(verb, 0.0, centred(body.clone(), color));
+            // A path is known by its end: cut in its middle, clear of the icon, the chevron and the lines counted.
+            let mut whole = None;
+            let mut target = target;
+            if matches!(name, "read" | "write" | "edit" | "make_document" | "ls") {
+                let verb = ui.painter().layout_no_wrap(verb.to_owned(), body.clone(), color).size().x;
+                let counts = if e.diff.is_some() { 90.0 } else { 0.0 };
+                let cut = style::middle(ui, &target, &body, ui.available_width() - verb - 52.0 - counts);
+                if cut != target {
+                    whole = Some(target.into_owned());
+                    target = cut.into();
+                }
+            }
             header.append(&target, 6.0, centred(body, color));
             let icon = match name {
                 "bash" | "powershell" => icons::TERMINAL,
@@ -1562,6 +1586,10 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
                 header.append(&format!(" {who} "), 8.0, tag);
                 tip += &format!("Needed a permission: {who}.");
             }
+            if let Some(path) = &mut whole {
+                tip = format!("{path}\n{tip}");
+                *path = format!("{verb} {path}");
+            }
             super::search::mark(ui, &mut header);
             let id = step_id(act.tab_id, i);
             let rows = asked(e);
@@ -1569,6 +1597,7 @@ fn entry(ui: &mut egui::Ui, i: usize, entries: &[Entry], act: &mut Actions) {
                 icon,
                 failed: e.ok == Some(false),
                 words: header,
+                whole,
                 count: e.diff.is_some().then_some(e.diff_counts),
                 tip: tip.trim_end().to_owned(),
                 openable: e.diff.is_some() || !rows.is_empty() || e.output.is_some(),

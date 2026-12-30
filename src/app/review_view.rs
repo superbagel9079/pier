@@ -155,8 +155,9 @@ fn remarks(ui: &mut egui::Ui, tab: &Tab, root: &Path, r: &Review) {
         ui.add_space(8.0);
         if let Some((path, line)) = &remark.at {
             let words = line.map_or_else(|| path.clone(), |n| format!("{path}:{n}"));
+            let words = style::middle(ui, &words, &egui::TextStyle::Small.resolve(ui.style()), ui.available_width() - 1.0);
             let link = egui::Label::new(RichText::new(words).small().color(t.link)).truncate().sense(egui::Sense::click());
-            if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).tip("Open the file there").clicked() {
+            if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).tip(format!("Open {path} there")).clicked() {
                 files_view::request_line(ui.ctx(), root.join(path), *line);
             }
             ui.add_space(2.0);

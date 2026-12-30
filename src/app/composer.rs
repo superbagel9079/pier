@@ -250,6 +250,10 @@ pub(super) fn show(tab: &mut Tab, ui: &mut egui::Ui, settings: &Settings, active
                         ui.label(RichText::new(&header).small().weak());
                         ui.add_space(4.0);
                         for (n, (label, description, p)) in lines.iter().enumerate() {
+                            // A path is known by its end; Pi's commands are short.
+                            let font = egui::TextStyle::Button.resolve(ui.style());
+                            let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x - 1.0;
+                            let label = &if matches!(p, Pick::File(_)) { style::middle(ui, label, &font, room) } else { label.clone() };
                             let text = match description {
                                 Some(d) => egui::Button::new(RichText::new(label)).right_text(RichText::new(d).small().weak()),
                                 None => egui::Button::new(RichText::new(label)),
@@ -901,7 +905,8 @@ fn big_on_hover(r: egui::Response, texture: &egui::TextureHandle, caption: &str,
 /// True on a click.
 pub(super) fn chip(ui: &mut egui::Ui, icon: icons::Icon, color: egui::Color32, text: &str, hint: &str, removable: bool) -> bool {
     let t = style::theme(ui);
-    let mut chip = egui::Button::image_and_text(style::image(icon, 14.0).tint(color), RichText::new(text).small().color(t.fg))
+    let shown = style::middle(ui, text, &egui::TextStyle::Small.resolve(ui.style()), 240.0);
+    let mut chip = egui::Button::image_and_text(style::image(icon, 14.0).tint(color), RichText::new(shown).small().color(t.fg))
         .fill(t.wash(0.06))
         .min_size(egui::vec2(0.0, 28.0));
     if removable {

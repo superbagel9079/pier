@@ -371,7 +371,7 @@ fn worktree(ui: &mut egui::Ui, agent: &Agent, w: &Worktree) {
                     _ => t.yellow,
                 };
                 ui.label(RichText::new(status).small().strong().color(color));
-                ui.add(egui::Label::new(small(path, t.fg)).truncate());
+                style::file_label(ui, path, egui::TextStyle::Small.resolve(ui.style()), t.fg);
             });
         }
         if c.files.len() > 8 {

@@ -345,6 +345,7 @@ An error in `presets.json` shows where the presets are listed. "Cannot open pres
 | "could not download @playwright/mcp …" | npm is missing or has no network |
 | "Pi could not update" | Run `pi update --self` in a terminal |
 | **Relaunch Pier** opened the old version | The new build could not be put in place. The old program is put back. Close every Pier window, then update again. |
+| "Windows protected your PC", when you open `pier-setup.exe` | The file is not signed. If it comes from [Pier's releases](https://github.com/superbagel9079/pier/releases), click **More info**, then **Run anyway**. |
 
 ## Settings and Pier's files
 
@@ -385,4 +386,4 @@ When you close Pier with a file not saved, or with a message that could not be k
 - Only the conversations in Pi's default folder are listed.
 - A moving GIF shows its first picture only.
 - Widgets, titles and prefilled editor text that some of Pi's extensions show in a terminal are not shown in Pier.
-- Pier has no installer: it is built from its source. See [Development](development.md#releases-and-updates).
+- The installer is not signed, so Windows warns before it opens it. See [Install Pier](getting-started.md#install-pier).

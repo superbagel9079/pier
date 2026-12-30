@@ -1004,7 +1004,8 @@ fn pane_head(ui: &mut egui::Ui, me: &Shown, active: bool, closable: bool, choice
     let left = rect.left() + 28.0;
     let room = close_rect.left() - 26.0 - left;
     let font = egui::TextStyle::Small.resolve(ui.style());
-    let g = style::faded(ui, &me.title, font.clone(), if active { t.fg } else { t.dim }, room);
+    let cut = if me.dot.is_none() { style::file_name } else { style::faded };
+    let g = cut(ui, &me.title, font.clone(), if active { t.fg } else { t.dim }, room);
     let width = g.size().x.min(room);
     let cut = ui.painter().layout_no_wrap(me.title.clone(), font.clone(), t.fg).size().x > room;
     let middle = rect.center().y;
