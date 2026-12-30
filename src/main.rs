@@ -39,6 +39,8 @@ fn main() -> eframe::Result {
         let viewport = eframe::egui::ViewportBuilder::default()
             .with_decorations(false)
             .with_transparent(see_through)
+            // Not egui's: Pier sets its own, from pier.exe (app/window.rs).
+            .with_icon(eframe::egui::IconData::default())
             .with_min_inner_size(app::MIN_SIZE);
         let mut options = eframe::NativeOptions { renderer, viewport, run_and_return: true, ..Default::default() };
         pier::diag::info(pier::diag::Source::Pier, format!("window: {renderer:?}, see-through {see_through}"));

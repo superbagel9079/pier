@@ -26,6 +26,7 @@ pub struct Notifier {
 #[cfg(windows)]
 mod win {
     use super::{CLICKED, Ordering};
+    use crate::app::window;
     use eframe::egui;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -33,7 +34,9 @@ mod win {
         DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
         NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HICON, GetClassLongPtrW, IDI_APPLICATION, LoadIconW, WM_APP, WM_LBUTTONUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, IDI_APPLICATION, LoadIconW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_APP, WM_LBUTTONUP, WM_SETICON,
+    };
 
     /// The notification icon's id among Pier's window's.
     const ID: u32 = 1;
@@ -56,11 +59,22 @@ mod win {
         0
     }
 
-    /// Hears the clicks from now on.
+    /// Pier's icon by the clock (an `HICON`).
+    static ICON: OnceLock<isize> = OnceLock::new();
+
+    /// Hears the clicks from now on, and gives the window Pier's icon.
     pub fn listen(hwnd: isize, ctx: &egui::Context) {
         let _ = ASLEEP.set(ctx.clone());
         // SAFETY: Pier's own live window, on the thread that made it; 2, as window.rs has 1.
         unsafe { SetWindowSubclass(hwnd as _, Some(hear), 2, 0) };
+        for (which, size) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let Some(icon) = window::icon(hwnd as _, size) else { continue };
+            // SAFETY: Pier's own window, and an icon that is never let go.
+            unsafe { SendMessageW(hwnd as _, WM_SETICON, which as _, icon as _) };
+            if which == ICON_SMALL {
+                let _ = ICON.set(icon as isize);
+            }
+        }
     }
 
     /// `text` into a fixed UTF-16 field, cut to fit with its closing 0.
@@ -87,11 +101,8 @@ mod win {
         let mut d = data(hwnd);
         d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         d.uCallbackMessage = ABOUT_ICON;
-        // SAFETY: reads the icon of Pier's own live window class; falls back to Windows' application icon.
-        unsafe {
-            let own = GetClassLongPtrW(hwnd as _, GCLP_HICON);
-            d.hIcon = if own != 0 { own as _ } else { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-        }
+        // SAFETY: Windows' own application icon, when Pier's is missing.
+        d.hIcon = ICON.get().map_or_else(|| unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }, |i| *i as _);
         fill(&mut d.szTip, "Pier");
         // SAFETY: a filled NOTIFYICONDATAW for Pier's own window.
         unsafe { Shell_NotifyIconW(NIM_ADD, &d) != 0 }

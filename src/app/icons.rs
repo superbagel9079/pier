@@ -201,3 +201,55 @@ pub const LOG_OUT: Icon = ("bytes://icon/log-out.svg", br##"<svg xmlns="http://w
 pub const ELLIPSIS: Icon = ("bytes://icon/ellipsis.svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="white"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></g></svg>"##);
 pub const KEY: Icon = ("bytes://icon/key.svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6m4.1-4.1 3 3L22 7l-3-3"/></g></svg>"##);
 pub const PRINTER: Icon = ("bytes://icon/printer.svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6"/><rect x="6" y="14" width="12" height="8" rx="1"/></svg>"##);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// assets/pier.svg as an icon file: each size Windows asks for drawn apart, so that none is a shrunk one.
+    fn ico() -> Vec<u8> {
+        let mut pictures = Vec::new();
+        for side in [16u32, 20, 24, 32, 40, 48, 64, 256] {
+            let hint = load::SizeHint::Size { width: side, height: side, maintain_aspect_ratio: true };
+            let drawn = Loader::draw(include_bytes!("../../assets/pier.svg"), hint).unwrap();
+            let rgba: Vec<[u8; 4]> = drawn.pixels.iter().map(|p| p.to_srgba_unmultiplied()).collect();
+            let mut data = Vec::new();
+            if side == 256 {
+                let mut png = png::Encoder::new(&mut data, side, side);
+                png.set_color(png::ColorType::Rgba);
+                png.write_header().unwrap().write_image_data(rgba.as_flattened()).unwrap();
+            } else {
+                // A bitmap as Windows has them in an icon: from the bottom up, blue first, then a mask it no longer reads.
+                let mask = (side.div_ceil(32) * 4 * side) as usize;
+                for n in [40, side, side * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+                    data.extend(n.to_le_bytes());
+                }
+                for row in rgba.chunks(side as usize).rev() {
+                    data.extend(row.iter().flat_map(|[r, g, b, a]| [*b, *g, *r, *a]));
+                }
+                data.resize(data.len() + mask, 0);
+            }
+            pictures.push((side, data));
+        }
+        let mut file: Vec<u8> = [0u16, 1, pictures.len() as u16].iter().flat_map(|n| n.to_le_bytes()).collect();
+        let mut at = 6 + 16 * pictures.len();
+        for (side, data) in &pictures {
+            file.extend([*side as u8, *side as u8, 0, 0, 1, 0, 32, 0]); // 256 is written 0
+            file.extend((data.len() as u32).to_le_bytes());
+            file.extend((at as u32).to_le_bytes());
+            at += data.len();
+        }
+        file.extend(pictures.into_iter().flat_map(|(_, data)| data));
+        file
+    }
+
+    /// Pier's icon file is its drawing. After a change of the drawing, PIER_ICON=1 writes the file anew.
+    #[test]
+    fn the_icon_file_is_the_drawing() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/pier.ico");
+        if std::env::var_os("PIER_ICON").is_some() {
+            std::fs::write(path, ico()).unwrap();
+        }
+        assert!(std::fs::read(path).unwrap() == ico(), "assets/pier.svg changed: run this test with PIER_ICON=1");
+    }
+}

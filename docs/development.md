@@ -332,6 +332,14 @@ This build differs from `cargo build --release` in two ways. The C runtime is in
 
 Do not give others a `pier.exe` built on your PC: it holds the paths of your folders, with your Windows user name.
 
+### Pier's icon
+
+The drawing is `assets/pier.svg`. `assets/pier.ico` is made from it, each size drawn apart, and `build.rs` puts it in `pier.exe`. After a change of the drawing, make the file again:
+
+```powershell
+$env:PIER_ICON = 1; cargo test --bin pier the_icon_file; Remove-Item env:PIER_ICON
+```
+
 ### A Pier built from its source
 
 **The version stays the one in `Cargo.toml`; what tells two builds apart is the commit**, shown in **Settings** > **System** > **Updates**.

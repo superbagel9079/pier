@@ -357,6 +357,22 @@ pub fn hwnd() -> Option<windows_sys::Win32::Foundation::HWND> {
     (h != 0).then_some(h as _)
 }
 
+/// Pier's icon, from pier.exe itself (build.rs), at the size Windows shows it: `SM_CXICON` in the taskbar, `SM_CXSMICON`
+/// by the clock. None in the tests, whose program has no icon. Kept by the caller for as long as Pier runs.
+#[cfg(windows)]
+pub fn icon(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    size: windows_sys::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX,
+) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HMODULE, GetClassLongPtrW, GetSystemMetrics, IMAGE_ICON, LoadImageW};
+    // SAFETY: Pier's own live window, whose class names the program it is in; number 1 there is the icon.
+    let icon = unsafe {
+        let side = GetSystemMetrics(size);
+        LoadImageW(GetClassLongPtrW(hwnd, GCLP_HMODULE) as _, 1 as _, IMAGE_ICON, side, side, 0)
+    };
+    (!icon.is_null()).then_some(icon)
+}
+
 #[cfg(not(windows))]
 pub fn frame(_frame: &eframe::Frame, _dark: bool, _material: Option<pier::settings::Material>) {}
 

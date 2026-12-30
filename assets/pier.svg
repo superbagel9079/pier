@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- The π of Pi as a pier: a deck on two piles, in the water. On a grid of 4, so that it is sharp at 16 and 24 pixels. -->
+  <rect width="32" height="32" rx="4" fill="#17566a"/>
+  <path d="M0 20H32V28a4 4 0 0 1-4 4H4a4 4 0 0 1-4-4Z" fill="#0f3c4b"/>
+  <path d="M4 8H28V12H24V20H20V12H12V20H8V12H4Z" fill="#f4f7f8"/>
+  <path d="M8 20h4v6H8ZM20 20h4v.5q0 1.5 1.5 1.5H28v4h-3q-5 0-5-5Z" fill="#87999f"/>
+</svg>
