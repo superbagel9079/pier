@@ -32,6 +32,8 @@ pub struct Found {
     pub pier_behind: Option<u32>,
     /// The version of the last installer on GitHub, for a Pier that came from one.
     pub pier_latest: Option<String>,
+    /// Pi's packages, installed for all projects, that `pi update` would change.
+    pub packages: Vec<String>,
     /// What could not be checked, and why.
     pub errors: Vec<String>,
 }
@@ -158,6 +160,14 @@ fn look() -> Found {
         errors.push(format!("Pier: {e}"));
         (None, None)
     });
+    let mut packages = Vec::new();
+    for source in crate::addons::packages(&crate::addons::Scope::Everywhere) {
+        match package_new(&source) {
+            Ok(true) => packages.push(source),
+            Ok(false) => {}
+            Err(e) => errors.push(format!("{source}: {e}")),
+        }
+    }
     let (day, time) = (diag::today(), diag::clock());
     let f = Found {
         checked_secs: now_secs(),
@@ -166,6 +176,7 @@ fn look() -> Found {
         mcp_latest,
         pier_behind,
         pier_latest,
+        packages,
         errors,
     };
     diag::info(
@@ -183,6 +194,55 @@ fn look() -> Found {
         diag::error(Source::Pier, format!("update check: {e}"));
     }
     f
+}
+
+/// Where a package comes from, for one that `pi update` may change.
+#[derive(Debug, PartialEq)]
+enum Follows<'a> {
+    Npm(&'a str),
+    /// The folder of its clone, in Pi's own.
+    Git(PathBuf),
+}
+
+/// What `source` follows, as Pi reads it (its core/package-manager.js); `None` for a folder of this computer, and for a
+/// version the source names: Pi keeps that one.
+/// shortcut: an npm range (`^1.2`) counts as a version, though Pi moves inside it; read ranges if one is ever used.
+fn follows(source: &str) -> Option<Follows<'_>> {
+    if let Some(name) = source.strip_prefix("npm:") {
+        let name = name.trim();
+        return (!name.chars().skip(1).any(|c| c == '@')).then_some(Follows::Npm(name));
+    }
+    let address = source.strip_prefix("git:").unwrap_or(source).trim();
+    let address = address.split_once("://").map_or(address, |(_, a)| a);
+    let address = address.strip_prefix("git@").unwrap_or(address);
+    let (host, path) = address.split_once(['/', ':'])?;
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let plain = host.contains('.') && !host.starts_with('.') && path.contains('/') && !path.contains(['@', '\\']) && !path.contains("..");
+    plain.then(|| Follows::Git(crate::pi::config::agent_dir().join("git").join(host).join(path)))
+}
+
+/// Whether Pi keeps a package at the version it has.
+pub fn package_kept(source: &str) -> bool {
+    follows(source).is_none()
+}
+
+/// Whether `pi update` would bring a newer version of a package.
+fn package_new(source: &str) -> Result<bool, String> {
+    match follows(source) {
+        Some(Follows::Npm(name)) => {
+            let file = crate::pi::config::agent_dir().join("npm").join("node_modules").join(name).join("package.json");
+            let version = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok()?["version"].as_str().map(str::to_owned);
+            let Some(have) = std::fs::read(file).ok().and_then(|b| version(&b)) else { return Ok(false) };
+            let latest = crate::addons::fetch(&format!("https://registry.npmjs.org/{}/latest", name.replace('/', "%2F")))?;
+            Ok(newer(version(&latest).as_deref(), &have))
+        }
+        Some(Follows::Git(dir)) if dir.join(".git").exists() => {
+            let there = git(&dir, &["-c", "credential.interactive=false", "ls-remote", "origin", "HEAD"])?;
+            let here = git(&dir, &["rev-parse", "HEAD"])?;
+            Ok(there.split_whitespace().next().is_some_and(|c| c != here.trim()))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// The version of the last release on GitHub.
@@ -288,6 +348,9 @@ pub fn available() -> Vec<Item> {
     if newer(f.mcp_latest.as_deref(), &mcp_version()) {
         out.push(Item::BrowserServer);
     }
+    if !f.packages.is_empty() {
+        out.push(Item::Packages);
+    }
     out
 }
 
@@ -304,7 +367,13 @@ pub fn update(item: Item, wake: impl Fn() + Send + Clone + 'static) {
         };
         let result = match item {
             Item::Pi => pi_update(&["update", "--self"], &step).map(|()| Job::Done(format!("Pi {} installed", pi_version()))),
-            Item::Packages => pi_update(&["update", "--extensions"], &step).map(|()| Job::Done("Packages up to date".into())),
+            Item::Packages => pi_update(&["update", "--extensions"], &step).map(|()| {
+                if let Some(f) = lock().found.as_mut() {
+                    f.packages.clear();
+                    let _ = std::fs::write(file(), serde_json::to_vec_pretty(f).unwrap_or_default());
+                }
+                Job::Done("Packages up to date".into())
+            }),
             Item::BrowserServer => browser_server_update().map(|v| Job::Done(format!("{MCP_PACKAGE} {v}: new conversations use it"))),
             Item::Pier if RELEASED => pier_download(&step),
             Item::Pier => pier_update(&step),
@@ -492,6 +561,52 @@ mod tests {
         let ended = helper(&format!("Set-Content -LiteralPath {} done", quoted(&done))).spawn().unwrap().wait();
         let worked = std::fs::remove_file(&done).is_ok();
         assert!(ended.unwrap().success() && worked);
+    }
+
+    #[test]
+    fn a_package_kept_at_its_version_is_not_offered_again() {
+        for kept in [
+            "git:github.com/acme/tools@v5.4.0",
+            "https://github.com/acme/tools@main",
+            "git:git@github.com:acme/tools@v1",
+            "npm:tools@1.2.3",
+            "npm:@acme/tools@1.2.3",
+            "./tools",
+            "../tools/here",
+            "C:/work/tools",
+            "~/tools",
+            "git:github.com/../tools",
+        ] {
+            assert!(package_kept(kept), "{kept}");
+        }
+        assert_eq!(follows("npm:@acme/tools"), Some(Follows::Npm("@acme/tools")));
+        let clone = Some(Follows::Git(crate::pi::config::agent_dir().join("git/github.com/acme/tools")));
+        for source in [
+            "git:github.com/acme/tools",
+            "https://github.com/acme/tools.git",
+            "git:git@github.com:acme/tools",
+            "ssh://git@github.com/acme/tools",
+        ] {
+            assert_eq!(follows(source), clone, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_package_that_follows_its_repository_is_offered_when_it_has_moved() {
+        let root = crate::pi::config::agent_dir().join("git").join("example.org").join(format!("own{}", std::process::id()));
+        let (there, here) = (root.join("there"), root.join("here"));
+        std::fs::create_dir_all(&there).unwrap();
+        let commit =
+            || git(&there, &["-c", "user.name=a", "-c", "user.email=a@example.org", "commit", "--allow-empty", "-qm", "x"]).unwrap();
+        git(&there, &["init", "-q"]).unwrap();
+        commit();
+        git(&root, &["clone", "-q", "there", "here"]).unwrap();
+        let source = format!("git:example.org/own{}/here", std::process::id());
+        let before = package_new(&source);
+        commit();
+        let after = package_new(&source);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(here.starts_with(&root) && before == Ok(false) && after == Ok(true), "{before:?} {after:?}");
     }
 
     #[test]

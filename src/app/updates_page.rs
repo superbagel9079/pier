@@ -118,13 +118,12 @@ pub(super) fn show(ui: &mut egui::Ui) {
             &wake,
         );
 
-        // Pi's packages: Pi knows whether they have newer versions; updating asks it.
+        // Pi's packages, installed for all projects.
         separator(ui);
-        let read = || pier::addons::packages(&pier::addons::Scope::Everywhere);
-        let packages = super::from_disk(ui.ctx(), "packages", 2.0, read).unwrap_or_default();
+        let packages = packages(ui.ctx());
         let detail = if packages.is_empty() { "None installed".to_owned() } else { packages.join(" · ") };
-        let offer = (!packages.is_empty()).then_some("pi update --extensions");
-        row(ui, icons::PACKAGE, &format!("Packages ({})", packages.len()), &detail, Item::Packages, offer, &wake);
+        let offer = (!f.packages.is_empty()).then(|| pier::text::count(f.packages.len(), "newer version"));
+        row(ui, icons::PACKAGE, &format!("Packages ({})", packages.len()), &detail, Item::Packages, offer.as_deref(), &wake);
     });
     if !f.errors.is_empty() {
         ui.add_space(8.0);
@@ -135,6 +134,16 @@ pub(super) fn show(ui: &mut egui::Ui) {
     if checking || updates::job(Item::Pier).is_some_and(|j| matches!(j, Job::Working(_))) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
+}
+
+/// Whether every package is one Pi keeps at its version.
+fn kept(ui: &egui::Ui) -> bool {
+    let all = packages(ui.ctx());
+    !all.is_empty() && all.iter().all(|p| updates::package_kept(p))
+}
+
+fn packages(ctx: &egui::Context) -> Vec<String> {
+    super::from_disk(ctx, "packages", 2.0, || pier::addons::packages(&pier::addons::Scope::Everywhere)).unwrap_or_default()
 }
 
 /// An item's name and detail, with the settings rows' room around them.
@@ -195,13 +204,16 @@ fn row(
                 }
                 ui.add(egui::Label::new(RichText::new(&e).small().color(t.red)).truncate()).tip(e);
             }
-            // Pi does not say whether a package has a newer version: just updated, nothing more to offer.
-            done => match new.filter(|_| !(item == Item::Packages && matches!(done, Some(Job::Done(_))))) {
+            done => match new {
                 Some(what) => {
                     if ui.add(style::primary(ui, "Update")).clicked() {
                         updates::update(item, wake.clone());
                     }
                     ui.label(RichText::new(what).small().color(t.accent));
+                }
+                None if item == Item::Packages && done.is_none() && kept(ui) => {
+                    ui.label(RichText::new("Fixed version").small().weak())
+                        .tip("The version is in the package's name: Pi keeps it.\nTo change it, install it again with another one.");
                 }
                 None => {
                     let text = match done {

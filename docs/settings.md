@@ -184,7 +184,7 @@ Under **Limits**:
 |---|---|---|---|---|
 | **Check for updates** | **Never**, **Daily**, **Weekly** | Weekly | When Pier starts, it looks whether something has a newer version. It only looks: you choose what to update. | `updateCheck` |
 
-The page says when Pier last looked: **Last checked …** or **Never checked**. **Check now** looks at once. **Update** on a line updates that part. **Update all** updates Pier, Pi and the browser server when they have a newer version. It leaves out the packages: Pi does not say whether they have one, so their line offers **Update** as soon as one is installed.
+The page says when Pier last looked: **Last checked …** or **Never checked**. **Check now** looks at once. **Update** on a line updates that part. **Update all** updates everything that has a newer version.
 
 | Line | What **Update** does | When it applies |
 |---|---|---|
@@ -193,7 +193,7 @@ The page says when Pier last looked: **Last checked …** or **Never checked**. 
 | **Pi** | Runs `pi update --self`. | In new conversations: open ones keep the Pi they started with |
 | **Browser engine · WebView2** | Nothing: Windows keeps it up to date (**By Windows**). | |
 | **Browser server · Playwright MCP** | Downloads the newer version of the program Pi drives the browser with. | In new conversations |
-| **Packages** | Runs `pi update --extensions`, for the packages installed for all projects. | In new conversations |
+| **Packages** | Runs `pi update --extensions`, for the packages installed for all projects. A package installed with a version in its name, such as `git:github.com/acme/tools@v5.4.0`, stays at that one: the line says **Fixed version**. To change it, install it again with another version. | In new conversations |
 
 When something goes wrong here, see [Updates](troubleshooting.md#updates).
 

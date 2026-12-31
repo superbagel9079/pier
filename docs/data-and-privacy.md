@@ -87,6 +87,7 @@ Requests Pier makes, or starts a program to make:
 | What | Address | When |
 |---|---|---|
 | Update check of Pi and of the browser server | `registry.npmjs.org` | At start, if the last check is older than **Check for updates** says (a week by default); and with **Check now** |
+| Update check of your packages, those without a fixed version | `registry.npmjs.org`, or the package's own repository | The same check |
 | Update check of Pier, installed | `api.github.com` | The same check |
 | Update check of Pier, built from its source | The repository Pier came from, with `git fetch origin main` in the folder it was built from | The same check |
 | Pier's update | Installed: `github.com`, the new `pier-setup.exe`. Built from its source: `git pull`, then a build that may download Rust packages | When you click **Update** |
