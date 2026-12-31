@@ -405,18 +405,19 @@ fn relaunch(built: &Path) -> Result<(), String> {
         quoted(&exe),
         quoted(&cwd)
     );
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
-    }
-    cmd.spawn().map(drop).map_err(|e| format!("cannot start the helper: {e}"))?;
+    helper(&script).spawn().map(drop).map_err(|e| format!("cannot start the helper: {e}"))?;
     // What it says was found for this build: the next one looks for itself.
     let _ = std::fs::remove_file(file());
     diag::info(Source::Pier, "relaunching into the new build");
     Ok(())
+}
+
+/// What does the work once Pier has ended. Not a `DETACHED_PROCESS`: PowerShell then ends at once, says all is well, and
+/// has run nothing.
+fn helper(script: &str) -> std::process::Command {
+    let mut cmd = quiet_command("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd
 }
 
 /// The PowerShell that installs without a window. Another Pier open is not closed: the old version then stays.
@@ -482,6 +483,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(after.unwrap() == b"new");
         assert!(kept.unwrap() == b"new", "nothing to copy: the old one comes back");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_helper_does_its_work() {
+        let done = std::env::temp_dir().join(format!("pier-helper-{}", std::process::id()));
+        let ended = helper(&format!("Set-Content -LiteralPath {} done", quoted(&done))).spawn().unwrap().wait();
+        let worked = std::fs::remove_file(&done).is_ok();
+        assert!(ended.unwrap().success() && worked);
     }
 
     #[test]

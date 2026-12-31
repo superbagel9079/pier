@@ -344,6 +344,7 @@ An error in `presets.json` shows where the presets are listed. "Cannot open pres
 | "the build left no …" | The build ended without `pier.exe`. Often an antivirus: look at its history. |
 | "could not download @playwright/mcp …" | npm is missing or has no network |
 | "Pi could not update" | Run `pi update --self` in a terminal |
+| **Relaunch Pier** closes Pier, which does not come back, and the update is offered again | Pier 0.1.0, 0.1.1 and 0.1.2 cannot update themselves. Download [the last installer](https://github.com/superbagel9079/pier/releases/latest/download/pier-setup.exe) and open it, once. Your settings and conversations stay. |
 | **Relaunch Pier** opened the old version | The new build could not be put in place. The old program is put back. Close every Pier window, then update again. |
 | "Windows protected your PC", when you open `pier-setup.exe` | The file is not signed. If it comes from [Pier's releases](https://github.com/superbagel9079/pier/releases), click **More info**, then **Run anyway**. |
 
