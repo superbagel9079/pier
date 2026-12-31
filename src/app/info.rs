@@ -508,6 +508,7 @@ fn waiting(ws: &mut Workspace, ui: &mut egui::Ui, active: Option<u64>) -> bool {
             let plain = whole
                 && a.diff.is_none()
                 && a.risks.is_empty()
+                && a.packages.is_empty()
                 && a.outside.is_none()
                 && !a.unchecked
                 && a.connect.is_none()

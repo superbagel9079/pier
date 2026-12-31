@@ -90,6 +90,7 @@ Requests Pier makes, or starts a program to make:
 | Update check of Pier, installed | `api.github.com` | The same check |
 | Update check of Pier, built from its source | The repository Pier came from, with `git fetch origin main` in the folder it was built from | The same check |
 | Pier's update | Installed: `github.com`, the new `pier-setup.exe`. Built from its source: `git pull`, then a build that may download Rust packages | When you click **Update** |
+| What is known of a package | `api.npmjs.org`, `registry.npmjs.org`, `pypi.org` or `crates.io`, with the name of the package | When Pi wants to install or run one by name. See [Packages](approvals.md#packages). |
 | Pi's update, packages | Pi's own commands (`pi update`, `pi install`, `pi remove`) | When you click |
 | The browser server, Playwright MCP | npm, through `npx` | At start, only if an older version than Pier's own is set up; with **Update**; and when Pi first uses the browser, if the copy on disk is missing |
 | The catalog of skills | `api.github.com`, `raw.githubusercontent.com` | When you open **Discover** in **Skills**, type a repository there, or install a skill |

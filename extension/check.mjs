@@ -74,7 +74,7 @@ for (const [used, types] of [
   [/\bpi\.on\("(\w+)"/g, typesOf("extensions/types.d.ts", "ExtensionAPI")],
   [/\bctx\.(\w+)/g, typesOf("extensions/types.d.ts", "ExtensionContext")],
   [/\bctx\.ui\??\.(\w+)/g, typesOf("extensions/types.d.ts", "ExtensionUIContext")],
-  [/\bregistry\.(\w+)/g, typesOf("model-registry.d.ts", "ModelRegistry")],
+  [/(?<!\/)\bregistry\.(\w+)/g, typesOf("model-registry.d.ts", "ModelRegistry")],
 ]) {
   const names = new Set([...sources.matchAll(used)].map((m) => m[1]));
   const gone = [...names].filter((n) => !new RegExp(`\\b${n}["?(<:]`).test(types));
@@ -1040,6 +1040,75 @@ check((await agents(scout("ask"))).content[0].text === "answered false", "an age
   check((await agents(scout("spend"), { ui: { confirm: () => check(false, "no card for it") } })).content[0].text === "answered false", "an agent's request waits for the conversation's limit");
   gate.mayGoOn = real;
   limit(0, 0);
+}
+
+// The packages a command installs: found in its text, then looked up; no request to the real sites here.
+{
+  const dir = mkdtempSync(join(tmpdir(), "pier-packages-"));
+  mkdirSync(join(dir, "node_modules/.bin"), { recursive: true });
+  writeFileSync(join(dir, "node_modules/.bin/tsc"), "");
+  const names = (command) => mod.packagesOf(command, dir).map((p) => `${p.site} ${p.name}${p.elsewhere ? " elsewhere" : ""}`).join(", ");
+  const cases = {
+    "npm install": "", "npm ci": "", "npm run add foo": "", "npm install ./local ../x.tgz user/repo git+https://x.y/z.git $PKG": "",
+    "npm i -D react@18 @types/node@latest": "npm react, npm @types/node",
+    'cd web && npm install --prefix app "zod@>=3 || 4" > log.txt 2>&1': "npm zod",
+    "pnpm add -F web left-pad; yarn workspace api add koa": "npm left-pad, npm koa",
+    "npx --yes create-thing my-app": "npm create-thing", "npx tsc --noEmit": "", "npx -p typescript tsc": "npm typescript",
+    "npm create vite@latest app": "npm create-vite", "npm i x@npm:real@2": "npm real",
+    "pip install -r requirements.txt": "", "pip install 'requests[socks]>=2' numpy==1.0 .": "PyPI requests, PyPI numpy",
+    "python -m pip install -U flask": "PyPI flask", "py -3 -m pip install flask": "PyPI flask", "uv pip install a-b && uv add c": "PyPI a-b, PyPI c", "uvx --from black blackd": "PyPI black",
+    "pip install -i https://own.example/simple tool": "PyPI tool elsewhere",
+    "cargo add serde@1 --features derive": "crates.io serde", "cargo install --path .": "", "cargo install --git https://x.y/z tool": "crates.io tool elsewhere",
+    'bash -c "npm install foo"': "npm foo", "cmd /c npm.cmd install foo": "npm foo", "CI=1 npm install foo # bar": "npm foo",
+    'git commit -m "npm install foo"': "", 'echo "cargo add support"': "", "cat > README.md <<'EOF'\nnpm install foo\nEOF\nls": "",
+    "npm install a \\\n  b": "npm a, npm b", "git add a b": "", "cargo test": "",
+  };
+  const wrong = Object.entries(cases).filter(([command, want]) => names(command) !== want).map(([command]) => `${command} -> ${names(command)}`);
+  check(wrong.length === 0, `the packages of a command are found${wrong.map((w) => `\n     ${w}`).join("")}`);
+  writeFileSync(join(dir, ".npmrc"), "@acme:registry=https://npm.acme.example/\n//npm.acme.example/:_authToken=x\n");
+  check(names("npm i @acme/kit react") === "npm @acme/kit elsewhere, npm react", "a private scope is not told to npm");
+
+  const real = globalThis.fetch;
+  const asked = [];
+  const daysAgo = (n) => new Date(Date.now() - n * 24 * 3600 * 1000).toISOString();
+  const answers = {
+    "https://api.npmjs.org/downloads/point/last-week/react": { downloads: 279_727_122 },
+    "https://api.npmjs.org/downloads/point/last-week/fresh": { downloads: 40 },
+    "https://registry.npmjs.org/fresh": { time: { created: daysAgo(3) }, "dist-tags": { latest: "1.0.0" } },
+    "https://registry.npmjs.org/held": { time: { created: daysAgo(900) }, "dist-tags": { latest: "0.0.1-security" } },
+    "https://pypi.org/pypi/requests/json": { releases: { 1: [{ upload_time_iso_8601: "2011-02-14T08:49:42Z" }], 2: [] } },
+    "https://pypi.org/pypi/young/json": { releases: { 1: [{ upload_time_iso_8601: daysAgo(1.5) }] } },
+    "https://crates.io/api/v1/crates/serde?include=downloads": { crate: { created_at: "2014-12-05T20:20:39Z", recent_downloads: 587_865_309 } },
+  };
+  let down = false;
+  globalThis.fetch = async (url) => {
+    asked.push(url);
+    if (down) throw new Error("no network");
+    return url in answers ? new Response(JSON.stringify(answers[url])) : new Response("{}", { status: 404 });
+  };
+  await commands["pier-mode"].handler("supervised", { ui: { notify() {}, setStatus() {} } });
+  let card = null;
+  const pctx = { cwd: dir, ui: { confirm: async (_t, m) => ((card = JSON.parse(m)), true), notify() {}, setStatus() {} } };
+  const run = async (command) => ((card = null), await handlers.tool_call({ toolName: "bash", toolCallId: "p", input: { command } }, pctx), card && `${card.risks.join("; ")} | ${card.packages.join("; ")}`);
+  for (const [command, want] of [
+    ["npm install react @acme/kit", " | react: 279.7M downloads a week; @acme/kit: not checked, it does not come from npm"],
+    ["npm install react-codeshifft", "react-codeshifft is not on npm | "],
+    ["npm install fresh held", "fresh: 40 downloads a week, first published 3 days ago; held: taken down by npm | "],
+    ["pip install requests young", "young: first published 1 day ago | requests: first published in 2011"],
+    ["cargo add serde", " | serde: 45.2M downloads a week, first published in 2014"],
+    ["ls -la | wc", " | "],
+  ]) {
+    const got = await run(command);
+    check(got === want, `the card of "${command}"${got === want ? "" : `: ${got}`}`);
+  }
+  check(!asked.some((u) => u.includes("acme")), "the name of a private package is not sent");
+  writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: ["npm install"] }));
+  check((await run("npm install react")) === null && (await run("npm install fresh")) !== null, "an allowed install still asks for a package that looks wrong");
+  down = true;
+  writeFileSync(process.env.PIER_ALLOWLIST, JSON.stringify({ commands: [] }));
+  check((await run("npm install react")) === " | react: not checked, npm did not answer", "without network, the card shows all the same");
+  globalThis.fetch = real;
+  rmSync(dir, { recursive: true, force: true });
 }
 
 // Keys and passwords: blanked in what a tool gives back, before the model gets it.

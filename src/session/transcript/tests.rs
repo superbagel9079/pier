@@ -190,7 +190,7 @@ fn approvals_block_until_answered_or_expired() {
 fn risks_and_the_allowlist_proposal_reach_the_approval() {
     let mut t = Transcript::default();
     let env = r#"{\"pier\":1,\"tool\":\"bash\",\"detail\":\"rm -rf build\",\"outside\":[],\"outsideGuessed\":true,\"diff\":null,\"risks\":[\"deletes recursively\"],\"allowAs\":null}"#;
-    let ok = r#"{\"pier\":1,\"tool\":\"bash\",\"detail\":\"cargo build\",\"outside\":[],\"diff\":null,\"risks\":[],\"allowAs\":\"cargo build\"}"#;
+    let ok = r#"{\"pier\":1,\"tool\":\"bash\",\"detail\":\"cargo build\",\"outside\":[],\"diff\":null,\"risks\":[],\"packages\":[\"serde: 45M downloads a week\"],\"allowAs\":\"cargo build\"}"#;
     feed(
         &mut t,
         &[
@@ -200,6 +200,7 @@ fn risks_and_the_allowlist_proposal_reach_the_approval() {
     );
     assert_eq!(t.approvals[0].risks, ["deletes recursively"]);
     assert_eq!(t.approvals[0].allow_as, None);
+    assert_eq!(t.approvals[1].packages, ["serde: 45M downloads a week"]);
     assert_eq!(t.approvals[1].allow_as.as_deref(), Some("cargo build"));
     assert!(matches!(&t.journal[0], Record::ApprovalRequested { risks, .. } if risks == &["deletes recursively"]));
 }

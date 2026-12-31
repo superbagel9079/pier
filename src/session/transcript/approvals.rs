@@ -37,6 +37,8 @@ struct Envelope {
     #[serde(default)]
     risks: Vec<String>,
     #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
     allow_as: Option<String>,
     #[serde(default)]
     sites: Vec<String>,
@@ -93,6 +95,8 @@ pub struct Approval {
     pub diff: Option<String>,
     /// Why a shell command looks dangerous, one reason per pattern found (a hint, not a guarantee).
     pub risks: Vec<String>,
+    /// What is known of each package a command installs, when nothing is wrong with it.
+    pub packages: Vec<String>,
     /// What "always allow" would add to the allowlist; `None` when this command can never be allowlisted.
     pub allow_as: Option<String>,
     /// The sites a gesture in Pier's browser is on: the user may allow them. Empty: it asks each time.
@@ -129,6 +133,7 @@ impl Transcript {
         let connect = env.as_ref().and_then(|e| e.connect.clone()).filter(|_| env.as_ref().is_some_and(|e| e.tool == "pier_connect"));
         let agent = env.as_ref().and_then(|e| e.agent.clone()).filter(|a| !a.trim().is_empty());
         let sites = env.as_ref().map(|e| e.sites.clone()).unwrap_or_default();
+        let packages = env.as_ref().map(|e| e.packages.clone()).unwrap_or_default();
         let (tool, message, outside, unchecked, path, diff, risks, allow_as) = match env {
             Some(e) => {
                 let outside = e.outside.as_ref().filter(|t| !t.is_empty()).map(|t| outside_warning(t, e.outside_guessed));
@@ -164,6 +169,7 @@ impl Transcript {
             front_since,
             diff,
             risks,
+            packages,
             allow_as,
             sites,
             connect,

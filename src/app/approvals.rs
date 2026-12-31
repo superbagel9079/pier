@@ -136,7 +136,7 @@ fn card(tab: &Tab, ui: &mut egui::Ui, keys: bool) -> Option<(String, Answer)> {
                 .map(|w| ui.painter().layout_no_wrap((*w).to_owned(), body.clone(), t.fg).size().x + pad)
                 .sum();
             let more_width = more.as_ref().map_or(0.0, |g| g.size().x + 12.0);
-            let nothing_else = a.diff.is_none() && a.risks.is_empty() && a.outside.is_none() && !a.unchecked;
+            let nothing_else = a.diff.is_none() && a.risks.is_empty() && a.packages.is_empty() && a.outside.is_none() && !a.unchecked;
             let one_row =
                 one_line && nothing_else && width(ui, &title) + around + buttons + more_width + 8.0 <= ui.available_width();
             // From the right: Allow the one filled, Always and Deny quiet; their tips say their keys.
@@ -216,6 +216,9 @@ fn card(tab: &Tab, ui: &mut egui::Ui, keys: bool) -> Option<(String, Answer)> {
                         style::chip(ui, &format!("Risky: {why}"), t.red);
                     }
                 });
+            }
+            if !a.packages.is_empty() {
+                ui.add(egui::Label::new(RichText::new(a.packages.join("\n")).color(t.dim)).wrap());
             }
             if let Some(warning) = &a.outside {
                 style::notice(ui, t.red, warning, |_| ());

@@ -2590,6 +2590,18 @@ fn preview_error_card() {
         tab.t.apply_event(&parse_line(ask.to_string().as_bytes()).unwrap().unwrap());
         app.ws.tabs = vec![tab];
     });
+    // A command that installs packages: one that looks wrong, two that do not.
+    shoot("approval-packages", egui::vec2(1000.0, 520.0), true, |app| {
+        let message = serde_json::json!({
+            "pier": 1, "tool": "bash", "detail": "npm install react zod react-codeshift", "outside": [],
+            "risks": ["react-codeshift: 23 downloads a week, first published in 2026"],
+            "packages": ["react: 279.7M downloads a week", "zod: 98.1M downloads a week"],
+        });
+        let ask = serde_json::json!({ "type": "extension_ui_request", "id": "a", "method": "confirm", "title": "Allow bash?", "message": message.to_string() });
+        let mut tab = Tab::offline("C:/work/blog");
+        tab.t.apply_event(&parse_line(ask.to_string().as_bytes()).unwrap().unwrap());
+        app.ws.tabs = vec![tab];
+    });
     let error_tab = || {
         let mut tab = Tab::offline("C:/work/blog");
         for line in [

@@ -88,6 +88,7 @@ A write or an edit comes with a preview of the change: removed lines in red, add
 A card can also carry these remarks:
 
 - **Risky:** with the reason, in red. See [Risky commands](#risky-commands).
+- A line for each package a command installs. See [Packages](#packages).
 - **Outside the project:** or **May touch files outside the project:**, with the paths, in red. See [Outside the project](#outside-the-project).
 - **Pier cannot see which files this tool touches**, for tools from MCP servers and extensions. Their arguments are shown in full instead.
 - **Another request also changes this file. It is not shown here.** Two requests touch the same file: the preview does not include the other one's change.
@@ -216,6 +217,25 @@ For a command, this is a hint based on its text, not a guarantee:
 
 - A command without a red remark can still do harm. Read it.
 - Some harmless commands are marked too. The word `format` and the option `--config` are enough, so `npm run format`, `git log --format=%h` and `jest --config x` are shown as risky and always ask.
+
+### Packages
+
+A model sometimes invents the name of a package, and someone may have published a harmful one under that name. When Pi wants to install a package, or run one with `npx`, Pier asks the public site about it first: npm, PyPI or crates.io. The card says how many people download it and since when it exists (PyPI does not give the downloads):
+
+> react: 279.7M downloads a week
+
+The remark is red, and the command always asks, even if it is in the allowed commands, when the package:
+
+- is not on the site;
+- was first published less than 30 days ago;
+- has fewer than 500 downloads a week on npm, or 100 on crates.io;
+- was taken down by npm, or has nothing published on PyPI.
+
+A small or a new package can be a good one, and a well-known one can be harmful: this only tells you where to look. What else to know:
+
+- Pier reads the names in the command. It does not see the packages listed in a file, such as `package.json` or `requirements.txt`.
+- It waits 4 seconds at most. After that the card says "not checked", and an allowed command runs.
+- A package from a private registry is not checked, and its name is not sent. Pier knows it by the command's options, `.npmrc` (in the folder and in your own), `pip.ini` and the usual environment variables.
 
 ## Outside the project
 

@@ -965,6 +965,168 @@ function registerLimits(pi: any) {
 	pi.on("session_shutdown", async (_event: any, ctx: any) => count(ctx));
 }
 
+// ---- The packages a command installs: whether they exist, since when, and how many people use them ----
+
+type Site = "npm" | "PyPI" | "crates.io";
+// What installs or runs packages, once the options are taken out: all the names that follow, or the first one.
+const INSTALLS: [RegExp, Site, "all" | "first" | "create"][] = [
+	[/^(?:(?:npm|pnpm|bun) (?:install|i|in|add)|yarn (?:global |workspace \S+ )?add) /, "npm", "all"],
+	[/^(?:npx|pnpx|bunx|npm (?:exec|x)|(?:pnpm|yarn) dlx|bun x) /, "npm", "first"],
+	[/^(?:npm (?:create|init)|(?:pnpm|yarn|bun) create) /, "npm", "create"],
+	[/^(?:pip[\d.]* install|uv (?:pip install|add|tool install)|pipx install|poetry add|pdm add) /, "PyPI", "all"],
+	[/^(?:uvx|uv tool run|pipx run) /, "PyPI", "first"],
+	[/^cargo (?:add|install|binstall) /, "crates.io", "all"],
+];
+// Options followed by a value that is not a package.
+const WITH_VALUE = new Set(("-w --workspace -C --prefix --tag --registry --filter -F -r --requirement -c --constraint -e --editable -t --target --root -i --index-url " +
+	"--extra-index-url -f --find-links --platform --python-version --python -p --package --from --with --features --version --vers --rename --manifest-path --bin " +
+	"--example --branch --rev --git --path --target-dir --profile -j --jobs --index --config --group --extra --loglevel --cache").split(" "));
+const ELSEWHERE = /^(?:--(?:registry|index-url|extra-index-url|index|find-links|git|path)(?:=|$)|-i$|-f$)/;
+const SHELL_PROGRAMS = new Set(["bash", "sh", "zsh", "pwsh", "powershell", "cmd", "wsl"]);
+const PACKAGES_MAX = 10;
+const PACKAGE_WAIT_MS = 4000;
+const DAY_MS = 24 * 3600 * 1000;
+/** Younger than this, a package had no time to be looked at by others. */
+const NEW_DAYS = 30;
+
+/** The packages `command` would fetch by name. shortcut: read from its text, as the risks are; those a file lists
+ *  (package.json, requirements.txt) are not seen, read these files if Pi often goes that way. */
+export function packagesOf(command: string, cwd: string): { name: string; site: Site; elsewhere: boolean }[] {
+	const found = new Map<string, { name: string; site: Site; elsewhere: boolean }>();
+	const plain = command
+		.replace(/[\\`]\r?\n/g, " ")
+		.replace(/<<-?\s*(['"]?)(\w+)\1[^]*?\n\s*\2\b/g, "") // a text written to a file, not run
+		.replace(/(^|\s)#.*$/gm, "$1")
+		.replace(/(\s)\d?>>?(?!=)\s*(?:&\d|[^\s;|&]+)/g, "$1");
+	const parts: string[][] = [[]];
+	for (const [w] of plain.matchAll(/"[^"]*"|'[^']*'|&&|\|\||[;|&()\n]|[^\s;|&()"']+/g)) /^[;|&()\n]/.test(w) ? parts.push([]) : parts.at(-1)!.push(w);
+	for (const part of parts) {
+		const all = part.map((w) => w.replace(/^(["'])(.*)\1$/s, "$2"));
+		const name = (w = "") => programName(w.split(/[\\/]/).at(-1)!);
+		while (all.length && (/^(?:\w+=|-|\/c$)/i.test(all[0]) || SHELL_PROGRAMS.has(name(all[0])) || ["sudo", "env", "time", "corepack"].includes(name(all[0])))) {
+			// `bash -c "npm install x"`: the words between the quotes are the command.
+			if (/\s/.test(all[0]) && !/^\w+=/.test(all[0])) break;
+			all.shift();
+		}
+		if (/\s/.test(all[0] ?? "") && SHELL_PROGRAMS.has(name(part[0]))) {
+			for (const p of packagesOf(all[0], cwd)) found.set(p.site + p.name, p);
+			continue;
+		}
+		if (/^(?:python[\d.]*|py)$/.test(name(all[0])) && all.includes("-m")) all.splice(0, all.indexOf("-m") + 1);
+		if (!all.length) continue;
+		const bare = [name(all[0])];
+		const named: string[] = []; // `npx -p typescript tsc`, `uvx --from black blackd`
+		for (let i = 1; i < all.length; i++) {
+			const w = all[i];
+			const [, from] = /^(?:-p|--package|--from)(?:=(.+))?$/.exec(w) ?? [undefined, undefined];
+			if (/^(?:-p|--package|--from)(?:=|$)/.test(w)) named.push(from ?? all[i + 1] ?? "");
+			if (WITH_VALUE.has(w)) i++;
+			else if (!/^[-+]./.test(w)) bare.push(w);
+		}
+		const text = `${bare.join(" ")} `;
+		for (const [re, site, which] of INSTALLS) {
+			const head = re.exec(text)?.[0];
+			if (head === undefined) continue;
+			const rest = bare.slice(head.trim().split(" ").length);
+			const specs = which === "all" ? rest : which === "first" && named.length ? named : rest.slice(0, 1);
+			for (const spec of specs) {
+				let pkg = packageName(spec, site);
+				if (pkg && which === "create") pkg = pkg.startsWith("@") ? null : `create-${pkg}`;
+				// Already in the project: `npx tsc` runs that one.
+				if (!pkg || (which === "first" && site === "npm" && existsSync(join(cwd, "node_modules/.bin", pkg)))) continue;
+				found.set(site + pkg, { name: pkg, site, elsewhere: all.some((w) => ELSEWHERE.test(w)) || hasOwnRegistry(pkg, site, cwd) });
+			}
+		}
+	}
+	return [...found.values()];
+}
+
+/** The name in `react@18`, `requests[socks]>=2`, `x@npm:real`; null for a path, an address or a variable. */
+function packageName(spec: string, site: Site): string | null {
+	if (site === "PyPI") return /^([A-Za-z0-9][\w.-]*)(?:\[[\w,.-]*\])?(?:$|[=<>!~;@\s])/.exec(spec)?.[1].replace(/^.*\.(?:whl|gz|zip)$/, "") || null;
+	const [, name, version = ""] = /^(@?[^@]+)(?:@(.*))?$/s.exec(spec) ?? [];
+	if (site === "npm" && version.startsWith("npm:")) return packageName(version.slice(4), site);
+	if (!name || /[:\/]/.test(version)) return null;
+	return (site === "npm" ? /^(?:@[\w.~-]+\/)?[A-Za-z0-9_~][\w.~-]*$/ : /^[A-Za-z][\w-]*$/).test(name) && !/\.tgz$/.test(name) ? name : null;
+}
+
+/** Whether the user gets such packages from a place of their own: the public site must not be told their names. */
+function hasOwnRegistry(name: string, site: Site, cwd: string): boolean {
+	const env = (site === "npm" ? ["npm_config_registry"] : site === "PyPI" ? ["PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_INDEX"] : [])
+		.map((k) => process.env[k] ?? "").filter(Boolean);
+	const files = site === "npm" ? [join(cwd, ".npmrc"), join(homedir(), ".npmrc")] : site === "PyPI" ? [join(process.env.APPDATA ?? "", "pip", "pip.ini")] : [];
+	const scope = /^@[^/]+/.exec(name)?.[0];
+	for (const file of files) {
+		try {
+			for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+				const [, key, value] = /^\s*([^=\s]+)\s*=\s*(.+)$/.exec(line) ?? [];
+				if (value && (site === "npm" ? key === "registry" || (scope && key === `${scope}:registry`) : /index-url$/.test(key))) env.push(value);
+			}
+		} catch {
+			// no such file
+		}
+	}
+	return env.some((url) => !/^["']?https:\/\/(?:registry\.npmjs\.org|registry\.yarnpkg\.com|pypi\.org)(?:\/|["']?\s*$)/.test(url));
+}
+
+/** The answer of a registry; null: it has no such package. */
+async function asked(url: string, signal: AbortSignal): Promise<any> {
+	const r = await fetch(url, { signal, headers: { "user-agent": "Pier", accept: "application/json" } });
+	if (r.status === 404) return null;
+	if (!r.ok) throw new Error(`${r.status}`);
+	return r.json();
+}
+
+const short = (n: number) => new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
+function since(date: number): string {
+	const days = Math.floor((Date.now() - date) / DAY_MS);
+	return days < 1 ? "first published today" : days < 60 ? `first published ${days} day${days > 1 ? "s" : ""} ago` : `first published in ${new Date(date).getFullYear()}`;
+}
+
+/** What is known of a package, in a few words, and whether it is worth a warning. */
+async function lookAt(name: string, site: Site, signal: AbortSignal): Promise<{ says: string; risky: boolean }> {
+	const missing = { says: `${name} is not on ${site}`, risky: true };
+	let week: number | undefined;
+	let few = 0;
+	let first: number;
+	if (site === "npm") {
+		week = (await asked(`https://api.npmjs.org/downloads/point/last-week/${name}`, signal))?.downloads ?? 0;
+		// Its date is in a file of megabytes when it is well known: not asked for then.
+		if (week! >= 50_000) return { says: `${name}: ${short(week!)} downloads a week`, risky: false };
+		const all = await asked(`https://registry.npmjs.org/${name.replace("/", "%2F")}`, signal);
+		if (!all) return missing;
+		if (/-security/.test(all["dist-tags"]?.latest ?? "")) return { says: `${name}: taken down by npm`, risky: true };
+		first = Date.parse(all.time?.created);
+		few = 500;
+	} else if (site === "PyPI") {
+		const all = await asked(`https://pypi.org/pypi/${name}/json`, signal);
+		if (!all) return missing;
+		first = Math.min(...Object.values<any[]>(all.releases ?? {}).flat().map((f) => Date.parse(f.upload_time_iso_8601)));
+		if (!Number.isFinite(first)) return { says: `${name}: nothing published on PyPI`, risky: true };
+	} else {
+		const all = await asked(`https://crates.io/api/v1/crates/${name}?include=downloads`, signal);
+		if (!all) return missing;
+		first = Date.parse(all.crate.created_at);
+		week = typeof all.crate.recent_downloads === "number" ? Math.round(all.crate.recent_downloads / 13) : undefined; // counted over 90 days
+		few = 100;
+	}
+	const says = [week === undefined ? "" : `${short(week)} downloads a week`, Number.isFinite(first) ? since(first) : ""].filter(Boolean).join(", ");
+	return { says: `${name}: ${says}`, risky: (week ?? few) < few || Date.now() - first < NEW_DAYS * DAY_MS };
+}
+
+/** What the card says of the packages of `command`: warnings, and the rest. Never holds the request more than a few seconds. */
+async function lookAtPackages(command: string, cwd: string, stop?: AbortSignal): Promise<{ risks: string[]; packages: string[] }> {
+	const all = packagesOf(command, cwd);
+	const signal = AbortSignal.any([AbortSignal.timeout(PACKAGE_WAIT_MS), ...(stop ? [stop] : [])]);
+	const seen = await Promise.all(all.slice(0, PACKAGES_MAX).map(async ({ name, site, elsewhere }) => {
+		if (elsewhere) return { says: `${name}: not checked, it does not come from ${site}`, risky: false };
+		return lookAt(name, site, signal).catch(() => ({ says: `${name}: not checked, ${site} did not answer`, risky: false }));
+	}));
+	const packages = seen.filter((s) => !s.risky).map((s) => s.says);
+	if (all.length > PACKAGES_MAX) packages.push(`${all.length - PACKAGES_MAX} more not checked`);
+	return { risks: seen.filter((s) => s.risky).map((s) => s.says), packages };
+}
+
 // ---- Keys and passwords, blanked in what a tool gives back before the model gets it ----
 
 /** Stands for a value the model does not see. The tools and programs that run here still use the real one. */
@@ -1134,7 +1296,8 @@ export default function (pi: any) {
 			const shellCommand = SHELLS.has(event.toolName) && typeof input.command === "string" ? input.command : null;
 			// Only Pi's own shell tools run what the allowlist read: a replaced one may do anything with the text.
 			const ownShell = shellCommand !== null && isBuiltin(pi, event.toolName);
-			if (ownShell && isAllowed(shellCommand, ctx.cwd)) {
+			const about = shellCommand === null ? { risks: [], packages: [] } : await lookAtPackages(shellCommand, ctx.cwd, ctx.signal);
+			if (ownShell && !about.risks.length && isAllowed(shellCommand, ctx.cwd)) {
 				tellPier(ctx, "allowed", event.toolName, what, "allowed command");
 				deepFreeze(input);
 				return undefined;
@@ -1151,7 +1314,9 @@ export default function (pi: any) {
 				outside: outsideTargets(event.toolName, input, ctx.cwd),
 				outsideGuessed: SHELLS.has(event.toolName),
 				diff,
-				risks: shellCommand !== null ? risks(shellCommand) : isMake && there ? ["replaces the file that is there"] : isMake && onNetwork(ctx.cwd, input.path) ? ["on the network: may replace a file"] : [],
+				risks: shellCommand !== null ? [...risks(shellCommand), ...about.risks] : isMake && there ? ["replaces the file that is there"] : isMake && onNetwork(ctx.cwd, input.path) ? ["on the network: may replace a file"] : [],
+				// What is known of the packages it installs, when nothing is wrong with them.
+				packages: about.packages,
 				// What Pier's "always allow" button would add; null when this command can never be allowlisted.
 				allowAs: ownShell ? allowAs(shellCommand, ctx.cwd) : null,
 				// The sites a gesture in the browser is on: Pier answers by itself where the user allowed them all.
