@@ -965,6 +965,76 @@ function registerLimits(pi: any) {
 	pi.on("session_shutdown", async (_event: any, ctx: any) => count(ctx));
 }
 
+// ---- Keys and passwords, blanked in what a tool gives back before the model gets it ----
+
+/** Stands for a value the model does not see. The tools and programs that run here still use the real one. */
+const HIDDEN = "[hidden by Pier]";
+// Keys known by their first letters, and signed tokens (JWT).
+const KNOWN_KEYS =
+	/\b(?:sk-(?:ant|proj|or|svcacct|admin)-[\w-]{16,}|c?sk-[A-Za-z0-9]{20,}|(?:[sr]k_(?:live|test)|whsec)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|glpat-[\w-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|AIza[\w-]{35}|xox[abeoprs]-[\w-]{10,}|npm_[A-Za-z0-9]{36}|pypi-[\w-]{50,}|hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,}|xai-[A-Za-z0-9]{40,}|SG\.[\w-]{16,}\.[\w-]{16,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})/g;
+const PRIVATE_KEY = /(-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----(?:\\r|\\n|\s)+)(?:[\w-]+: [^\n]*\n+)*[A-Za-z0-9+/=]{16,}(?:(?:\\r|\\n|\s)+[A-Za-z0-9+/=]+)*/g;
+const VALUE = String.raw`("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s"'\`,;]+)`;
+// `API_KEY=…` as in a .env file, `$env:API_KEY = "…"`, and the table PowerShell makes of `Get-ChildItem env:`.
+const IN_CAPITALS = new RegExp(
+	String.raw`(?<![\w-])((?:[A-Z0-9_]{0,60}_)?(?:[A-Z]{0,20}KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|PASS|PWD|CREDENTIALS?|SALT)(?:_BASE|_VALUE|_?\d{1,3})?)(=|[ \t]+=[ \t]*|[ \t]{2,}(?==|\S))${VALUE}`, "g");
+// `"password": "…"`, `client_secret=…`, `apiKey: '…'`.
+const BY_NAME = new RegExp(
+	String.raw`(?<![\w-])([\w-]{0,60}?(?:(?:api|access|secret|private|signing|encryption|master|auth|account)[_-]?key|secret|token|password|passwd|passphrase|pwd))(["']?[ \t]*(?:=>|:=|[=:])[ \t]*)${VALUE}`, "gi");
+// A file made to hold secrets: there, any value with such a name is one.
+const SECRET_FILE = /(?:^|[\s\\/"'=:])(?:\.env(?![\w])[\w.-]*|\.npmrc|\.pypirc|\.netrc|\.pgpass|credentials(?:\.\w+)?|secrets?\.\w+|auth\.json)(?=$|[\s\\/"';|)])/i;
+
+const mixed = (v: string) => /\d/.test(v) && /[A-Za-z]/.test(v);
+const random = (v: string) => (v.length >= 16 && /\d/.test(v) && /[a-z]/.test(v) && /[A-Z]/.test(v)) || /^[0-9a-f-]{24,}$/i.test(v);
+/** Written there, not a name, a call, a path, an address or an example. */
+const literal = (v: string) =>
+	v.length >= 4 && !/^(?:[$%<{(@]|https?:|\[hidden|(?:true|false|null|none|undefined|\d{1,5})$|process\.|os\.|import\.|env\.)|[(]|\$\{|[\\/][\w. -]*\.\w{1,6}$|^your[_-]|change_?me|placeholder|^x+$|^\*+$/i.test(v);
+
+/** `text` without the secrets it shows; `strict` for the text of a file made to hold them.
+ *  shortcut: the usual forms only; a secret with a plain name, or one a command encodes, goes through. */
+export function hideSecrets(text: string, strict = false): string {
+	const hide = (isSecret: (v: string, between: string, name: string) => boolean) => (all: string, name: string, between: string, value: string) => {
+		const quote = /^["']/.test(value) ? value[0] : "";
+		const inside = quote ? value.slice(1, -1) : value;
+		return literal(inside) && isSecret(inside, between, name) ? `${name}${between}${quote}${HIDDEN}${quote}` : all;
+	};
+	return text
+		.replace(PRIVATE_KEY, `$1${HIDDEN}\n`)
+		.replace(KNOWN_KEYS, HIDDEN)
+		.replace(/(:\/\/[^\s:@\/"'<>]{0,200}:)(?![$<{%])[^\s@\/"'<>]{3,500}@/g, `$1${HIDDEN}@`)
+		.replace(/\b(Bearer|bearer|Basic) (?=[A-Za-z._~+\/=-]*\d)[\w.~+\/=-]{16,}/g, `$1 ${HIDDEN}`)
+		.replace(/(;(?:password|pwd)=)(?![$<{%[])[^;"'\s]{3,}/gi, `$1${HIDDEN}`)
+		// In a table or code (spaces around), a name in capitals may be anything: only what looks like a secret.
+		.replace(IN_CAPITALS, hide((v, between, name) => name !== "PWD" && name !== "OLDPWD" && (between === "=" || strict || mixed(v))))
+		.replace(BY_NAME, hide((v, between) => strict || (/^[ \t]+=/.test(between) ? random(v) || (v.length >= 8 && mixed(v) && !/^\w+$/.test(v)) : v.length >= 8 && mixed(v) && !/\s/.test(v))));
+}
+
+/** Pier's own setting, read each time so that a change holds at once; hidden when it cannot be read. */
+function hidesSecrets(): boolean {
+	try {
+		return JSON.parse(readFileSync(SETTINGS!, "utf8").replace(/^\uFEFF/, "")).hideSecrets !== false;
+	} catch {
+		return true;
+	}
+}
+
+/** The result of a tool without its secrets; undefined when it shows none. */
+function withoutSecrets(event: any): any[] | undefined {
+	if (!Array.isArray(event.content) || !hidesSecrets()) return undefined;
+	const strict = Object.values(event.input ?? {}).some((v) => typeof v === "string" && SECRET_FILE.test(v));
+	let found = false;
+	const content = event.content.map((part: any) => {
+		if (part?.type !== "text" || typeof part.text !== "string") return part;
+		const text = hideSecrets(part.text, strict);
+		found ||= text !== part.text;
+		return text === part.text ? part : { ...part, text };
+	});
+	return found ? content : undefined;
+}
+
+/** Whether a tool would write the mark where the user's real value is. */
+const writesHidden = (tool: string, input: any) =>
+	(tool === "write" || tool === "edit" || SHELLS.has(tool)) && JSON.stringify(input).includes(HIDDEN);
+
 /** Whether a "no" to a request made at `asked` came from the timeout, not from the user. */
 function unanswered(asked: number): boolean {
 	return TIMEOUT_MS !== undefined && Date.now() - asked >= TIMEOUT_MS - EXPIRY_MARGIN_MS;
@@ -1028,6 +1098,9 @@ export default function (pi: any) {
 			if (isToolSearch(pi, event.toolName)) return undefined;
 			// Asking to sign in asks the user by itself (even in plan mode: it changes nothing in the folder).
 			if (isOwn(pi, event.toolName, "pier_connect")) return undefined;
+			if (writesHidden(event.toolName, input)) {
+				return { block: true, reason: `Not done: "${HIDDEN}" stands for a real value of the user's that you do not see, and this would write over it. Edit the other lines only, without it in the old or the new text.` };
+			}
 			const what = detail(event.toolName, input, true);
 			const browser = browserTool(pi, event.toolName);
 			const waited = browser !== null && (await waitForPage(ctx.signal));
@@ -1106,6 +1179,9 @@ export default function (pi: any) {
 	pi.on("tool_result", async (event: any) => {
 		const patch = written.get(event.toolCallId);
 		written.delete(event.toolCallId);
-		return patch !== undefined && !event.isError ? { details: { ...event.details, patch } } : undefined;
+		// Last, so that the words of a document are looked at too.
+		const content = withoutSecrets(event);
+		const details = patch !== undefined && !event.isError ? { ...event.details, patch } : undefined;
+		return content || details ? { ...(content && { content }), ...(details && { details }) } : undefined;
 	});
 }

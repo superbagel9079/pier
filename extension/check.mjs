@@ -1042,6 +1042,66 @@ check((await agents(scout("ask"))).content[0].text === "answered false", "an age
   limit(0, 0);
 }
 
+// Keys and passwords: blanked in what a tool gives back, before the model gets it.
+{
+  const H = "[hidden by Pier]";
+  // Made here, so that no scanner takes them for real ones.
+  const [long, hex, github] = ["aB3dE5gH7jK9mN1pQ3sT5vX7zA2cD4eF6hJ8", "0123456789abcdef0123456789abcdef", "gh" + "p_"];
+  const pem = (what) => `-----${what} PRIVATE KEY-----`;
+  const hidden = [
+    ["DB_PASSWORD=monchat", `DB_PASSWORD=${H}`],
+    [`.env:3: STRIPE_KEY="${long}" # live`, `.env:3: STRIPE_KEY="${H}" # live`],
+    ["export JWT_SECRET='it is long'", `export JWT_SECRET='${H}'`],
+    [`$env:API_KEY = "${long}"`, `$env:API_KEY = "${H}"`],
+    [`API_TOKEN                      ${hex}`, `API_TOKEN                      ${H}`],
+    ['{ "Password": "hunter22", "Port": 5432 }', `{ "Password": "${H}", "Port": 5432 }`],
+    [`aws_secret_access_key = ${long}`, `aws_secret_access_key = ${H}`],
+    [`//registry.npmjs.org/:_authToken=${hex}`, `//registry.npmjs.org/:_authToken=${H}`],
+    ["password: s3cr3tpass\nport: 80", `password: ${H}\nport: 80`],
+    [`the token is ${github}${long}.`, `the token is ${H}.`],
+    ["DATABASE_URL=postgres://app:monchat@db:5432/shop", `DATABASE_URL=postgres://app:${H}@db:5432/shop`],
+    ["Server=db;User=sa;Password=monchat;Encrypt=true", `Server=db;User=sa;Password=${H};Encrypt=true`],
+    [`curl -H "Authorization: Bearer ${long}" x`, `curl -H "Authorization: Bearer ${H}" x`],
+    [`${pem("BEGIN")}\n${long}\n${long}\nab==\n${pem("END")}\nafter`, `${pem("BEGIN")}\n${H}\n\n${pem("END")}\nafter`],
+    [`"key": "${pem("BEGIN")}\\n${long}\\n${pem("END")}\\n"`, `"key": "${pem("BEGIN")}\\n${H}\n\\n${pem("END")}\\n"`],
+  ];
+  const wrong = hidden.filter(([text, want]) => mod.hideSecrets(text) !== want).map(([text]) => `${text} -> ${mod.hideSecrets(text)}`);
+  check(wrong.length === 0, `keys and passwords are hidden, their names stay${wrong.map((w) => `\n     ${w}`).join("")}`);
+  check(hidden.every(([, want]) => mod.hideSecrets(want) === want), "hidden once, a text stays the same");
+  // Code and usual settings: Pi must read them as they are, or its next edit does not find them.
+  const plain = [
+    "const token = await fetchToken(id2);", "password: string;", "apiKey: process.env.API_KEY2,", "API_KEY=$API_KEY_2", "API_KEY=${{ secrets.KEY_1 }}",
+    "SECRET_KEY = os.environ['SECRET_KEY_2']", "const { password } = user1;", 'placeholder="Password 12 letters"', "<input type=\"password\" name=\"password2\">",
+    "MAX_TOKENS=4096", "PRIMARY_KEY=id", "PWD=/c/Users/leo/project", "SSH_AUTH_SOCK=/tmp/ssh-12/agent.34", "API_KEY=your_api_key_here", "TLS_KEY=./certs/site1.key",
+    'key="item-12ab34cd"', "token = refresh_token2", "if (token == other2token) {", "tokenUrl: \"https://example.com/oauth2/token\"", "https://example.com:8080/a@b",
+    "test result: ok. 12 passed", "-----BEGIN PRIVATE KEY----- is how such a file starts", `"integrity": "sha512-${long}=="`, `commit ${hex}`, "password=password",
+  ];
+  const touched = plain.filter((t) => mod.hideSecrets(t) !== t).map((t) => `${t} -> ${mod.hideSecrets(t)}`);
+  check(touched.length === 0, `code and usual settings are left as they are${touched.map((w) => `\n     ${w}`).join("")}`);
+  check(mod.hideSecrets("db_password=monchat", true) === `db_password=${H}`, "in a file made for secrets, a plain word is one too");
+  const sources = ["approvals", "agents", "models"].map((n) => readFileSync(new URL(`./pier-${n}.ts`, import.meta.url), "utf8"));
+  const start = performance.now();
+  for (const text of ["a".repeat(200_000), "A_".repeat(100_000), "key-".repeat(50_000), "://".repeat(60_000), "=\"".repeat(100_000), `${pem("BEGIN")}\n${"A".repeat(200_000)}`, " ".repeat(200_000), ...sources]) mod.hideSecrets(text);
+  const took = Math.round(performance.now() - start);
+  check(took < 1500, `long texts are looked at fast (${took} ms)`);
+
+  const give = async (text, input = { path: "x" }) => (await handlers.tool_result({ toolName: "read", toolCallId: "s", input, content: [{ type: "text", text }, { type: "image" }], isError: false }))?.content;
+  const set = (hideSecrets) => writeFileSync(process.env.PIER_SETTINGS, JSON.stringify({ hideSecrets }));
+  set(undefined);
+  const got = await give("DB_PASSWORD=monchat");
+  check(got?.[0].text === `DB_PASSWORD=${H}` && got[1].type === "image", "a tool's result goes to the model without them");
+  check((await give("db_password=monchat", { command: "cat config/.env.local" }))?.[0].text === `db_password=${H}`, "a command that shows a .env too");
+  check((await give("nothing here")) === undefined, "a result without any is left alone");
+  set(false);
+  check((await give("DB_PASSWORD=monchat")) === undefined, "turned off, nothing is hidden");
+  set(true);
+  // The mark must never take the place of the real value.
+  const wctx = { cwd, ui: { confirm: async () => check(false, "no card for it"), notify() {}, setStatus() {} } };
+  for (const [toolName, input] of [["write", { path: ".env", content: `A=${H}` }], ["edit", { path: ".env", edits: [{ oldText: "B=1", newText: `A=${H}` }] }], ["bash", { command: `echo "A=${H}" > .env` }]]) {
+    check((await handlers.tool_call({ toolName, toolCallId: "w", input }, wctx))?.block === true, `${toolName} does not write the mark over the real value`);
+  }
+}
+
 // Pi itself calls a project with nothing but agents in its .pi trusted: only the user's own word lets them run unasked.
 process.env.PI_CODING_AGENT_DIR = join(agentDir, "pi");
 mkdirSync(process.env.PI_CODING_AGENT_DIR);

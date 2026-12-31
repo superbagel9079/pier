@@ -117,6 +117,7 @@ How approvals work is on its own page: [Approvals](approvals.md).
 |---|---|---|---|---|
 | **Deny a request left unanswered after** | 30 s, 1 min, 2 min, **Never**, or your own, from 10 s to a day | Never | A request nobody answers is refused after this time. Pi is told that you did not answer, not that you refused. It applies to conversations started from now on. | `denyAfterSecs` (seconds, `0` for never) |
 | **Allowed commands** | **Edit…** | See [Allowed commands](approvals.md#allowed-commands) | Opens `allowlist.json`: the commands that run without asking, except in Plan. Pier creates the file with its default list the first time. | In `allowlist.json` |
+| **Hide keys and passwords from the model** | On, Off | On | In what Pi's tools give back, a key or a password reads `[hidden by Pier]`. See [Hidden keys and passwords](data-and-privacy.md#hidden-keys-and-passwords). | `hideSecrets` |
 | **Allowed sites** | A list | None | The sites where Pi clicks and types in Pier's browser without asking, except in Plan. Add one or remove one. See [Allowed sites](browser.md#allowed-sites). | In `sites.json` |
 | **Allow all sites** | On, Off | Off | The same, on every site. A page can hold text that tries to give Pi orders: allowing each site is safer. | In `sites.json` |
 | **Presets** | **Edit…** | None | Opens `presets.json`: a name for a set of Pi options (model, thinking, tools, folder, instructions). See [Presets](models-and-agents.md#presets). | In `presets.json` |
@@ -243,6 +244,7 @@ All the keys, with the default values:
   "flashWhenApproval": true,
   "keepAwake": true,
   "denyAfterSecs": 0,
+  "hideSecrets": true,
   "restorePointsDays": 30,
   "renderer": "wgpu",
   "accent": null,

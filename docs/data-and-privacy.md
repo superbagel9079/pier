@@ -52,9 +52,33 @@ If the model runs on your PC (Ollama, LM Studio, llama.cpp, vLLM), the requests 
 
 ### The limit to know
 
-Pi's own tools that only read (`read`, `grep`, `find`, `ls`) run without asking, in every mode, **also outside the project's folder**. The only exception is a path on the network (`\\server\share`), which always asks. So a secret in a file that Pi can read, such as `.env`, can reach the model if Pi opens that file. Pier does not hide such files.
+Pi's own tools that only read (`read`, `grep`, `find`, `ls`) run without asking, in every mode, **also outside the project's folder**. The only exception is a path on the network (`\\server\share`), which always asks. So Pi can open a file that holds secrets, such as `.env`. Pier does not stop it, but it hides the values it recognises: see below.
 
 Pi and what it runs are not in a sandbox. They have the same rights as you. What protects you is that a command or a change waits for your approval. See [Approvals](approvals.md).
+
+### Hidden keys and passwords
+
+When a tool gives something back to Pi (a file, the output of a command, a search, a page of the browser, an MCP server), Pier blanks the keys and passwords in it before the model gets it. The name stays and the value reads `[hidden by Pier]`:
+
+```
+DB_HOST=localhost
+DB_PASSWORD=[hidden by Pier]
+```
+
+The files do not change, and the commands and programs Pi runs still use the real values. The conversation keeps the hidden text too, so what you see there is what the model got.
+
+Pier hides:
+
+- keys known by their first letters (`sk-ant-`, `ghp_`, `github_pat_`, `AKIA`, `AIza`, `xoxb-` and others), signed tokens (JWT), and private keys (`-----BEGIN … PRIVATE KEY-----`);
+- the value after a name in capitals that ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD` and the like, as in a `.env` file;
+- a value with letters and digits after a name such as `password`, `apiKey` or `client_secret`. In a file made for secrets (`.env`, `.npmrc`, `credentials`, `secrets.json`…), any value;
+- the password in an address (`postgres://app:password@db`) or a connection string, and what follows `Bearer`.
+
+**This catches the usual forms, not every secret.** A password with a plain name, one in a picture, or one that a command encodes still goes through. Not looked at: what you type or paste yourself, the output of [Check after changes](projects.md#check-after-changes) that Pier sends to Pi, the lines sent for a [review before a commit](git.md#review-the-changes-first), and what was read before you turned this on.
+
+Pi cannot write `[hidden by Pier]` in a file or a command: it would take the place of your real value. To change such a value, do it yourself, or give Pi the new one.
+
+To let Pi see everything, turn off **Hide keys and passwords from the model** in **Settings** > **Approvals**. It holds at once, for what Pi reads from then on.
 
 ## Network requests
 

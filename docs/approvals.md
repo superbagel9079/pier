@@ -322,7 +322,7 @@ What Pier does:
 What it does not do:
 
 - **It is not a sandbox.** Once you allow a command, it can do everything your Windows account can do: any file, the network, other programs.
-- Reading is not limited to the project. Pi can read any file your account can read, and what it reads goes to the model's provider. Only network paths ask.
+- Reading is not limited to the project. Pi can read any file your account can read, and what it reads goes to the model's provider, without [the keys and passwords Pier recognises](data-and-privacy.md#hidden-keys-and-passwords). Only network paths ask.
 - The **Risky:** and **May touch files outside the project:** remarks come from the text of the command. They miss what a script does inside.
 - An allowed `npm test` or `cargo build` runs the project's code, whatever that code does.
 - Other extensions you install run inside Pi with the same rights as Pi. Their tools ask before they run, but the extension's own code does not. Install only what you trust. See [Add-ons](add-ons.md).

@@ -86,7 +86,7 @@ Good to know:
 - The model is the first of the **Reviewer** role in **Settings** > **Models** that can answer, else the one of the conversation. A cheaper or a different model than the one that wrote the code is a good reviewer.
 - It is one request, without tools. The model sees the changed lines and 12 lines around them, not the rest of the project: it can miss a mistake, or be wrong about one.
 - Its cost shows under the remarks and counts in the totals of **Settings** > **Spending**. It is not part of a conversation. Once the limit of the day is reached, no review starts.
-- Files that may hold passwords or keys, by their name (`.env`, `.pem`, `credentials.json`…), are not sent. The review says that you are about to commit them. A key written in another file is sent with that file, as when Pi reads it.
+- Files that may hold passwords or keys, by their name (`.env`, `.pem`, `credentials.json`…), are not sent. The review says that you are about to commit them. A key written in another file is sent with that file: it is not [hidden](data-and-privacy.md#hidden-keys-and-passwords) here.
 - Pictures, files written by a program (`package-lock.json`, `.min.js`…), files of more than 60,000 characters and what is over 150,000 characters in all are not read. "not read" names them.
 - A model that comes from an extension of Pi cannot review.
 

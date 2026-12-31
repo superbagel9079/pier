@@ -37,6 +37,8 @@ Advanced (or set `PIER_RENDERER=glow`) to always use it. It is not the default b
   A fork starts in Supervised; so does a new conversation, unless you choose another mode on its page.
 - **Allowed commands** run without asking, except in Plan. **Risky** ones (recursive delete, downloaded code, git history
   rewrite, elevation…) get a red badge and always ask.
+- **Hidden keys and passwords**: in what Pi reads or runs, their values are blanked before the model gets them. It catches
+  the usual forms, not every secret.
 - **Diff**: a `write` or `edit` shows a colored preview of the added and removed lines before you approve it; the
   change stays available in the transcript (a very long written file excepted). Files changed by `bash` get no diff.
 - **Restore points**: before each message, the folder's files are saved (git must be installed). "Undo from here" under

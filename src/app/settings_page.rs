@@ -841,6 +841,9 @@ fn approval_rows() -> Vec<Row> {
                 *error = Some(format!("Cannot open the allowed commands: {e}"));
             }
         }),
+        switch_row("", "Hide keys and passwords from the model", "Pi reads \"[hidden by Pier]\". Commands still use the real ones.", |s| {
+            &mut s.hide_secrets
+        }),
         row("The browser", "Allowed sites", "Pi clicks and types there without asking, except in Plan.", |ui, _, error| {
             site_list(ui, error)
         }),

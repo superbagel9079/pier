@@ -165,6 +165,9 @@ pub struct Settings {
     /// extension reads both in the file.
     pub conversation_limit: f64,
     pub day_limit: f64,
+    /// Keys and passwords are blanked in what Pi's tools give back, before the model gets it. The approval extension
+    /// reads it in the file too.
+    pub hide_secrets: bool,
     pub restore_points_days: u64,
     pub renderer: Renderer,
     /// Links, file names, what is chosen: the theme's own (`None`) or this colour for every theme.
@@ -224,6 +227,7 @@ impl Default for Settings {
             auto_deny_secs: 0,
             conversation_limit: 0.0,
             day_limit: 0.0,
+            hide_secrets: true,
             restore_points_days: 30,
             renderer: Renderer::Wgpu,
             accent: None,
