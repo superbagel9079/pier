@@ -1,6 +1,6 @@
 # Git
 
-git keeps the history of a project as a series of commits, on one or several branches. This page explains what you can do with git from Pier: commit, push, pull, change branch, work in a separate copy, and sign in to GitHub, GitLab or Forgejo.
+git keeps the history of a project as a series of commits, on one or several branches. This page explains what you can do with git from Pier: commit, push, pull, open a pull request, change branch, work in a separate copy, and sign in to GitHub, GitLab or Forgejo.
 
 - [The Git tab](#the-git-tab)
 - [Start a repository](#start-a-repository)
@@ -8,6 +8,7 @@ git keeps the history of a project as a series of commits, on one or several bra
 - [Commit](#commit)
 - [Review the changes first](#review-the-changes-first)
 - [Push, pull and publish](#push-pull-and-publish)
+- [Open a pull request](#open-a-pull-request)
 - [Branches](#branches)
 - [History](#history)
 - [Conflicts](#conflicts)
@@ -25,8 +26,9 @@ Open the **Git** tab in the right column. From top to bottom:
 
 - the branch, and how it compares with the server;
 - the address of the project on the server, and who is signed in;
+- the files not committed, a review of them, and the commit;
+- the [pull request](#open-a-pull-request) of the branch, or a button to open one;
 - in a separate copy, the buttons to merge or discard it;
-- the files not committed;
 - the last commits.
 
 Pier reads the repository again every 4 seconds while the tab shows, and every 30 seconds when Pier is behind another window. It runs one git action at a time and shows its result: "Push: done", or one line with the reason git gives.
@@ -41,7 +43,7 @@ If the folder has no git repository, the tab says so and offers **Start a reposi
 
 If there are repositories in the folders directly inside, they are listed (20 at most) with **Open as a project**, whether or not the folder is a repository itself.
 
-When Pi clones a repository, Pier offers to go on in its folder: see [When Pi clones a repository](conversations.md#when-pi-clones-a-repository).
+To download a project from GitHub, see [Start from GitHub](conversations.md#start-from-github). When Pi clones a repository, Pier offers to go on in its folder: see [When Pi clones a repository](conversations.md#when-pi-clones-a-repository).
 
 ## See what is not committed
 
@@ -76,10 +78,10 @@ Everyone who can read the project's history sees this name and this address.
 
 A model can read what is not committed and tell you what looks wrong, before you commit.
 
-1. In the **Git** tab, under the commit message, click **Review**. Point at the button to see which model reads.
+1. In the **Git** tab, above the commit message, click **Find mistakes**. Point at the button to see which model reads.
 2. Each remark names a file and a line: click it to open the file there.
 3. **Ask Pi to fix** writes the remarks in the message box. Take out those you do not want, then send. Pi checks each one before it changes anything, with the usual approvals.
-4. Click **Again** to review the new state, or commit. **Review** changes no file and never holds a commit back.
+4. Click **Again** to review the new state, or commit. A review changes no file and never holds a commit back.
 
 Good to know:
 
@@ -115,6 +117,28 @@ Pier shows only the buttons that are useful at the moment.
 
 **When git needs a password.** Pier does not let git open a password prompt, so the action fails. [Sign in](#sign-in-to-github-gitlab-or-forgejo) first.
 
+## Open a pull request
+
+A pull request asks to bring your branch into the main branch of the project. The **Git** tab shows a line for it when your branch has commits that the main branch does not have, such as "2 commits for main".
+
+With an account signed in on GitHub:
+
+1. Click **Pull request**. A title and a text show, made from your commits. If the project has a `pull_request_template.md`, its text is added.
+2. Read them, and change what you want.
+3. Click **Create**. Pier pushes the branch, then opens the pull request. Everyone who can see the project can read it. **Cancel** drops what you wrote.
+
+The line then shows the number and the title of the pull request. Click it to open its page. To add to it, commit, then click **Push**.
+
+| Text | Meaning |
+| --- | --- |
+| "Into main" | The branch it goes into: the main one of the project |
+| "1 file left out" | This file is not committed, so it does not go into the pull request |
+| "open", "merged" | Where it stands, read again every minute. One that was closed without a merge does not show. |
+
+**On GitLab and Forgejo, or when you are not signed in**, the button pushes the branch, then opens the page of your host in your browser, with the branches filled in. You finish there. On GitLab the button says **Merge request**.
+
+**From a fork**, the pull request goes to your fork's own main branch. To send it to the original project, use the page of GitHub.
+
 ## Branches
 
 **To change branch**, click the branch name in the **Git** tab and choose another one. A branch marked "in use" is open in another folder (your project, or a copy of it), and git opens a branch in one folder at a time. Point at it to see which folder.
@@ -129,7 +153,13 @@ If you have changes that are not committed and that the other branch would overw
 
 **Commits** shows the last 80 commits of all the branches, those of the server included, with a coloured line for each branch. The names of the branches and tags are beside the commits they point to, two at most for each. Put the pointer on a commit to see its author and its identifier.
 
-The list is to read only. You cannot open a commit, undo it, or go back to it from there.
+**To see what a commit changed**, click it. Its message and its files open in the middle, with the lines added and removed. Click a file to fold it, or a line to leave Pi a note about it: the note goes to the message box and says which commit it is about. The arrow or Escape goes back to the conversation. A merge shows what it brought to its branch.
+
+![A commit open in the middle: its message, a picture folded, and a file with its lines removed in red and added in green. The Git tab is on the right.](images/git-commit-page.jpg)
+
+A commit shows its first 300 files, 2,000 lines of each and 6,000 lines in all.
+
+You cannot undo a commit, or go back to it from there.
 
 ## Conflicts
 
@@ -249,9 +279,9 @@ When Pi needs an account it does not have, it calls Pier's tool `pier_connect`, 
 These need a terminal, another git program, or Pi:
 
 - commit only some of the files, or change the last commit;
-- open, undo or copy a commit;
+- undo or copy a commit;
 - set changes aside (stash);
 - merge one branch into another, except a copy into its project;
 - rebase, tag, rename or delete a branch;
 - add or change a remote;
-- create or review a pull request. **Open on GitHub** in the menu of the branch at the top of the window takes you to the project's page (the name follows your host).
+- review or merge a pull request, or choose another branch for it to go into. **Open on GitHub** in the menu of the branch at the top of the window takes you to the project's page (the name follows your host).

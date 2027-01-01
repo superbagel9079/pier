@@ -47,6 +47,17 @@ The first button names the folder. Its menu holds:
 | **No folder** (just talk) | A conversation about no project. Pi runs in an empty folder of Pier's own, `%APPDATA%\pier\no-folder` |
 | **Recent** | Your recent folders, 10 at most. A folder that is not there now (an unplugged drive) is left out until it is back. With more than 8, a field **Filter folders** appears |
 | **Other folder…** (Ctrl+O) | Opens the Windows folder picker |
+| **From GitHub…** | Downloads a project, then chooses its folder. See [Start from GitHub](#start-from-github) |
+
+### Start from GitHub
+
+1. Open the folder menu and click **From GitHub…**. Your projects show, the ones changed last first, with those of your teams. The list holds 100.
+2. Click one, or type a part of its name and press Enter. For any other project, paste its address. An address on GitLab, Forgejo or another git server works too.
+3. **Downloading…** shows in the box. You can write your message meanwhile. The arrow comes on when the project is there.
+
+The last row, **Into** and a folder, says where the project goes: beside the project you used last. Click it to choose another place, kept until you close Pier. The project gets a folder of its own there. If you have it there already, Pier opens it and downloads nothing. A folder of the same name that holds something else is not touched, and the reason shows in red.
+
+The list needs `gh` and an account signed in. Without them, **Sign in to see your projects** opens the [accounts](git.md#sign-in-to-github-gitlab-or-forgejo). An address of a public project works without an account.
 
 ### This folder, or a worktree
 

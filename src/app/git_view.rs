@@ -79,7 +79,7 @@ pub(super) fn waiting(ctx: &egui::Context, folder: &Path) -> Option<String> {
 pub(super) fn state(ctx: &egui::Context, folder: &Path) -> Option<(usize, Option<String>)> {
     let (read, error) = repo(ctx, folder);
     let Some(read) = read else { return error.map(|_| (0, None)) };
-    Some(read.map_or((0, None), |r| (r.changed.len(), r.commits.first().map(|c| c.subject.clone()))))
+    Some(read.map_or((0, None), |r| (r.changed.len(), r.commits.iter().find(|c| c.is_head()).map(|c| c.subject.clone()))))
 }
 
 /// The branches a new worktree of `folder` can start from, the current one first: none when it is not a repository or has
@@ -125,7 +125,7 @@ fn act(ctx: &egui::Context, folder: &Path, label: &str, args: Vec<String>) {
 }
 
 /// Does `work` in the background (one action at a time per project), then reads the repository again.
-fn start(ctx: &egui::Context, folder: &Path, label: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+pub(super) fn start(ctx: &egui::Context, folder: &Path, label: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
     let busy = with(folder, |e| {
         if e.job.is_some() {
             return true;
@@ -241,12 +241,17 @@ pub(super) fn view(ui: &mut egui::Ui, ws: &Workspace, files: &[FilePage], tab: &
                 // The icon on the column's edge, the button's tint past it.
                 ui.spacing_mut().button_padding.x = 0.0;
                 let caret = style::image(icons::CARET_DOWN, 10.0).tint(t.dim);
-                let button = egui::Button::new((icon, name, caret)).frame(false).min_size(egui::vec2(0.0, style::CONTROL_H));
+                let button = egui::Button::new((icon, name, caret)).truncate().frame(false).min_size(egui::vec2(0.0, style::CONTROL_H));
                 menu::show(ui, button, |ui| branch_items(ui, folder, &repo, enabled)).0.tip("Switch branch, or start one");
             });
             // With no remote at all, the line under it says so.
             if repo.has_origin || repo.upstream.is_some() {
-                ui.add(egui::Label::new(RichText::new(distance(&repo)).small().weak()).truncate());
+                // Whole, or not at all: cut to its first letters it says nothing, and the buttons say what there is to do.
+                let words = egui::WidgetText::from(RichText::new(distance(&repo)).small().weak());
+                let words = words.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
+                if words.size().x <= ui.available_width() {
+                    ui.label(words);
+                }
             }
         },
         |ui| {
@@ -286,9 +291,8 @@ pub(super) fn view(ui: &mut egui::Ui, ws: &Workspace, files: &[FilePage], tab: &
     }
     ui.add_space(12.0);
 
+    // In the order of the work: the files, the review, the commit, then where the branch goes.
     let busy = tab.busy() || tabs_in(ws, &repo.root).any(|(_, t)| t.busy());
-    let discard = repo.copy.as_ref().filter(|copy| copy_part(ui, ws, files, tab, copy, busy, enabled)).cloned();
-
     // The changed files, as git sees them: a few, then all of them if asked.
     let n = repo.changed.len();
     let note = if n == 0 { "nothing".to_owned() } else { pier::text::count(n, "file") };
@@ -317,15 +321,21 @@ pub(super) fn view(ui: &mut egui::Ui, ws: &Workspace, files: &[FilePage], tab: &
             }
         }
         if n > 0 {
-            ui.add_space(6.0);
-            commit_line(ui, folder, &repo, busy, enabled);
             super::review_view::part(ui, tab, &repo, busy);
+            ui.add_space(8.0);
+            commit_line(ui, folder, &repo, busy, enabled);
         }
     });
+    let top = ui.cursor().top();
+    super::pull_view::part(ui, folder, &repo, enabled);
+    if ui.cursor().top() > top {
+        ui.add_space(12.0);
+    }
+    let discard = repo.copy.as_ref().filter(|copy| copy_part(ui, ws, files, tab, copy, busy, enabled)).cloned();
 
     // The history, as a tree; nothing to show before the first commit.
     if !repo.commits.is_empty() {
-        super::info::section(ui, "Commits", "", |ui| tree(ui, &repo));
+        super::info::section(ui, "Commits", "", |ui| tree(ui, &repo, tab.id));
     }
     discard
 }
@@ -440,7 +450,7 @@ pub(super) fn discard(ws: &mut Workspace, ctx: &egui::Context, copy: ProjectCopy
     });
 }
 
-/// Under the changed files: what changed, in the user's words, and a button to commit them all. `busy`: Pi may be in the
+/// Under the changed files and their review: what changed, in the user's words, and a button to commit them all. `busy`: Pi may be in the
 /// middle of an edit. `free`: no git action is going.
 fn commit_line(ui: &mut egui::Ui, folder: &Path, repo: &Repo, busy: bool, free: bool) {
     let t = style::theme(ui);
@@ -631,8 +641,9 @@ fn lane_color(t: &style::Theme, lane: usize) -> Color32 {
     [t.link, t.accent, t.green, t.yellow, t.red, t.dim][lane % 6]
 }
 
-/// The commits, each on its lane, the lines from one row to the next; its branches and tags, its subject and age.
-fn tree(ui: &mut egui::Ui, repo: &Repo) {
+/// The commits, each on its lane, the lines from one row to the next; its branches and tags, its subject and age. A click
+/// shows what it changed, in the middle.
+fn tree(ui: &mut egui::Ui, repo: &Repo, tab: u64) {
     let t = style::theme(ui);
     const ROW: f32 = 26.0;
     const LANE: f32 = 12.0;
@@ -668,18 +679,30 @@ fn tree(ui: &mut egui::Ui, repo: &Repo) {
     let body = egui::TextStyle::Body.resolve(ui.style());
     for (r, (c, g)) in repo.commits.iter().zip(&repo.graph).enumerate() {
         let center = egui::pos2(x(g.lane), y(r));
-        let head = c.refs.iter().any(|r| r.starts_with("HEAD"));
+        let head = c.is_head();
         painter.circle_filled(center, if head { 4.5 } else { 3.5 }, lane_color(&t, g.lane));
         if head {
             painter.circle_stroke(center, 6.5, egui::Stroke::new(1.0, lane_color(&t, g.lane)));
         }
         let row = egui::Rect::from_min_max(egui::pos2(rect.left() + left, y(r) - ROW / 2.0), egui::pos2(rect.right(), y(r) + ROW / 2.0));
+        let r = ui.interact(row, egui::Id::NULL.with(("commit", &c.hash)), egui::Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &c.subject));
+        let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let wide = row.expand2(egui::vec2(6.0, 0.0));
+        let lit = style::hover_fade(ui, &r, r.contains_pointer());
+        if lit > 0.0 {
+            ui.painter().rect_filled(wide, style::radius(ui), t.wash(0.05 * lit));
+        }
+        style::focus_ring(ui, &r, wide);
+        if r.clicked() {
+            super::review::request_commit(ui.ctx(), tab, &repo.root, c);
+        }
         let mut cursor = row.left();
         // Its branches and tags, as small chips (local ones only: origin's twin says the same).
         for name in
             c.refs.iter().map(|r| r.trim_start_matches("HEAD -> ")).filter(|r| *r != "HEAD" && !r.starts_with("origin/HEAD")).take(2)
         {
-            let text = painter.layout_no_wrap(name.to_owned(), small.clone(), t.fg);
+            let text = painter.layout_no_wrap(name.trim_start_matches("tag: ").to_owned(), small.clone(), t.fg);
             let chip = egui::Rect::from_min_size(egui::pos2(cursor, row.center().y - 8.0), egui::vec2(text.size().x + 10.0, 16.0));
             if chip.right() > row.right() - 60.0 {
                 break;
@@ -693,7 +716,7 @@ fn tree(ui: &mut egui::Ui, repo: &Repo) {
         let subject = style::faded(ui, &c.subject, body.clone(), t.fg, room.max(20.0));
         painter.galley(egui::pos2(cursor, row.center().y - subject.size().y / 2.0), subject, t.fg);
         painter.galley(egui::pos2(row.right() - when.size().x, row.center().y - when.size().y / 2.0), when, t.dim);
-        ui.interact(row, egui::Id::NULL.with(("commit", &c.hash)), egui::Sense::hover()).on_hover_ui(|ui| {
+        r.on_hover_ui(|ui| {
             ui.label(style::strong(&c.subject));
             ui.label(RichText::new(format!("{} · {} · {}", c.short, c.author, c.when)).small().weak());
         });

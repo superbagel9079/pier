@@ -36,6 +36,7 @@ mod picture;
 #[cfg(test)]
 mod preview;
 mod projects_page;
+mod pull_view;
 mod queue_view;
 mod review;
 mod review_view;
@@ -409,6 +410,8 @@ pub struct PierApp {
     file_tab: Option<u64>,
     /// The conversation whose Changes page shows in the middle, in place of the conversation.
     review: Option<u64>,
+    /// The commit that page shows, in place of the conversation's changes.
+    commit: Option<review::OpenCommit>,
     /// The conversations shown beside and above one another (None: the active one alone).
     panes: Option<panes::Node>,
     /// The active conversation as the panes last saw it: one chosen from the tabs takes its pane.
@@ -490,6 +493,7 @@ impl PierApp {
             close_after_restore: false,
             file_tab: None,
             review: None,
+            commit: None,
             panes: None,
             pane_focus: 0,
             lone: None,
@@ -810,8 +814,8 @@ impl PierApp {
             let id = self.browsers.visit(&address);
             self.show_browser(id);
         }
-        if let Some(id) = review::take_request(ui.ctx()) {
-            self.review = Some(id);
+        if let Some((id, commit)) = review::take_request(ui.ctx()) {
+            (self.review, self.commit) = (Some(id), commit);
             self.leave_new_page();
             self.file_shown = None;
             if let Some(i) = self.ws.tabs.iter().position(|t| t.id == id) {
@@ -823,6 +827,9 @@ impl PierApp {
             && (self.new_page.is_some() || self.file_shown.is_some() || self.ws.active_tab().map(|t| t.id) != self.review)
         {
             self.review = None;
+        }
+        if self.review.is_none() {
+            self.commit = None;
         }
         // The Git view's "Open as a project": the New conversation page, in that folder.
         if let Some(folder) = git_view::take_open(ui.ctx()) {
@@ -858,7 +865,12 @@ impl PierApp {
         style::paint_background(ui, backdrop, &self.settings, lit, self.see_through);
         let new_page = self.new_page.is_some() || (self.ws.tabs.is_empty() && self.file_shown.is_none());
         // Another page over the conversations, or back to them: it fades in, coming up a few points.
-        let shown = (new_page, self.file_shown.map(|i| panes::file_id(&self.files[i].path)), self.review);
+        let shown = (
+            new_page,
+            self.file_shown.map(|i| panes::file_id(&self.files[i].path)),
+            self.review,
+            self.commit.as_ref().map(|c| &c.commit.hash),
+        );
         let come = motion::arrival(ui.ctx(), egui::Id::NULL.with("main page"), shown);
         ui.set_opacity(page.min(come));
         let from = style::paint_mark(ui);
@@ -885,7 +897,7 @@ impl PierApp {
         } else if let Some(tab) = self.review.and_then(|id| self.ws.tabs.iter_mut().find(|t| t.id == id)) {
             // An approval still shows over the changes, as over a file.
             approvals::show(tab, ui, true);
-            if review::page(tab, ui) {
+            if review::page(tab, ui, self.commit.as_ref()) {
                 self.review = None;
             }
         } else if !self.ws.tabs.is_empty() {

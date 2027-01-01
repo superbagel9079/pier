@@ -271,6 +271,7 @@ pub(super) fn harness_app<'a>(
         close_after_restore: false,
         file_tab: None,
         review: None,
+        commit: None,
         panes: None,
         pane_focus: 0,
         lone: None,
@@ -1412,6 +1413,13 @@ fn sample_project() -> std::path::PathBuf {
     dir
 }
 
+/// Stops unless the `gh` first on the PATH is a pretend one: the real one says where it comes from, and would act on the
+/// user's account.
+fn only_pretend_gh() {
+    let said = pier::command::quiet_command("gh").arg("--version").output().expect("a pretend gh on the PATH");
+    assert!(!String::from_utf8_lossy(&said.stdout).contains("github.com/cli"), "never with the user's own gh");
+}
+
 /// The Git view of the project at `folder`, read.
 fn git_view_of(folder: &std::path::Path) -> Harness<'static> {
     let folder = folder.to_string_lossy().into_owned();
@@ -1509,7 +1517,7 @@ fn preview_changes_review() {
     let (mut h, _app) =
         harness_app(Harness::builder(), 1.0, egui::vec2(1300.0, 760.0), true, |_| {}, |app| app.ws.tabs = vec![Tab::offline(&folder)]);
     h.get_by_label("Git").click();
-    wait_for(&mut h, "Review");
+    wait_for(&mut h, "Find mistakes");
     save(&mut h, "review-before");
     let at = pier::git::read(&project).unwrap().unwrap().root;
     let on = |path: &str, line, text: &str| Remark { at: Some((path.into(), line)), text: text.into() };
@@ -1537,6 +1545,112 @@ fn preview_changes_review() {
     super::review_view::ended(&at, Err("Your credit balance is too low to access the API.".into()));
     h.run_steps(20);
     save(&mut h, "review-failed");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The folder menu's projects on GitHub: listed, one found, an address pasted, one downloaded. Needs the pretend `gh` of
+/// `preview_pull_request`.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_from_github() {
+    only_pretend_gh();
+    let _gpu = gpu();
+    let root = std::env::temp_dir().join(format!("pier-preview-github-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("shop")).unwrap();
+    let recent = vec![root.join("shop")];
+    let (mut h, app) =
+        harness_app(Harness::builder(), 1.0, egui::vec2(1200.0, 820.0), true, |_| {}, move |app| app.ws.recent = recent.clone());
+    let open = |h: &mut Harness<'_>| {
+        h.get_all_by_label("shop").last().unwrap().click();
+        h.run_steps(4);
+        save(h, "github-menu");
+        h.get_by_label("From GitHub…").click();
+        wait_for(h, "acme/blog");
+        h.run_steps(10);
+    };
+    open(&mut h);
+    save(&mut h, "github-projects");
+    h.event(egui::Event::Text("https://gitlab.com/acme/site".into()));
+    h.run_steps(6);
+    save(&mut h, "github-address");
+    for _ in 0..28 {
+        h.key_press(egui::Key::Backspace);
+    }
+    h.event(egui::Event::Text("blo".into()));
+    h.run_steps(6);
+    save(&mut h, "github-found");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    save(&mut h, "github-downloading");
+    wait_until(&mut h, "project", |_| app.borrow().new_page.as_ref().is_some_and(|p| p.folder.as_deref() == Some(&root.join("blog"))));
+    h.run_steps(20);
+    save(&mut h, "github-downloaded");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The branch's pull request: the button, what it says, then the one opened. Needs a pretend `gh` first on PATH, signed in to
+/// github.com, that opens nothing.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_pull_request() {
+    use pier::git::git;
+    only_pretend_gh();
+    let _gpu = gpu();
+    let root = std::env::temp_dir().join(format!("pier-preview-pull-{}", std::process::id()));
+    let repo = agents_worktree_tab(&root).folder.clone();
+    let server = root.join("server").to_string_lossy().into_owned();
+    git(&repo, &["init", "-q", "--bare", &server]).unwrap();
+    for args in [
+        &["remote", "add", "origin", "https://github.com/acme/blog.git"][..],
+        &["remote", "set-url", "--push", "origin", &server],
+        &["push", "-q", "origin", "main"],
+        &["checkout", "-qb", "pier/fix-the-login"],
+        &["commit", "--allow-empty", "-qm", "Login: ask again after a wrong password"],
+        &["commit", "--allow-empty", "-qm", "Say why the login failed, in the user's language and not the server's"],
+    ] {
+        git(&repo, args).unwrap();
+    }
+    std::fs::write(repo.join("notes.md"), "notes\n").unwrap();
+    let mut h = git_view_of(&repo);
+    wait_for(&mut h, "Pull request");
+    save(&mut h, "pull-request");
+    h.get_by_label("Pull request").click();
+    h.run_steps(20);
+    save(&mut h, "pull-request-form");
+    h.get_by_label("Create").click();
+    wait_for(&mut h, "#12 Fix the login");
+    h.run_steps(20);
+    save(&mut h, "pull-request-opened");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A commit opened from the history: its message, its files and their lines.
+#[test]
+#[ignore = "draws previews for a person to look at: cargo test --bin pier preview -- --ignored"]
+fn preview_commit_page() {
+    use pier::git::git;
+    let _gpu = gpu();
+    let root = std::env::temp_dir().join(format!("pier-preview-commit-page-{}", std::process::id()));
+    let repo = agents_worktree_tab(&root).folder.clone();
+    std::fs::write(repo.join("src/config.rs"), "/// Read once, at the start.\npub fn read() -> Config {\n    Config::default()\n}\n")
+        .unwrap();
+    std::fs::write(repo.join("logo.png"), b"\0\x01").unwrap();
+    git(&repo, &["add", "-A"]).unwrap();
+    git(&repo, &["commit", "-qm", "Read the config in one place", "-m", "It was read by each page, and two of them did not agree."])
+        .unwrap();
+    git(&repo, &["tag", "v0.2.0"]).unwrap();
+    std::fs::write(repo.join("notes.md"), "notes\n").unwrap();
+    let mut h = git_view_of(&repo);
+    h.get_by_role_and_label(egui::Role::Button, "Read the config in one place").hover();
+    h.run_steps(20);
+    save(&mut h, "git-history");
+    h.get_by_role_and_label(egui::Role::Button, "Read the config in one place").click();
+    wait_for(&mut h, "Fold all");
+    h.run_steps(20);
+    save(&mut h, "git-commit-page");
     drop(h);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -5,6 +5,7 @@ use super::sidebar::Last;
 use super::style::Tip;
 use super::{PierApp, folder_name, icons, menu, pick_folder, style, waker};
 use eframe::egui::{self, RichText};
+use pier::forge::Forge;
 use pier::session::transcript::MODES;
 use pier::workspace::Launch;
 use std::path::PathBuf;
@@ -37,7 +38,9 @@ pub struct NewPage {
     pub twin_folder: Option<PathBuf>,
     /// The worktree on its way (two to compare), and the folder it is a copy of: the conversation starts in it once made.
     pub making: Option<(PathBuf, Making)>,
-    /// Why a picture could not be added, or the worktree not made.
+    /// A project on its way from GitHub (its name), and the folder it will be in. Another folder chosen meanwhile stays.
+    pub downloading: Option<(String, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    /// Why a picture could not be added, the worktree not made, or the project not downloaded.
     pub problem: Option<String>,
 }
 
@@ -80,7 +83,11 @@ impl NewPage {
 
     /// Something beside its words: pictures, files, a worktree on its way.
     pub(super) fn has_additions(&self) -> bool {
-        !self.images.is_empty() || !self.attached.is_empty() || self.preparing.left() > 0 || self.making.is_some()
+        !self.images.is_empty()
+            || !self.attached.is_empty()
+            || self.preparing.left() > 0
+            || self.making.is_some()
+            || self.downloading.is_some()
     }
 
     /// Whether the worktree asked for has just been made: the page's folder is it now, and the conversation can start.
@@ -101,6 +108,26 @@ impl NewPage {
                 self.problem = Some(e);
                 false
             }
+        }
+    }
+
+    /// Downloads `from` inside `into`, in the background; it is the page's folder once there.
+    fn download(&mut self, ctx: &egui::Context, from: pier::git::Address, into: PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (self.downloading, self.folder, self.worktree, self.problem) = (Some((from.name.clone(), rx)), None, None, None);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(pier::git::download(&from, &into));
+            ctx.request_repaint();
+        });
+    }
+
+    fn downloaded(&mut self) {
+        let Some(done) = self.downloading.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) else { return };
+        self.downloading = None;
+        match done {
+            Ok(folder) => self.folder = self.folder.take().or(Some(folder)),
+            Err(e) => self.problem = Some(e),
         }
     }
 
@@ -414,7 +441,8 @@ fn compare_words(ctx: &egui::Context, page: &NewPage) -> String {
 
 /// The folder: a tinted button with its mark, its name and a chevron; the menu offers the others.
 fn folder_menu(ui: &mut egui::Ui, page: &mut NewPage, folders: &[PathBuf]) {
-    let current = page.folder.as_deref().map_or_else(|| "Choose a folder".to_owned(), folder_name);
+    let coming = page.downloading.as_ref().map_or("Choose a folder", |(name, _)| name).to_owned();
+    let current = page.folder.as_deref().map_or(coming, folder_name);
     // Ctrl+O: the menu's last row, from anywhere on the page, not under the search or a question.
     let other = !style::covered(ui.ctx()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
     if other && let Some(f) = pick_folder() {
@@ -423,6 +451,13 @@ fn folder_menu(ui: &mut egui::Ui, page: &mut NewPage, folders: &[PathBuf]) {
     let filter_id = egui::Id::NULL.with("new_page_folder_filter");
     let trigger = folder_button(ui, &current, page.folder.as_deref());
     let (response, _) = menu::under(ui, trigger, |ui| {
+        // Its projects in place of the folders, until the menu closes.
+        let github = egui::Id::NULL.with("new page: from GitHub");
+        let pass = ui.ctx().cumulative_pass_nr();
+        if ui.data(|d| d.get_temp::<u64>(github)).is_some_and(|at| at + 1 >= pass) {
+            ui.data_mut(|d| d.insert_temp(github, pass));
+            return from_github(ui, page, folders);
+        }
         // First, a conversation about nothing on disk: Pi gets an empty folder of Pier's.
         let none_chosen = page.folder.as_deref().is_some_and(pier::recent::is_no_folder);
         let none = menu::Item::new("No folder").chosen(none_chosen).icon(icons::MESSAGE_SQUARE).note("just talk");
@@ -480,8 +515,78 @@ fn folder_menu(ui: &mut egui::Ui, page: &mut NewPage, folders: &[PathBuf]) {
             }
             ui.close();
         }
+        if menu::Item::new("From GitHub…").icon(icons::GITHUB).chosen(false).show(ui).clicked() {
+            ui.data_mut(|d| d.insert_temp(github, pass));
+        }
     });
     response.tip(page.folder.as_ref().map_or_else(|| "Pi will work in this folder.".to_owned(), |f| f.display().to_string()));
+}
+
+/// Where a project is downloaded, unless another place is chosen: beside the last one worked on.
+fn beside(folders: &[PathBuf]) -> PathBuf {
+    let own = |f: &&PathBuf| !pier::recent::is_no_folder(f) && pier::git::copy_root(f).is_none();
+    let parent = folders.iter().filter(own).filter_map(|f| f.parent()).find(|p| p.is_dir() && !p.join(".git").exists());
+    let home = pier::pi::sessions::home();
+    let documents = home.join("Documents");
+    parent.map_or(if documents.is_dir() { documents } else { home }, PathBuf::from)
+}
+
+/// The folder menu's other face: the account's projects on GitHub to download, or any project by its address.
+fn from_github(ui: &mut egui::Ui, page: &mut NewPage, folders: &[PathBuf]) {
+    let into_id = egui::Id::NULL.with("new page: download into");
+    let into = ui.data(|d| d.get_temp::<PathBuf>(into_id)).unwrap_or_else(|| beside(folders));
+    let mut filter = menu::Filter::show(ui, egui::Id::NULL.with("new page: github filter"), "Find a project, or paste an address");
+    let account = super::accounts_page::account_for(ui.ctx(), Forge::GitHub, Forge::GitHub.default_host());
+    let list =
+        matches!(account, Some(Some(_))).then(|| super::from_disk(ui.ctx(), "github projects", 60.0, pier::forge::projects)).flatten();
+    let projects = list.as_ref().and_then(|l| l.as_ref().ok()).map_or(&[][..], |l| l);
+    let matching: Vec<_> = projects.iter().filter_map(|(name, private)| Some((name, *private, filter.find(name)?))).collect();
+    let pasted = pier::git::address(&filter.text).filter(|_| matching.is_empty());
+    let (lit, entered) = filter.rows(ui, matching.len().max(usize::from(pasted.is_some())), None);
+    let mut pick = None;
+    if let Some(address) = pasted {
+        let words = format!("Download {}", address.web.trim_start_matches("https://"));
+        if menu::Item::new(&words).icon(icons::GIT_BRANCH).lit(true).show(ui).clicked() || entered.is_some() {
+            pick = Some(address);
+        }
+    } else {
+        match (&account, &list) {
+            (Some(None), _) => {
+                if menu::Item::new("Sign in to see your projects").icon(icons::GITHUB).show(ui).clicked() {
+                    super::settings_page::open_at(ui.ctx(), "accounts");
+                    ui.close();
+                }
+            }
+            (_, Some(Err(e))) => menu::error(ui, e),
+            (_, None) => menu::note(ui, "Reading your projects…"),
+            _ if matching.is_empty() => menu::note(ui, "None of that name: paste its address"),
+            _ => {}
+        }
+        if let Some(n) = entered {
+            pick = pier::git::address(matching[n].0);
+        }
+        super::style::scrolled(ui, egui::ScrollArea::vertical().max_height(320.0), [false, true], |ui| {
+            for (n, (name, private, found)) in matching.iter().enumerate() {
+                let note = if *private { "private" } else { "" };
+                let r = menu::Item::new(name).icon(icons::GIT_BRANCH).note(note).found(found.clone()).lit(n == lit).show(ui);
+                filter.follow(ui, n, &r);
+                if r.clicked() {
+                    pick = pier::git::address(name);
+                }
+            }
+        });
+    }
+    menu::separator(ui);
+    let words = format!("Into {}", home_relative(&into));
+    if menu::Item::new(&words).icon(icons::FOLDER).show(ui).clicked()
+        && let Some(f) = rfd::FileDialog::new().set_title("Choose where projects are downloaded").set_directory(&into).pick_folder()
+    {
+        ui.data_mut(|d| d.insert_temp(into_id, f));
+    }
+    if let Some(address) = pick {
+        page.download(ui.ctx(), address, into);
+        ui.close();
+    }
 }
 
 impl PierApp {
@@ -500,9 +605,12 @@ impl PierApp {
         let (ctrl_enter, dictation_sends) = (self.settings.send_with_ctrl_enter, self.settings.dictation_sends);
         if self.new_page.is_none() {
             let mut page = self.kept_page.take().unwrap_or_default();
-            page.folder = page.folder.or(first);
+            if page.downloading.is_none() {
+                page.folder = page.folder.or(first);
+            }
             self.new_page = Some(page);
         }
+        self.new_page.as_mut().expect("made above").downloaded();
         let chosen = self.new_page.as_ref().and_then(|p| p.folder.clone()).filter(|f| !pier::recent::is_no_folder(f));
         let last = chosen.and_then(|f| self.last_saved(ui.ctx(), &f));
         let last_time = self.ws.last_time.len();
@@ -565,6 +673,9 @@ impl PierApp {
                                     .weak(),
                                 );
                             }
+                            if let Some((name, _)) = &page.downloading {
+                                ui.label(RichText::new(format!("Downloading {name}…")).small().weak());
+                            }
                             if let Some(problem) = &page.problem {
                                 ui.label(RichText::new(problem).small().color(t.red));
                             }
@@ -619,6 +730,8 @@ impl PierApp {
                                         format!("Start ({send_key})")
                                     } else if let (Some(missing), true) = (missing, page.folder.is_some()) {
                                         missing.to_owned()
+                                    } else if page.downloading.is_some() {
+                                        "The project is on its way".to_owned()
                                     } else {
                                         "Choose a folder first".to_owned()
                                     };
@@ -894,6 +1007,24 @@ mod tests {
         assert_eq!(page().not_comparable(), Some("Reading the folder"), "never two in a folder that may be written to");
         assert!(NewPage { worktree: Some("main".into()), ..page() }.not_comparable().is_none());
         assert!(NewPage { model: Some("p/small".into()), mode: Some("plan"), ..page() }.not_comparable().is_some(), "twice the same");
+    }
+
+    #[test]
+    fn a_project_downloaded_is_the_folder_unless_another_was_chosen_since() {
+        let ended = |chosen: Option<&str>, how: Result<std::path::PathBuf, String>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut page =
+                NewPage { folder: chosen.map(std::path::PathBuf::from), downloading: Some(("blog".into(), rx)), ..Default::default() };
+            page.downloaded();
+            assert!(page.downloading.is_some() && page.has_additions(), "on its way");
+            tx.send(how).unwrap();
+            page.downloaded();
+            assert!(page.downloading.is_none());
+            (page.folder, page.problem)
+        };
+        assert_eq!(ended(None, Ok("C:/blog".into())), (Some("C:/blog".into()), None));
+        assert_eq!(ended(Some("C:/api"), Ok("C:/blog".into())), (Some("C:/api".into()), None));
+        assert_eq!(ended(None, Err("no such project".into())), (None, Some("no such project".into())));
     }
 
     #[test]

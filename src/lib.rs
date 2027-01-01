@@ -19,6 +19,7 @@ pub mod left;
 pub mod pi;
 pub mod presets;
 pub mod projects;
+pub mod pull;
 pub mod recent;
 pub mod review;
 pub mod roles;

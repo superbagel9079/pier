@@ -128,6 +128,36 @@ fn run(forge: Forge, args: &[&str]) -> Result<(bool, String), String> {
     Ok((out.status.success(), text))
 }
 
+/// What the forge's tool answers to `args`, given `input`; or what it said went wrong.
+pub(crate) fn ask(forge: Forge, args: &[&str], input: &str) -> Result<String, String> {
+    match ask_once(forge, args, input) {
+        // Never reached, so nothing was done: a phone's connection may lose the forge's name now and then.
+        Err(said) if said.starts_with("error connecting to ") => ask_once(forge, args, input),
+        answer => answer,
+    }
+}
+
+fn ask_once(forge: Forge, args: &[&str], input: &str) -> Result<String, String> {
+    let failed = |e: std::io::Error| format!("cannot run {}: {e}", forge.cli());
+    let exe = find(forge).ok_or_else(|| format!("{} is not installed", forge.cli()))?;
+    let mut cmd = command(&exe);
+    cmd.args(args).current_dir(crate::pi::sessions::home()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(failed)?;
+    if let Some(mut to) = child.stdin.take() {
+        let _ = to.write_all(input.as_bytes()); // ended before it read all: its own words say why
+    }
+    let out = child.wait_with_output().map_err(failed)?;
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(crate::command::said(&out)) }
+}
+
+/// The projects of the account signed in on github.com, its teams' too, the last worked on first: "owner/name", and whether
+/// it is private.
+/// shortcut: the first 100; an older one is found by its address.
+pub fn projects() -> Result<Vec<(String, bool)>, String> {
+    let list = ask(Forge::GitHub, &["api", "user/repos?per_page=100&sort=pushed", "--jq", ".[]|[.full_name,.private]|@tsv"], "")?;
+    Ok(list.lines().filter_map(|l| l.split_once('\t')).map(|(name, private)| (name.to_owned(), private == "true")).collect())
+}
+
 /// The tool's version line, or `None` when it is not installed.
 pub fn version(forge: Forge) -> Option<String> {
     let (_, text) = run(forge, &["--version"]).ok()?;

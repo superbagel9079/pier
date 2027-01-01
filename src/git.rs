@@ -77,6 +77,13 @@ pub struct Commit {
     pub subject: String,
 }
 
+impl Commit {
+    /// The one the folder is on.
+    pub fn is_head(&self) -> bool {
+        self.refs.iter().any(|r| r == "HEAD" || r.starts_with("HEAD -> "))
+    }
+}
+
 /// One commit's row of the tree: its lane, and the lines down to the next row (from a lane here to a lane there).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GraphRow {
@@ -119,6 +126,110 @@ pub fn agent_changes(w: &Worktree) -> Result<AgentChanges, String> {
         .collect();
     let diff = git(&w.path, &["diff", "--cached", &w.base])?;
     Ok(AgentChanges { files, diff })
+}
+
+/// What a commit changed, as its page shows it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CommitChanges {
+    /// What its message says under the subject.
+    pub text: String,
+    pub files: Vec<FileDiff>,
+    /// How many files are left out, past the first `COMMIT_FILES`.
+    pub more: usize,
+}
+
+/// One file of a commit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileDiff {
+    /// From the repository's root, with `/`.
+    pub path: String,
+    /// Its hunks; empty when there is no line to show, and `why` says it in place of them.
+    pub diff: String,
+    pub added: usize,
+    pub removed: usize,
+    /// In a word, when no line says it: "renamed", "not text".
+    pub word: &'static str,
+    pub why: String,
+    /// Not in the folder any more.
+    pub gone: bool,
+}
+
+/// The most a commit's page shows: every line in sight or not is numbered at each frame.
+const COMMIT_FILES: usize = 300;
+const FILE_LINES: usize = 2000;
+const COMMIT_LINES: usize = 6000;
+
+/// The message and the changes of a commit; a merge's, against the branch it was made on.
+pub fn commit_changes(root: &Path, hash: &str) -> Result<CommitChanges, String> {
+    // Whatever the user's own settings of git: the same words to read.
+    let said = git(
+        root,
+        &[
+            "show",
+            "--first-parent",
+            "-m",
+            "-M",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-show-signature",
+            "--no-notes",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--format=%b%x00",
+            hash,
+            "--",
+        ],
+    )?;
+    let (text, diff) = said.split_once('\0').unwrap_or(("", &said));
+    // In a hunk every line starts with a sign or a space: this one can only start a file.
+    let mut files: Vec<&str> = files_of(diff);
+    let more = files.len().saturating_sub(COMMIT_FILES);
+    files.truncate(COMMIT_FILES);
+    let mut room = COMMIT_LINES;
+    let files = files.into_iter().map(|f| file_diff(f, &mut room)).map(|f| FileDiff { gone: !root.join(&f.path).is_file(), ..f }).collect();
+    Ok(CommitChanges { text: text.trim().to_owned(), files, more })
+}
+
+/// The files of a diff, each from the names after its "diff --git ".
+fn files_of(diff: &str) -> Vec<&str> {
+    let diff = diff.trim_start();
+    let Some(diff) = diff.strip_prefix("diff --git ") else { return Vec::new() };
+    diff.split("\ndiff --git ").collect()
+}
+
+/// A file of a commit from its part of the diff. `room`: how many lines the commit's page can still take.
+fn file_diff(text: &str, room: &mut usize) -> FileDiff {
+    let (header, hunks) = text.find("\n@@ ").map_or((text, ""), |at| (&text[..at], &text[at + 1..]));
+    let line = |start: &str| header.lines().skip(1).find_map(|l| l.strip_prefix(start)).map(|p| p.trim_end_matches('\t'));
+    // With no line that names it (a picture, an empty file), "a/<name> b/<name>": the second half.
+    let names = header.lines().next().unwrap_or_default();
+    let half = names.get(names.len() / 2 + 1..).map(|p| p.trim_matches('"')).and_then(|p| p.strip_prefix("b/"));
+    let path = line("rename to ").or(line("+++ b/")).or(line("--- a/")).or(half).unwrap_or(names);
+    let (added, removed) = crate::session::diff::counts(hunks);
+    let (word, why) = if !hunks.is_empty() {
+        ("", String::new())
+    } else if header.contains("\nBinary files ") {
+        ("not text", "Not a text file.".to_owned())
+    } else if let Some(old) = line("rename from ") {
+        ("renamed", format!("It was {old}."))
+    } else if line("new file mode").is_some() {
+        ("new", "An empty file.".to_owned())
+    } else if line("deleted file mode").is_some() {
+        ("deleted", "It was empty.".to_owned())
+    } else {
+        ("", "No line of it changed.".to_owned())
+    };
+    let mut f = FileDiff { path: path.to_owned(), added, removed, word, why, ..FileDiff::default() };
+    let lines = hunks.lines().count().min(FILE_LINES);
+    if lines > *room {
+        f.why = "This commit is too long to show whole: this file is left out.".to_owned();
+    } else {
+        *room -= lines;
+        f.diff = crate::session::diff::cap_lines(hunks.to_owned(), FILE_LINES);
+    }
+    f
 }
 
 /// The copy `repo` is, when Pier made it and a branch of Pier's is on it.
@@ -549,6 +660,63 @@ pub fn web_address(remote: &str) -> Option<String> {
     ((host.contains('.') || scheme_given) && !path.is_empty()).then(|| format!("{scheme}://{host}/{path}"))
 }
 
+/// A project to download.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Address {
+    pub url: String,
+    pub web: String,
+    /// Its folder's name.
+    pub name: String,
+}
+
+/// The project `text` names: an address as sites give it, of a page inside it too on GitHub, or GitHub's "owner/name".
+pub fn address(text: &str) -> Option<Address> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return None;
+    }
+    let short = !text.contains([':', '\\']) && text.split('/').count() == 2;
+    let bare = text.starts_with("github.com/");
+    let url = if short { format!("https://github.com/{text}") } else { format!("{}{text}", if bare { "https://" } else { "" }) };
+    let web = web_address(url.split(['?', '#']).next()?)?;
+    let hub = forge(&web) == Some("GitHub");
+    let (web, url) = if hub {
+        let web = web.split('/').take(5).collect::<Vec<_>>().join("/");
+        // By ssh when asked so: the user may have a key and no account signed in.
+        let url = if url.starts_with("http") { web.clone() } else { url };
+        (web, url)
+    } else {
+        (web, url)
+    };
+    let path: Vec<&str> = web.split('/').skip(3).collect();
+    let name = *path.last().filter(|_| !hub || path.len() == 2)?;
+    let plain = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) && !name.trim_matches('.').is_empty();
+    plain.then(|| Address { name: name.to_owned(), url, web: web.clone() })
+}
+
+/// Downloads a project in a folder of its name inside `into`: that folder. There already: only said where.
+pub fn download(from: &Address, into: &Path) -> Result<PathBuf, String> {
+    let dest = into.join(&from.name);
+    if dest.join(".git").exists() {
+        let there = git(&dest, &["remote", "get-url", "origin"]).ok().and_then(|u| web_address(u.trim()));
+        if there.is_some_and(|web| web.eq_ignore_ascii_case(&from.web)) {
+            return Ok(dest);
+        }
+    }
+    let to = dest.to_string_lossy();
+    // git alone first: `gh` asks GitHub's API before it, which some connections reach badly. No window asks for a password.
+    let Err(why) = git(into, &["-c", "credential.interactive=false", "clone", "--", &from.url, &to]) else { return Ok(dest) };
+    // With `gh`, the account signed in there opens the private ones.
+    let hub = crate::forge::Forge::GitHub;
+    let host = from.web.split('/').nth(2).unwrap_or_default();
+    let signed_in = || crate::forge::accounts(hub).is_ok_and(|a| a.iter().any(|a| a.host == host && !a.broken));
+    if dest.exists() || from.url != from.web || forge(&from.web) != Some(hub.name()) || !signed_in() {
+        return Err(why);
+    }
+    crate::forge::ask(hub, &["repo", "clone", &from.web, &to], "").map_err(|_| why)?;
+    Ok(dest)
+}
+
 /// Which forge hosts a web address, by its name: GitHub, GitLab, or Forgejo/Gitea (Codeberg runs Forgejo).
 pub fn forge(web: &str) -> Option<&'static str> {
     let host = web.split_once("://")?.1.split('/').next()?.to_ascii_lowercase();
@@ -687,6 +855,64 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_gives_its_message_and_each_files_changes() {
+        let root = std::env::temp_dir().join(format!("pier-commit-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let run = |args: &[&str]| git(&root, args).unwrap();
+        let write = |name: &str, text: &[u8]| std::fs::write(root.join(name), text).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        for (key, value) in [("user.name", "a"), ("user.email", "a@example.org"), ("core.autocrlf", "false"), ("diff.noprefix", "true")] {
+            run(&["config", key, value]);
+        }
+        write("a b.txt", b"one\ntwo\n");
+        write("old.txt", b"a file that\nkeeps all\nits lines\n");
+        write("gone.txt", b"-- bye\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "first"]);
+        write("a b.txt", b"one\n2\ndiff --git a/x b/x\n");
+        std::fs::rename(root.join("old.txt"), root.join("sub/new.txt")).unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        write("sub/pic.png", b"\0\x01\x02");
+        write("sub/r\u{e9}sum\u{e9}.md", b"");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "second", "-m", "Why it was done."]);
+        let all = commit_changes(&root, "HEAD").unwrap();
+        assert_eq!((all.text.as_str(), all.more), ("Why it was done.", 0));
+        let of = |name: &str| all.files.iter().find(|f| f.path == name).unwrap_or_else(|| panic!("{name} in {:?}", all.files));
+        assert_eq!(all.files.len(), 5, "{:?}", all.files);
+        let edited = of("a b.txt");
+        assert_eq!((edited.added, edited.removed, edited.gone), (2, 1, false));
+        assert!(edited.diff.starts_with("@@ -1,2 +1,3 @@") && edited.diff.ends_with("+diff --git a/x b/x"), "{}", edited.diff);
+        assert_eq!((of("gone.txt").removed, of("gone.txt").gone), (1, true));
+        assert_eq!((of("sub/new.txt").word, of("sub/new.txt").why.as_str()), ("renamed", "It was old.txt."));
+        assert_eq!(of("sub/pic.png").word, "not text");
+        assert_eq!(of("sub/r\u{e9}sum\u{e9}.md").word, "new");
+        // The first commit has no parent, and a merge says what it brought to its branch.
+        assert_eq!(commit_changes(&root, "HEAD~").unwrap().files.len(), 3);
+        run(&["checkout", "-qb", "side", "HEAD~"]);
+        write("side.txt", b"side\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "side"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let merge = commit_changes(&root, "HEAD").unwrap();
+        assert_eq!(merge.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["side.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_very_long_commit_is_cut() {
+        let file = |n: usize| format!("f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1,{n} @@\n{}", "+x\n".repeat(n));
+        let mut room = 2500;
+        let long = file_diff(&file(3000), &mut room);
+        assert_eq!((long.added, long.diff.lines().count(), room), (3000, FILE_LINES + 1, 500));
+        let left_out = file_diff(&file(600), &mut room);
+        assert!(left_out.diff.is_empty() && left_out.added == 600 && !left_out.why.is_empty() && room == 500);
+        assert!(!file_diff(&file(10), &mut room).diff.is_empty(), "a short one after it still fits");
+    }
+
+    #[test]
     fn status_reads_the_branch_and_the_files() {
         let mut r = Repo::default();
         status(
@@ -757,6 +983,44 @@ error: failed to push some refs"
         assert_eq!(forge("https://codeberg.org/o/r"), Some("Forgejo"));
         assert_eq!(forge("https://github.com/o/r"), Some("GitHub"));
         assert!(valid_branch("feat/cafe") && !valid_branch("a b") && !valid_branch("-x") && !valid_branch("a..b"));
+    }
+
+    #[test]
+    fn a_project_to_download_is_named_as_sites_do() {
+        let of = |text: &str| address(text).map(|a| (a.url, a.name));
+        let hub = Some(("https://github.com/acme/blog".to_owned(), "blog".to_owned()));
+        for text in [
+            "acme/blog",
+            " https://github.com/acme/blog.git ",
+            "github.com/acme/blog",
+            "https://github.com/acme/blog/tree/main/src?tab=readme#top",
+            "https://token@github.com/acme/blog",
+        ] {
+            assert_eq!(of(text), hub, "{text}");
+        }
+        assert_eq!(of("git@github.com:acme/blog.git"), Some(("git@github.com:acme/blog.git".into(), "blog".into())));
+        assert_eq!(
+            of("https://git.example.org/team/sub/site.git"),
+            Some(("https://git.example.org/team/sub/site.git".into(), "site".into()))
+        );
+        for text in ["", "blog", "a/b/c", "https://github.com/acme", "C:\\work\\blog", "acme/..", "two words/x", "ext::sh/x", "file:///c/x"]
+        {
+            assert_eq!(of(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_project_is_downloaded_once_and_never_over_another() {
+        let (root, _) = repo_with_agents("download");
+        let from = |web: &str| Address { url: root.join("repo").to_string_lossy().into_owned(), web: web.into(), name: "blog".into() };
+        let at = download(&from("https://example.org/a/blog"), &root).unwrap();
+        assert!(at == root.join("blog") && read(&at).unwrap().unwrap().has_origin);
+        git(&at, &["remote", "set-url", "origin", "git@example.org:a/blog.git"]).unwrap();
+        std::fs::write(at.join("mine.txt"), "mine").unwrap();
+        assert_eq!(download(&from("https://example.org/a/blog"), &root).as_ref(), Ok(&at), "there already");
+        assert!(download(&from("https://example.org/other/blog"), &root).unwrap_err().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(at.join("mine.txt")).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,14 +1,28 @@
 //! What a conversation changed, three ways: the Changes tree on the right (folders, then files with their lines
 //! added and removed), the chips over the composer (agents at work, what changed), and the Changes page in the middle
-//! (every diff of the session one after another, a click on a line writes a note to Pi in the composer).
+//! (every diff of the session one after another, a click on a line writes a note to Pi in the composer), which also shows
+//! what a commit changed.
 
 use super::info::Touched;
 use super::style::Tip;
 use super::{icons, style};
 use eframe::egui::{self, RichText};
+use pier::git::{Commit, CommitChanges};
 use pier::session::diff::{LineKind, classify};
 use pier::workspace::Tab;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// The commit whose changes show in the middle.
+#[derive(Clone)]
+pub struct OpenCommit {
+    root: PathBuf,
+    pub commit: Commit,
+    /// Empty while git reads it.
+    changes: Arc<OnceLock<Result<CommitChanges, String>>>,
+}
+
+type Request = (u64, Option<OpenCommit>);
 
 fn request_id() -> egui::Id {
     egui::Id::NULL.with("review request")
@@ -16,11 +30,22 @@ fn request_id() -> egui::Id {
 
 /// Asks for the Changes page of conversation `tab_id`.
 pub fn request(ctx: &egui::Context, tab_id: u64) {
-    ctx.data_mut(|d| d.insert_temp(request_id(), tab_id));
+    ctx.data_mut(|d| d.insert_temp::<Request>(request_id(), (tab_id, None)));
 }
 
-/// The conversation whose Changes page was asked for this frame.
-pub fn take_request(ctx: &egui::Context) -> Option<u64> {
+/// Asks for what `commit` changed, over conversation `tab_id`.
+pub(super) fn request_commit(ctx: &egui::Context, tab_id: u64, root: &Path, commit: &Commit) {
+    let open = OpenCommit { root: root.to_path_buf(), commit: commit.clone(), changes: Arc::default() };
+    let (asked, ctx2) = (open.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        _ = asked.changes.set(pier::git::commit_changes(&asked.root, &asked.commit.hash));
+        ctx2.request_repaint();
+    });
+    ctx.data_mut(|d| d.insert_temp::<Request>(request_id(), (tab_id, Some(open))));
+}
+
+/// The conversation whose Changes page was asked for this frame, and the commit to show there if it is not for its own.
+pub fn take_request(ctx: &egui::Context) -> Option<Request> {
     ctx.data_mut(|d| d.remove_temp(request_id()))
 }
 
@@ -66,6 +91,8 @@ fn side(ui: &egui::Ui, f: &Touched) -> egui::text::LayoutJob {
     let t = style::theme(ui);
     match f.by.as_slice() {
         by if f.diffs.is_empty() && !by.is_empty() => super::info::small(ui, &format!("by {}", by.join(", ")), t.dim),
+        _ if f.diffs.is_empty() && f.added + f.removed > 0 => counts(ui, f.added, f.removed),
+        _ if !f.why.is_empty() => super::info::small(ui, f.word, t.dim),
         _ if f.diffs.is_empty() => super::info::small(ui, "written", t.dim),
         _ if f.new && f.removed == 0 => super::info::small(ui, "new", t.green),
         _ => counts(ui, f.added, f.removed),
@@ -74,10 +101,10 @@ fn side(ui: &egui::Ui, f: &Touched) -> egui::text::LayoutJob {
 
 /// A changed file's row, here and on the Changes page: its name, its folder, what changed; a button opens it whole, there
 /// when the row is pointed at, focused or `unfolded`. Whether the row, then the button, was clicked.
-fn file_row(ui: &mut egui::Ui, tab: &Tab, f: &Touched, icon: icons::Icon, id: egui::Id, unfolded: bool) -> (bool, bool) {
-    let shown = shown_path(&tab.folder, &f.path);
+fn file_row(ui: &mut egui::Ui, folder: &Path, f: &Touched, icon: icons::Icon, id: egui::Id, unfolded: bool) -> (bool, bool) {
+    let shown = shown_path(folder, &f.path);
     let (dir, name) = split(&shown);
-    let inside = super::files_view::inside_by_name(&tab.folder, Path::new(&f.path));
+    let inside = super::files_view::inside_by_name(folder, Path::new(&f.path));
     // An agent and Pi both wrote it: its lines are Pi's, the agent named beside its folder.
     let after = match f.by.as_slice() {
         by if f.diffs.is_empty() || by.is_empty() => dir.to_owned(),
@@ -89,12 +116,18 @@ fn file_row(ui: &mut egui::Ui, tab: &Tab, f: &Touched, icon: icons::Icon, id: eg
     let r = super::info::file_row(ui, icon, name, &after, right, !inside, 24.0);
     let button = id.with("open the file");
     let mut whole = false;
-    if inside && (r.contains_pointer() || r.has_focus() || unfolded || ui.memory(|m| m.has_focus(button))) {
+    if inside && !f.gone && (r.contains_pointer() || r.has_focus() || unfolded || ui.memory(|m| m.has_focus(button))) {
         let spot = egui::Rect::from_center_size(egui::pos2(r.rect.right() - taken - 20.0, r.rect.center().y), egui::Vec2::splat(24.0));
         let sensed = ui.interact(spot, button, egui::Sense::click());
         whole = style::icon_button_in(ui, spot, sensed, icons::EXTERNAL_LINK, "Open the file", false).clicked();
     }
-    let r = if inside { r.tip(&shown) } else { r.tip(format!("{shown}\nOutside the project: Pier opens only the project's files")) };
+    let r = if f.gone {
+        r.tip(format!("{shown}\nNot in the folder any more"))
+    } else if inside {
+        r.tip(&shown)
+    } else {
+        r.tip(format!("{shown}\nOutside the project: Pier opens only the project's files"))
+    };
     (r.clicked(), whole)
 }
 
@@ -107,7 +140,7 @@ pub(super) fn tree(tab: &Tab, ui: &mut egui::Ui, touched: &[Touched]) -> Option<
         let id = egui::Id::NULL.with(("changes_open", tab.id, &f.path));
         let mut unfolded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let icon = super::files_view::file_icon(Path::new(&f.path));
-        let (clicked, whole) = file_row(ui, tab, f, icon, id, unfolded);
+        let (clicked, whole) = file_row(ui, &tab.folder, f, icon, id, unfolded);
         if whole || (clicked && f.diffs.is_empty() && super::files_view::inside_by_name(&tab.folder, Path::new(&f.path))) {
             open = Some(f.path.clone());
         } else if clicked && !f.diffs.is_empty() {
@@ -336,36 +369,50 @@ fn whole(ui: &egui::Ui, folder: &Path, file: &str) -> Whole {
 }
 
 /// The Changes page: every file the conversation changed, its diffs one after another, numbered. A click on a line
-/// opens a note under it; Enter adds it to the composer after the file and line it is on. Returns true when
-/// closed.
-pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
+/// opens a note under it; Enter adds it to the composer after the file and line it is on. With a `commit`, its changes
+/// in place of the conversation's. Returns true when closed.
+pub fn page(tab: &mut Tab, ui: &mut egui::Ui, commit: Option<&OpenCommit>) -> bool {
     let t = style::theme(ui);
-    let touched = super::info::touched(&tab.folder, tab.t.entries());
-    let note_id = egui::Id::NULL.with(("review note", tab.id));
+    let changes = commit.and_then(|c| c.changes.get());
+    let (folder, touched) = match commit {
+        None => (tab.folder.clone(), super::info::touched(&tab.folder, tab.t.entries())),
+        Some(c) => (c.root.clone(), changes.and_then(|c| c.as_ref().ok()).map(of_commit).unwrap_or_default()),
+    };
+    let hash = commit.map(|c| c.commit.hash.as_str());
+    let note_id = egui::Id::NULL.with(("review note", tab.id, hash));
     let added_id = egui::Id::NULL.with(("review note added", tab.id));
     let mut note: Option<Note> = ui.data(|d| d.get_temp(note_id));
     let mut closed = false;
     let mut add_note = None;
     let mut open = None;
     let tab_id = tab.id;
-    let fold_id = |f: &Touched| egui::Id::NULL.with(("changes page folded", tab_id, &f.path));
-    let is_folded = |ui: &egui::Ui, f: &Touched| ui.data(|d| d.get_temp::<bool>(fold_id(f))).unwrap_or(false);
-    egui::Panel::top(("review head", tab.id)).frame(style::clear(egui::Margin::symmetric(24, 8))).show(ui, |ui| {
+    let fold_id = |f: &Touched| egui::Id::NULL.with(("changes page folded", tab_id, hash, &f.path));
+    // A commit's picture, or a file only renamed: its row says it all.
+    let at_first = |f: &Touched| commit.is_some() && f.diffs.is_empty();
+    let is_folded = |ui: &egui::Ui, f: &Touched| ui.data(|d| d.get_temp::<bool>(fold_id(f))).unwrap_or(at_first(f));
+    let hint = |ui: &mut egui::Ui| {
+        // Where there is room for it.
+        if ui.available_width() > 230.0 {
+            ui.add_space(style::space::S);
+            let shown = ui.data(|d| d.get_temp::<f64>(added_id));
+            if shown.is_some_and(|at| ui.input(|i| i.time) - at < 3.0) {
+                ui.label(RichText::new("Note added to your message").small().color(t.green));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            } else {
+                ui.label(RichText::new("Click a line to leave Pi a note").small().weak());
+            }
+        }
+    };
+    egui::Panel::top(("review head", tab.id, commit.is_some())).frame(style::clear(egui::Margin::symmetric(24, 8))).show(ui, |ui| {
         super::info::head(
             ui,
             |ui| {
                 closed = style::icon_button(ui, icons::ARROW_LEFT, "Back to the conversation", false).clicked();
-                total(ui, &touched);
-                // Where there is room for it.
-                if ui.available_width() > 230.0 {
-                    ui.add_space(style::space::S);
-                    let shown = ui.data(|d| d.get_temp::<f64>(added_id));
-                    if shown.is_some_and(|at| ui.input(|i| i.time) - at < 3.0) {
-                        ui.label(RichText::new("Note added to your message").small().color(t.green));
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                    } else {
-                        ui.label(RichText::new("Click a line to leave Pi a note").small().weak());
-                    }
+                if let Some(c) = commit {
+                    ui.add(egui::Label::new(style::strong(&c.commit.subject)).truncate()).tip(&c.commit.subject);
+                } else {
+                    total(ui, &touched);
+                    hint(ui);
                 }
             },
             |ui| {
@@ -382,15 +429,43 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                 }
             },
         );
+        if let Some(OpenCommit { commit: c, .. }) = commit {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} · {} · {}", c.short, c.author, c.when)).small().weak());
+                if !touched.is_empty() {
+                    ui.add_space(style::space::S);
+                    total(ui, &touched);
+                    hint(ui);
+                }
+            });
+        }
     });
     egui::CentralPanel::default().frame(style::clear(egui::Margin { left: 24, right: 24, top: 4, bottom: 12 })).show(ui, |ui| {
-        style::scrolled(ui, egui::ScrollArea::vertical().auto_shrink([false, false]), [false, true], |ui| {
-            if touched.is_empty() {
-                super::info::nothing(ui, "No changes yet", "Files Pi writes or edits show here.");
+        style::scrolled(ui, egui::ScrollArea::vertical().id_salt(hash).auto_shrink([false, false]), [false, true], |ui| {
+            match (commit, changes) {
+                (None, _) if touched.is_empty() => super::info::nothing(ui, "No changes yet", "Files Pi writes or edits show here."),
+                (None, _) => {}
+                (_, None) => {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        style::spinner(ui, rect, 12.0, t.dim);
+                        ui.label(RichText::new("Reading the commit…").small().weak());
+                    });
+                }
+                (_, Some(Err(why))) => super::info::nothing(ui, "Not read", why),
+                (_, Some(Ok(c))) => {
+                    if !c.text.is_empty() {
+                        ui.label(&c.text);
+                        ui.add_space(style::space::L);
+                    }
+                    if touched.is_empty() {
+                        super::info::nothing(ui, "No file changed", "This commit has a message only.");
+                    }
+                }
             }
             for (n, f) in touched.iter().enumerate() {
-                let shown = shown_path(&tab.folder, &f.path);
-                let inside = super::files_view::inside_by_name(&tab.folder, Path::new(&f.path));
+                let shown = shown_path(&folder, &f.path);
+                let inside = super::files_view::inside_by_name(&folder, Path::new(&f.path));
                 let language = super::files_view::language(Path::new(&f.path));
                 if n > 0 {
                     let y = ui.cursor().top();
@@ -399,9 +474,9 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                 }
                 let mut folded = is_folded(ui, f);
                 let icon = if folded { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN };
-                let (clicked, whole_file) = file_row(ui, tab, f, icon, fold_id(f), false);
+                let (clicked, whole_file) = file_row(ui, &folder, f, icon, fold_id(f), false);
                 if whole_file {
-                    open = Some(tab.folder.join(&f.path));
+                    open = Some(folder.join(&f.path));
                 } else if clicked {
                     folded = !folded;
                     ui.data_mut(|d| d.insert_temp(fold_id(f), folded));
@@ -410,7 +485,7 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(style::space::XS);
                     // An agent's file has no diff here: the file itself, as it is now.
-                    let now = (f.diffs.is_empty() && inside).then(|| whole(ui, &tab.folder, &f.path));
+                    let now = (f.diffs.is_empty() && inside && commit.is_none()).then(|| whole(ui, &folder, &f.path));
                     let mut parts: Vec<Vec<Line>> = f.diffs.iter().map(|d| numbered(d)).collect();
                     match now.as_deref() {
                         Some(Ok((lines, _))) => parts.push(
@@ -424,7 +499,7 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                             ui.label(RichText::new(why).small().color(t.dim));
                         }
                         None if f.diffs.is_empty() => {
-                            ui.label(RichText::new(OUTSIDE).small().color(t.dim));
+                            ui.label(RichText::new(if commit.is_some() { f.why } else { OUTSIDE }).small().color(t.dim));
                         }
                         None => {}
                     }
@@ -444,7 +519,12 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                                 && let Some(x) = note.as_mut()
                             {
                                 match note_editor(ui, x) {
-                                    Some(true) => add_note = Some(format!("{}: {}", place(&shown, line), x.text.trim())),
+                                    Some(true) => {
+                                        let place = place(&shown, line);
+                                        // The file may have changed since: Pi is told which one it was.
+                                        let place = commit.map_or(place.clone(), |c| format!("In commit {}, {place}", c.commit.short));
+                                        add_note = Some(format!("{place}: {}", x.text.trim()));
+                                    }
                                     Some(false) => add_note = Some(String::new()),
                                     None => {}
                                 }
@@ -467,6 +547,9 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
                     ui.add_space(style::space::L);
                 });
                 ui.add_space(style::space::XS);
+            }
+            if let Some(Ok(CommitChanges { more: more @ 1.., .. })) = changes {
+                ui.label(RichText::new(format!("{} not shown", pier::text::count(*more, "more file"))).small().weak());
             }
         });
     });
@@ -491,6 +574,24 @@ pub fn page(tab: &mut Tab, ui: &mut egui::Ui) -> bool {
         None => d.remove::<Note>(note_id),
     });
     closed
+}
+
+/// A commit's files, as the page draws a conversation's.
+fn of_commit(c: &CommitChanges) -> Vec<Touched<'_>> {
+    c.files
+        .iter()
+        .map(|f| Touched {
+            path: f.path.clone(),
+            added: f.added,
+            removed: f.removed,
+            new: f.diff.contains("@@ -0,0 "),
+            diffs: if f.diff.is_empty() { Vec::new() } else { vec![&f.diff] },
+            word: f.word,
+            why: &f.why,
+            gone: f.gone,
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn row_height(ui: &egui::Ui) -> f32 {

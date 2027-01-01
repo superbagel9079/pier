@@ -588,6 +588,11 @@ pub(super) struct Touched<'a> {
     pub new: bool,
     /// The agents that wrote it, each once.
     pub by: Vec<String>,
+    /// In a commit with no line of it to show: why, in a word and in a sentence.
+    pub word: &'a str,
+    pub why: &'a str,
+    /// In a commit: it is not in the folder any more.
+    pub gone: bool,
 }
 
 /// Each file the conversation wrote or edited, once: how many edits, lines added and removed, and the edits' diffs.

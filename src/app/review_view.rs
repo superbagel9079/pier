@@ -1,4 +1,4 @@
-//! A model's review of what is not committed, in the Git view, under the button that commits: asked for with a click, its
+//! A model's review of what is not committed, in the Git view, before the button that commits: asked for with a click, its
 //! remarks each at their line, and a button that hands them to Pi.
 
 use super::style::{self, Tip};
@@ -97,7 +97,7 @@ pub(super) fn part(ui: &mut egui::Ui, tab: &Tab, repo: &Repo, busy: bool) {
     ui.add_space(8.0);
     match state {
         None => {
-            info::head(ui, |ui| ui.add(small("Look for mistakes first".into())), |ui| ask(ui, "Review"));
+            info::head(ui, |ui| ui.add(small("A model reads the changes".into())), |ui| ask(ui, "Find mistakes"));
         }
         Some(State::Asked(stop)) => {
             info::head(

@@ -2507,6 +2507,83 @@ fn a_request_is_scheduled_paused_and_deleted() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A long branch name in a narrow column is cut before the buttons, and the last commit is the folder's own, not a newer one of
+/// another branch.
+#[test]
+fn a_long_branch_name_leaves_room_to_the_buttons() {
+    use pier::git::git;
+    let root = std::env::temp_dir().join(format!("pier-narrow-git-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for args in [
+        &["init", "-q", "-b", "pier/ajoute-une-ligne-test-a-la-fin"][..],
+        &["config", "user.name", "a"],
+        &["config", "user.email", "a@example.org"],
+        &["commit", "--allow-empty", "-qm", "own"],
+        &["checkout", "-qb", "other"],
+        &["commit", "--allow-empty", "-qm", "newer, elsewhere"],
+        &["checkout", "-q", "-"],
+        &["remote", "add", "origin", "../nowhere"],
+    ] {
+        git(&root, args).unwrap();
+    }
+    let folder = root.to_string_lossy().into_owned();
+    let (mut h, _app) = window([760.0, 700.0], |app| app.ws.tabs = vec![pier::workspace::Tab::offline(&folder)]);
+    h.get_by_label("Show the right side").click();
+    h.run_steps(5);
+    h.get_by_label("Git").click();
+    wait(&mut h, |h| h.query_by_label("Fetch").is_some());
+    h.run_steps(5);
+    let fetch = h.get_by_label("Fetch").rect();
+    let on_its_row = h.query_all_by_label_contains("pier/ajoute").map(|n| n.rect()).filter(|r| r.y_range().contains(fetch.center().y));
+    let name = on_its_row.min_by(|a, b| a.left().total_cmp(&b.left())).expect("the branch");
+    assert!(name.width() > 20.0 && name.right() <= fetch.left(), "{name:?} {fetch:?}");
+    assert!(h.query_by_label("not on a remote").is_none(), "no room for it: not there, rather than a lone \u{2026}");
+    let (_, commit) = super::git_view::state(&h.ctx, &root).unwrap();
+    assert_eq!(commit.as_deref(), Some("own"));
+    drop(h);
+    remove(&root);
+}
+
+/// The Git tab goes in the order of the work, and a commit of its history opens in the middle: a note on a line of it says
+/// which commit, and Escape goes back.
+#[test]
+fn a_commit_opens_from_the_history() {
+    use pier::git::git;
+    let root = std::env::temp_dir().join(format!("pier-open-commit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "a"], &["config", "user.email", "a@example.org"]] {
+        git(&root, args).unwrap();
+    }
+    std::fs::write(root.join("one.txt"), "first line\n").unwrap();
+    pier::git::commit_all(&root, "Add one").unwrap();
+    std::fs::write(root.join("two.txt"), "not committed\n").unwrap();
+    let folder = root.to_string_lossy().into_owned();
+    let (mut h, app) = window([1300.0, 900.0], |app| app.ws.tabs = vec![pier::workspace::Tab::offline(&folder)]);
+    h.get_by_label("Git").click();
+    wait(&mut h, |h| h.query_by_label("Add one").is_some());
+    h.run_steps(5);
+    let top = |label: &str| h.get_by_label(label).rect().top();
+    assert!(top("two.txt") < top("Find mistakes") && top("Find mistakes") < top("Commit") && top("Commit") < top("Add one"));
+    h.get_by_label("Add one").click();
+    wait(&mut h, |h| h.query_by_label("one.txt").is_some());
+    h.run_steps(20);
+    let line = h.get_all_by_role(egui::Role::Button).find(|n| format!("{n:?}").contains("Line 1")).unwrap().rect().center();
+    click_at(&mut h, line);
+    h.event(egui::Event::Text("why this one".into()));
+    h.run_steps(2);
+    h.get_by_label("Add to my message").click();
+    h.run_steps(5);
+    let input = app.borrow().ws.tabs[0].input.clone();
+    assert!(input.starts_with("In commit ") && input.ends_with(", one.txt:1 `first line`: why this one"), "{input}");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    h.run_steps(5);
+    assert!(app.borrow().review.is_none() && app.borrow().commit.is_none());
+    drop(h);
+    remove(&root);
+}
+
 /// A review said beside the changes: each remark opens its line, and Pi gets them through the message box, to be read first.
 #[test]
 fn a_reviews_remarks_go_to_the_message_box() {
@@ -2517,7 +2594,7 @@ fn a_reviews_remarks_go_to_the_message_box() {
     app.borrow_mut().ws.tabs[0].input = "And add a test.".into();
     h.run_steps(5);
     h.get_by_label("Git").click();
-    wait(&mut h, |h| h.query_by_label("Review").is_some());
+    wait(&mut h, |h| h.query_by_label("Find mistakes").is_some());
     let at = pier::git::read(&copy).unwrap().unwrap().root;
     let remark = pier::review::Remark { at: Some(("other.txt".into(), Some(1))), text: "It says nothing.".into() };
     let review = pier::review::Review { remarks: vec![remark], model: "a/b".into(), cost: 0.01, unread: vec![] };

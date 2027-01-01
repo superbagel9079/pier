@@ -108,7 +108,7 @@ Every provider, account and role is explained in [Models and agents](models-and-
 ![The New conversation page: the folder button, the "This folder" button, the message box, and two ideas under it](images/new-project.jpg)
 
 1. **Open the page.** **New conversation** is there when Pier starts. Later, press Ctrl+T or click **New conversation (Ctrl+T)** at the top left.
-2. **Choose a folder.** Click **Choose a folder**, then **Other folder…** (or press Ctrl+O), and pick the folder of your project, for example `C:\work\blog`. Pi will work in this folder. To talk without any folder, pick **No folder**. The next times, the project you used last is already chosen.
+2. **Choose a folder.** Click **Choose a folder**, then **Other folder…** (or press Ctrl+O), and pick the folder of your project, for example `C:\work\blog`. If it is only on GitHub, click [**From GitHub…**](conversations.md#start-from-github). Pi will work in this folder. To talk without any folder, pick **No folder**. The next times, the project you used last is already chosen.
 3. **Say what you want** in the box **What should Pi do?**. For a first try, ask something that changes nothing, such as "Explain how this project is organised".
 4. **Press Enter.** The conversation opens in a tab. **Starting Pi…** shows at the bottom of the message box for a moment, then your message goes.
 5. **Watch Pi work.** Each step takes a line: what it thought, the files it read, the commands it ran. The line above the message box says what it does now, how many steps it took and for how long.

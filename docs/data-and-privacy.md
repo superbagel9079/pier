@@ -42,7 +42,7 @@ Pi sends each request to the provider of the model in use. A request holds the c
 | The answers to approvals | That it was refused, that you did not answer in time, or that **Plan** only allows reading |
 | What an agent answers, 50 KB at most | When the agent ends, to the model that called it |
 | The name of the model and of the account it is reached through | Only with **Auto** or a role's model: the model is told which one it is |
-| What is not committed, without the files whose name says they hold passwords or keys, and your last message in the conversation | When you click **Review** in the **Git** tab |
+| What is not committed, without the files whose name says they hold passwords or keys, and your last message in the conversation | When you click **Find mistakes** in the **Git** tab |
 
 Each agent Pi calls is a Pi of its own and sends its own requests, to the model of its role. See [Models and agents](models-and-agents.md).
 
@@ -100,6 +100,10 @@ Requests Pier makes, or starts a program to make:
 | The catalog of packages, and where each one's picture is | `registry.npmjs.org` | When you open **Discover** in **Packages**, or search there |
 | Pictures of the catalogs | `github.com/<owner>.png`, and the address each server or package gives for its picture. That site then sees your IP address. | While the catalogs show |
 | Git | The project's remotes | When you click **Fetch**, **Pull**, **Push** or **Publish** |
+| The list of your projects | GitHub, through `gh` | When you open **From GitHub…** in the folder menu, and every minute while it shows |
+| A project to download | Its host | When you choose it in **From GitHub…** |
+| The pull request of the branch | GitHub, through `gh` | Every minute while the **Git** tab of a project hosted there shows, on a branch other than the main one |
+| A new pull request: its title, its text and the branch | The project's host | When you click **Create**. On GitLab and Forgejo, or signed out, **Pull request** pushes the branch and opens the host's page. |
 | The state of your code host accounts | GitHub, GitLab or your Forgejo server, through `gh`, `glab`, `tea` | Every 20 seconds while the **Accounts** page shows, or the **Git** tab of a project hosted on one of them; and during a sign-in |
 | The code hosts' tools | winget | When you click **Install** |
 | **Find models** | The address you typed, `http://` only. A key typed there is sent with it, not encrypted; `$VARIABLE` and `!command` are not. Use it for a server you know. | When you click it. It gives up after 3 seconds without a connection, or 5 without an answer. |
